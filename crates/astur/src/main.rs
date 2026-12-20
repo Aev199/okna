@@ -28397,7 +28397,7 @@ mod tests {
         let mut mgr = test_manager(2, 2);
         mgr.primary = 0;
         assert_eq!(
-            config::workspace_anchor_index(mgr.monitors.len(), 1, config::WorkspaceAnchor::Primary,)
+            config::workspace_anchor_index(mgr.monitors.len(), 1, config::WorkspaceAnchor::Primary,),
             1
         );
         mgr.workspace_anchor = config::workspace_anchor_index(
