@@ -43,10 +43,38 @@ pub struct HotkeyDef {
     pub argument: String,
 }
 
+/// The monitor where shared workspace numbering begins. Per-monitor mode
+/// always addresses the focused monitor and does not use this setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceAnchor {
+    #[default]
+    Primary,
+    Left,
+    Right,
+}
+
+/// Index where shared workspace numbering starts. Monitor order is
+/// left-to-right; an empty monitor list has no usable index and returns 0.
+pub fn workspace_anchor_index(
+    monitor_count: usize,
+    primary: usize,
+    anchor: WorkspaceAnchor,
+) -> usize {
+    if monitor_count == 0 {
+        return 0;
+    }
+    match anchor {
+        WorkspaceAnchor::Primary => primary.min(monitor_count - 1),
+        WorkspaceAnchor::Left => 0,
+        WorkspaceAnchor::Right => monitor_count - 1,
+    }
+}
+
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
     pub per_monitor: bool,         // true: Alt+1..9 switches focused monitor only
+    pub workspace_anchor: WorkspaceAnchor, // shared mode: where workspace 1 starts
     pub start_tiled: bool,         // tile automatically on launch
     pub outer_gap: i32,            // gap between windows and screen edge (the smallest edge's)
     pub outer_gap_extra: [i32; 4], // per edge above outer_gap: top, right, bottom, left
@@ -1200,6 +1228,7 @@ impl Config {
     pub fn defaults() -> Self {
         Config {
             per_monitor: false,
+            workspace_anchor: WorkspaceAnchor::Primary,
             start_tiled: true,
             outer_gap: 8,
             outer_gap_extra: [0; 4],
@@ -1622,6 +1651,17 @@ const DEFAULT_CONFIG: &str = "\
 #                 the monitor that currently has focus.
 # values: shared | per_monitor
 workspace_mode = shared
+
+# In shared mode, where workspace 1 starts. `primary` follows the Windows
+# primary display; `left` and `right` follow physical left-to-right placement.
+# Changing this while Okna is running takes effect after restart.
+# For Papka on the left and four switchable spaces on the right:
+# workspace_anchor = right
+# workspaces = 8
+# workspace_keys = 1 6 2 7 3 8 4 9
+# cursor_follows_focus = false
+# values: primary | left | right
+workspace_anchor = primary
 
 # Number of workspaces.  int 1 - 20
 #   shared mode      = TOTAL across all monitors (distributed from the main
@@ -3095,6 +3135,14 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
         match k {
             // ---- window manager (astur.conf) ----
             "workspace_mode" => c.per_monitor = v.eq_ignore_ascii_case("per_monitor"),
+            "workspace_anchor" => {
+                c.workspace_anchor = match v.to_ascii_lowercase().as_str() {
+                    "left" => WorkspaceAnchor::Left,
+                    "right" => WorkspaceAnchor::Right,
+                    "primary" => WorkspaceAnchor::Primary,
+                    _ => c.workspace_anchor,
+                };
+            }
             "start_tiled" => c.start_tiled = parse_bool(v),
             "outer_gap" => {
                 // outer_gap stays the uniform reading (the smallest edge);
@@ -3842,6 +3890,7 @@ impl ReloadGroups {
 pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     let Config {
         per_monitor,
+        workspace_anchor,
         start_tiled,
         outer_gap,
         outer_gap_extra,
@@ -4046,6 +4095,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // Workspace model and tile geometry. The bar keys here feed reserve_bar
     // (the work area the tiles fill), so they re-tile as well as rebuild.
     diff!(wm: per_monitor, workspaces, outer_gap, inner_gap, master_ratio, layout);
+    diff!(wm: workspace_anchor);
     diff!(wm: monitor_layouts, workspace_layouts, scroll_default_width);
     diff!(wm: scroll_width_presets);
     diff!(wm: outer_gap_extra, monitor_outer_gaps);
@@ -5113,10 +5163,25 @@ outer_gap = 4
         parse_into(&mut c, "workspace_mode = per_monitor\nlayout = MASTER");
         assert!(c.per_monitor);
         assert_eq!(c.layout, "master"); // lowercased
+        parse_into(&mut c, "workspace_anchor = right");
+        assert_eq!(c.workspace_anchor, WorkspaceAnchor::Right);
+        parse_into(&mut c, "workspace_anchor = left");
+        assert_eq!(c.workspace_anchor, WorkspaceAnchor::Left);
+        parse_into(&mut c, "workspace_anchor = invalid");
+        assert_eq!(c.workspace_anchor, WorkspaceAnchor::Left); // invalid keeps previous
         parse_into(&mut c, "layout = Scrolling");
         assert_eq!(c.layout, "scrolling");
         parse_into(&mut c, "layout = spiral"); // invalid -> keeps previous
         assert_eq!(c.layout, "scrolling");
+    }
+
+    #[test]
+    fn shared_workspace_anchor_tracks_physical_position_or_primary() {
+        assert_eq!(workspace_anchor_index(2, 0, WorkspaceAnchor::Primary), 0);
+        assert_eq!(workspace_anchor_index(2, 1, WorkspaceAnchor::Primary), 1);
+        assert_eq!(workspace_anchor_index(2, 0, WorkspaceAnchor::Left), 0);
+        assert_eq!(workspace_anchor_index(2, 0, WorkspaceAnchor::Right), 1);
+        assert_eq!(workspace_anchor_index(0, 0, WorkspaceAnchor::Right), 0);
     }
 
     #[test]
@@ -5810,6 +5875,7 @@ outer_gap = 4
             "0.33",
             "#123456",
             "per_monitor",
+            "right",
             "master",
             "fade",
             "off",
