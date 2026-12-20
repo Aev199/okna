@@ -1,0 +1,91 @@
+name: Okna portable Windows acceptance build
+'on':
+  push:
+    branches: ['codex/okna-windows-test-20261220']
+    paths: ['.github/workflows/okna-portable-test.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'Aev199/okna' && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout pinned source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checkout scope
+        shell: pwsh
+        run: |
+          $base = '491470f3f888d148abab6a785e5758139fee5868'
+          if ((git rev-parse 'HEAD^') -ne $base) { throw 'Unexpected candidate parent' }
+          $allowed = @('.github/workflows/okna-portable-test.yml', 'crates/astur/src/main.rs', 'crates/astur-config/src/lib.rs', 'TESTING.md')
+          $changed = @(git diff --name-only $base HEAD)
+          if ($changed.Count -ne $allowed.Count -or (Compare-Object ($allowed | Sort-Object) ($changed | Sort-Object))) { throw 'Unexpected candidate files' }
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal -c rustfmt,clippy
+          if ($LASTEXITCODE -ne 0) { throw 'Toolchain installation failed' }
+      - name: Check and build
+        shell: pwsh
+        run: |
+          cargo +1.98.1 fmt --all --check
+          if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
+          cargo +1.98.1 clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
+          cargo +1.98.1 test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+          cargo +1.98.1 build --release --locked -p okna --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+      - name: Smoke-test portable configuration without installing window hooks
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Okna проверка portable'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/okna.exe' -Destination $dir
+          Copy-Item -LiteralPath 'okna.portable' -Destination $dir
+          $exe = Join-Path $dir 'okna.exe'
+          $process = Start-Process -FilePath $exe -ArgumentList '--check' -WorkingDirectory $dir -PassThru
+          if (!$process.WaitForExit(30000)) { Stop-Process -Id $process.Id -Force; throw 'Portable check timed out' }
+          if ($process.ExitCode -ne 0) { throw "Portable check failed: $($process.ExitCode)" }
+          foreach ($file in @('data/okna.conf','data/okna-check.txt')) {
+            if (!(Test-Path -LiteralPath (Join-Path $dir $file) -PathType Leaf)) { throw "Missing portable file: $file" }
+          }
+      - name: Stage only portable acceptance files
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'okna-test-stage'
+          $zip = Join-Path $env:RUNNER_TEMP 'Okna-0.1.0-alpha.1-test-win64.zip'
+          New-Item -ItemType Directory $dir | Out-Null
+          $exe = 'target/x86_64-pc-windows-msvc/release/okna.exe'
+          $files = @($exe, 'okna.portable', 'README.md', 'TESTING.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'UPSTREAM.md')
+          foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing: $file" }
+            Copy-Item -LiteralPath $file -Destination $dir
+          }
+          if ((Get-Item (Join-Path $dir 'okna.portable')).Length -ne 0) { throw 'Unexpected portable marker' }
+          Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $want = @('okna.exe', 'okna.portable', 'README.md', 'TESTING.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'UPSTREAM.md') | Sort-Object
+            $got = @($z.Entries | ForEach-Object FullName | Sort-Object)
+            if (Compare-Object $want $got) { throw 'Unexpected ZIP contents' }
+          } finally { $z.Dispose() }
+          "Source: $env:GITHUB_SHA" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          foreach ($file in @($exe, $zip)) {
+            $name = Split-Path -Leaf $file
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            "$name SHA-256: $hash" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
+      - name: Upload test ZIP for 14 days
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Okna-0.1.0-alpha.1-test-win64
+          path: ${{ runner.temp }}/Okna-0.1.0-alpha.1-test-win64.zip
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0

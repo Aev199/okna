@@ -5064,8 +5064,7 @@ impl Manager {
         if self.cfg.per_monitor {
             (focus.min(self.monitors.len().saturating_sub(1)), i)
         } else {
-            let n = self.monitors.len().max(1);
-            ((self.workspace_anchor + (i % n)) % n, i / n)
+            config::shared_workspace_to_local(i, self.monitors.len(), self.workspace_anchor)
         }
     }
 
@@ -5154,9 +5153,12 @@ impl Manager {
         if self.cfg.per_monitor {
             local
         } else {
-            let n = self.monitors.len().max(1);
-            let off = (mi + n - self.workspace_anchor % n) % n;
-            local * n + off
+            config::shared_workspace_to_global(
+                mi,
+                local,
+                self.monitors.len(),
+                self.workspace_anchor,
+            )
         }
     }
 
@@ -12596,16 +12598,12 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
         .unwrap_or(0);
     // (old hmon, old local wi, old global ws, hwnd, floating?)
     let mut tracked: Vec<(isize, usize, usize, isize, bool)> = Vec::new();
-    let mut old_active: Vec<(isize, usize)> = Vec::new();
+    // (hmon, active local slot, active shared workspace number)
+    let mut old_active: Vec<(isize, usize, usize)> = Vec::new();
     for (mi, mon) in mgr.monitors.iter().enumerate() {
-        old_active.push((mon.hmon, mon.active));
+        old_active.push((mon.hmon, mon.active, mgr.ml_to_global(mi, mon.active)));
         for (wi, ws) in mon.workspaces.iter().enumerate() {
-            let global = if per_monitor {
-                wi
-            } else {
-                let off = (mi + old_n - old_anchor % old_n) % old_n;
-                wi * old_n + off
-            };
+            let global = mgr.ml_to_global(mi, wi);
             for &h in &ws.windows {
                 let floating = ws.floating.contains(&h);
                 tracked.push((mon.hmon, wi, global, h, floating));
@@ -12643,10 +12641,24 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
         mgr.cfg.workspaces,
         mgr.cfg.per_monitor,
     );
-    for mon in fresh.iter_mut() {
-        if let Some((_, a)) = old_active.iter().find(|(hm, _)| *hm == mon.hmon) {
-            if *a < mon.workspaces.len() {
-                mon.active = *a;
+    let new_n = fresh.len();
+    for (mi, mon) in fresh.iter_mut().enumerate() {
+        if let Some(&(_, old_local, old_global)) =
+            old_active.iter().find(|(hm, _, _)| *hm == mon.hmon)
+        {
+            let active = if per_monitor {
+                old_local
+            } else {
+                config::restored_shared_active_workspace(
+                    mi,
+                    new_n,
+                    workspace_anchor,
+                    old_local,
+                    old_global,
+                )
+            };
+            if active < mon.workspaces.len() {
+                mon.active = active;
             }
         }
     }

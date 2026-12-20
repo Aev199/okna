@@ -70,6 +70,45 @@ pub fn workspace_anchor_index(
     }
 }
 
+/// Convert a shared workspace number to its monitor index and local slot.
+pub fn shared_workspace_to_local(
+    global: usize,
+    monitor_count: usize,
+    anchor: usize,
+) -> (usize, usize) {
+    let n = monitor_count.max(1);
+    ((anchor + global % n) % n, global / n)
+}
+
+/// Convert a monitor's local slot to its shared workspace number.
+pub fn shared_workspace_to_global(
+    monitor: usize,
+    local: usize,
+    monitor_count: usize,
+    anchor: usize,
+) -> usize {
+    let n = monitor_count.max(1);
+    local * n + (monitor + n - anchor % n) % n
+}
+
+/// Keep the previously visible shared workspace if the new topology still
+/// assigns it to this surviving monitor. Otherwise retain its former local
+/// slot (the caller checks whether that slot still exists).
+pub fn restored_shared_active_workspace(
+    monitor: usize,
+    monitor_count: usize,
+    anchor: usize,
+    previous_local: usize,
+    previous_global: usize,
+) -> usize {
+    let (target, local) = shared_workspace_to_local(previous_global, monitor_count, anchor);
+    if target == monitor {
+        local
+    } else {
+        previous_local
+    }
+}
+
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -5182,6 +5221,52 @@ outer_gap = 4
         assert_eq!(workspace_anchor_index(2, 0, WorkspaceAnchor::Left), 0);
         assert_eq!(workspace_anchor_index(2, 0, WorkspaceAnchor::Right), 1);
         assert_eq!(workspace_anchor_index(0, 0, WorkspaceAnchor::Right), 0);
+    }
+
+    #[test]
+    fn shared_active_workspace_keeps_papka_visible_when_right_monitor_is_unplugged() {
+        let right_anchor = workspace_anchor_index(2, 0, WorkspaceAnchor::Right);
+        let global = shared_workspace_to_global(0, 0, 2, right_anchor);
+        assert_eq!(global, 1); // Alt+6 in the two-monitor setup.
+
+        let single_local = restored_shared_active_workspace(0, 1, 0, 0, global);
+        assert_eq!(single_local, 1);
+        assert_eq!(shared_workspace_to_local(global, 1, 0), (0, single_local));
+
+        let left_local = restored_shared_active_workspace(0, 2, right_anchor, single_local, global);
+        assert_eq!(left_local, 0);
+        assert_eq!(
+            shared_workspace_to_local(global, 2, right_anchor),
+            (0, left_local)
+        );
+    }
+
+    #[test]
+    fn shared_active_workspace_keeps_right_context_when_left_monitor_is_unplugged() {
+        let right_anchor = workspace_anchor_index(2, 0, WorkspaceAnchor::Right);
+        let global = shared_workspace_to_global(1, 2, 2, right_anchor);
+        assert_eq!(global, 4); // Alt+3 in the two-monitor setup.
+
+        let single_local = restored_shared_active_workspace(0, 1, 0, 2, global);
+        assert_eq!(single_local, 4);
+        assert_eq!(shared_workspace_to_local(global, 1, 0), (0, single_local));
+
+        let right_local =
+            restored_shared_active_workspace(1, 2, right_anchor, single_local, global);
+        assert_eq!(right_local, 2);
+        assert_eq!(
+            shared_workspace_to_local(global, 2, right_anchor),
+            (1, right_local)
+        );
+    }
+
+    #[test]
+    fn shared_active_workspace_retains_the_local_fallback_if_global_moves_away() {
+        // The right monitor returns and gets this global workspace, which had
+        // been selected on the left while it was the only monitor.
+        let global = shared_workspace_to_global(0, 2, 1, 0);
+        assert_eq!(shared_workspace_to_local(global, 2, 1), (1, 1));
+        assert_eq!(restored_shared_active_workspace(0, 2, 1, 2, global), 2);
     }
 
     #[test]
