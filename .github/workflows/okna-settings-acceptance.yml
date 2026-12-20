@@ -24,3 +24,11 @@ jobs:
       - name: Verify packaged candidate on Windows
         shell: pwsh
         run: ./scripts/check-portable.ps1
+      - name: Upload approved Windows test ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Okna-0.1.0-alpha.1-settings-test-win64
+          path: target/acceptance/Okna-0.1.0-alpha.1-settings-test-win64.zip
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0
