@@ -87,38 +87,17 @@ jobs:
           '@
           $childCommand = $childCommand.Replace('__CARGO_HOME__', $cargoHome).Replace('__RUSTUP_HOME__', $rustupHome).Replace('__WORKSPACE__', $workspace).Replace('__LOG__', $log)
           $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childCommand))
-          $taskName = "OknaRsbBaseline-" + [Guid]::NewGuid().ToString("N")
-          $account = "$env:COMPUTERNAME\$userName"
+          $credential = [PSCredential]::new("$env:COMPUTERNAME\$userName", $securePassword)
+          $stdout = Join-Path $workspace "rsb-standard-user.stdout.log"
+          $stderr = Join-Path $workspace "rsb-standard-user.stderr.log"
           $pwsh = (Get-Command pwsh).Source
-          $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCommand"
-          $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 45)
-          $started = Get-Date
 
           try {
-            Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User $account -Password $password -RunLevel Limited -Force | Out-Null
-            Start-ScheduledTask -TaskName $taskName
-
-            $startupDeadline = $started.AddMinutes(2)
-            do {
-              Start-Sleep -Seconds 2
-              $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
-              $taskState = (Get-ScheduledTask -TaskName $taskName).State
-              if ((Get-Date) -gt $startupDeadline -and $taskInfo.LastRunTime -lt $started.AddSeconds(-2)) {
-                throw "The standard-user task did not start."
-              }
-            } while ($taskInfo.LastRunTime -lt $started.AddSeconds(-2))
-
-            $finishDeadline = $started.AddMinutes(50)
-            while ($taskState -in @("Running", "Queued")) {
-              Start-Sleep -Seconds 2
-              $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
-              $taskState = (Get-ScheduledTask -TaskName $taskName).State
-              if ((Get-Date) -gt $finishDeadline) { throw "The RSB test task timed out." }
-            }
-
-            if (Test-Path $log) { Get-Content $log } else { throw "The RSB task produced no log." }
-            if ($taskInfo.LastTaskResult -ne 0) { throw "RSB tests exited with code $($taskInfo.LastTaskResult)." }
+            $process = Start-Process -FilePath $pwsh -Credential $credential -ArgumentList "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCommand" -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            if (Test-Path $stdout) { Get-Content $stdout }
+            if (Test-Path $stderr) { Get-Content $stderr }
+            if (Test-Path $log) { Get-Content $log }
+            if ($process.ExitCode -ne 0) { throw "RSB tests exited with code $($process.ExitCode)." }
           } finally {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             Remove-LocalUser -Name $userName -ErrorAction SilentlyContinue
           }
