@@ -47,32 +47,37 @@ jobs:
         working-directory: baseline/rsb
         run: cargo fetch
 
-      - name: Test RSB with a non-admin service token
+      - name: Test RSB with a temporary standard user
         shell: pwsh
         run: |
+          $userName = "okna-rsb-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+          $password = [Guid]::NewGuid().ToString("N") + "Aa1!"
+          $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+          $localUser = New-LocalUser -Name $userName -Password $securePassword -PasswordNeverExpires -AccountNeverExpires -UserMayNotChangePassword
+          $userSid = "*" + $localUser.Sid.Value
           $workspace = Join-Path $env:GITHUB_WORKSPACE "baseline"
           $cargoHome = Join-Path $env:USERPROFILE ".cargo"
           $rustupHome = Join-Path $env:USERPROFILE ".rustup"
-          $serviceSid = "*S-1-5-19"
 
           foreach ($item in @(
-            @{ Path = $workspace; Grant = "$($serviceSid):(OI)(CI)M" },
-            @{ Path = $cargoHome; Grant = "$($serviceSid):(OI)(CI)M" },
-            @{ Path = $rustupHome; Grant = "$($serviceSid):(OI)(CI)RX" }
+            @{ Path = $workspace; Grant = "$($userSid):(OI)(CI)M" },
+            @{ Path = $cargoHome; Grant = "$($userSid):(OI)(CI)M" },
+            @{ Path = $rustupHome; Grant = "$($userSid):(OI)(CI)RX" }
           )) {
             & icacls.exe $item.Path /grant $item.Grant /T /C | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Failed to grant LocalService access to $($item.Path)" }
+            if ($LASTEXITCODE -ne 0) { throw "Failed to grant standard-user access to $($item.Path)" }
           }
 
-          $log = Join-Path $workspace "rsb-localservice.log"
+          $log = Join-Path $workspace "rsb-standard-user.log"
           $childCommand = @'
           $env:CARGO_HOME = '__CARGO_HOME__'
           $env:RUSTUP_HOME = '__RUSTUP_HOME__'
           $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
           Set-Location (Join-Path '__WORKSPACE__' 'rsb')
           $log = '__LOG__'
-          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-          "Running RSB tests as $([Security.Principal.WindowsIdentity]::GetCurrent().Name)" | Set-Content $log -Encoding utf8
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          "Running RSB tests as $($identity.Name)" | Set-Content $log -Encoding utf8
           if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
             "ERROR: RSB test process has administrator rights." | Add-Content $log
             exit 1
@@ -83,14 +88,14 @@ jobs:
           $childCommand = $childCommand.Replace('__CARGO_HOME__', $cargoHome).Replace('__RUSTUP_HOME__', $rustupHome).Replace('__WORKSPACE__', $workspace).Replace('__LOG__', $log)
           $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childCommand))
           $taskName = "OknaRsbBaseline-" + [Guid]::NewGuid().ToString("N")
+          $account = "$env:COMPUTERNAME\$userName"
           $pwsh = (Get-Command pwsh).Source
           $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCommand"
-          $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\LOCAL SERVICE" -LogonType ServiceAccount
           $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 45)
           $started = Get-Date
 
           try {
-            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+            Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User $account -Password $password -RunLevel Limited -Force | Out-Null
             Start-ScheduledTask -TaskName $taskName
 
             $startupDeadline = $started.AddMinutes(2)
@@ -99,7 +104,7 @@ jobs:
               $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
               $taskState = (Get-ScheduledTask -TaskName $taskName).State
               if ((Get-Date) -gt $startupDeadline -and $taskInfo.LastRunTime -lt $started.AddSeconds(-2)) {
-                throw "The LocalService task did not start."
+                throw "The standard-user task did not start."
               }
             } while ($taskInfo.LastRunTime -lt $started.AddSeconds(-2))
 
@@ -115,4 +120,5 @@ jobs:
             if ($taskInfo.LastTaskResult -ne 0) { throw "RSB tests exited with code $($taskInfo.LastTaskResult)." }
           } finally {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-LocalUser -Name $userName -ErrorAction SilentlyContinue
           }
