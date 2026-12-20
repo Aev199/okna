@@ -23,6 +23,7 @@ jobs:
           repository: Page011/Astur
           ref: 04e043342eca65ca0903e3c69e671c843399a8f8
           path: baseline
+          persist-credentials: false
 
       - name: Install stable Rust for the Windows MSVC host
         uses: dtolnay/rust-toolchain@stable
@@ -42,8 +43,52 @@ jobs:
           RUST_BACKTRACE: "1"
         run: cargo test --workspace
 
-      - name: Test the separate RSB workspace
-        working-directory: baseline/rsb
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo test
+      - name: Test RSB with a standard user token
+        shell: pwsh
+        run: |
+          $userName = "okna-rsb-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+          $password = [Guid]::NewGuid().ToString("N") + "Aa1!"
+          $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+          $localUser = New-LocalUser -Name $userName -Password $securePassword -PasswordNeverExpires -AccountNeverExpires -UserMayNotChangePassword
+          $userSid = $localUser.Sid.Value
+
+          $workspace = Join-Path $env:GITHUB_WORKSPACE "baseline"
+          $cargoHome = Join-Path $env:USERPROFILE ".cargo"
+          $rustupHome = Join-Path $env:USERPROFILE ".rustup"
+
+          $workspaceGrant = "$($userSid):(OI)(CI)M"
+          $cargoGrant = "$($userSid):(OI)(CI)M"
+          $rustupGrant = "$($userSid):(OI)(CI)RX"
+          foreach ($item in @(
+            @{ Path = $workspace; Grant = $workspaceGrant },
+            @{ Path = $cargoHome; Grant = $cargoGrant },
+            @{ Path = $rustupHome; Grant = $rustupGrant }
+          )) {
+            & icacls.exe $item.Path /grant $item.Grant /T /C | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to grant the standard user access to $($item.Path)" }
+          }
+
+          $childCommand = @'
+          $env:CARGO_HOME = '__CARGO_HOME__'
+          $env:RUSTUP_HOME = '__RUSTUP_HOME__'
+          $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
+          $env:RUST_BACKTRACE = '1'
+          Set-Location (Join-Path '__WORKSPACE__' 'rsb')
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'The RSB test process still has administrator rights.'
+          }
+          Write-Output ("Running RSB tests as " + [Security.Principal.WindowsIdentity]::GetCurrent().Name)
+          cargo test
+          exit $LASTEXITCODE
+          '@
+          $childCommand = $childCommand.Replace('__CARGO_HOME__', $cargoHome).Replace('__RUSTUP_HOME__', $rustupHome).Replace('__WORKSPACE__', $workspace)
+          $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childCommand))
+          $credential = [PSCredential]::new("$env:COMPUTERNAME\$userName", $securePassword)
+          $stdout = Join-Path $env:RUNNER_TEMP "rsb-standard-user.stdout.log"
+          $stderr = Join-Path $env:RUNNER_TEMP "rsb-standard-user.stderr.log"
+          $pwsh = (Get-Command pwsh).Source
+          $process = Start-Process -FilePath $pwsh -Credential $credential -LoadUserProfile -ArgumentList "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCommand" -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+          if (Test-Path $stdout) { Get-Content $stdout }
+          if (Test-Path $stderr) { Get-Content $stderr }
+          if ($process.ExitCode -ne 0) { throw "RSB standard-user tests exited with code $($process.ExitCode)." }
