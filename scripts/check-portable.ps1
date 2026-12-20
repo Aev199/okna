@@ -12,7 +12,7 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo 'target\acceptance' }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$fileName = 'Okna-0.1.0-alpha.1-settings-test-win64.zip'
+$fileName = 'Okna-0.1.0-alpha.2-test-win64.zip'
 $final = Join-Path $output $fileName
 if (Test-Path -LiteralPath $final) { throw "Output already exists: $final" }
 $root = Join-Path ([IO.Path]::GetTempPath()) ("Okna acceptance " + [guid]::NewGuid().ToString('N'))

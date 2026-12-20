@@ -5316,6 +5316,22 @@ impl Manager {
         (mi, a, h)
     }
 
+    // A queued key must never send the previous app while a dialog or
+    // another window owns the foreground. Use the same mapping as Switch.
+    fn move_destination(&self, i: usize, foreground: isize) -> Option<(usize, usize)> {
+        let (mi, wi, h) = self.focused();
+        if h == 0 || h != foreground || i >= self.cfg.workspaces {
+            return None;
+        }
+        let source = self.monitors.get(mi)?.workspaces.get(wi)?;
+        if !source.windows.contains(&h) {
+            return None;
+        }
+        let (to, slot) = self.global_to_ml(i);
+        self.monitors.get(to)?.workspaces.get(slot)?;
+        ((mi, wi) != (to, slot)).then_some((to, slot))
+    }
+
     /// The scrolling monitor whose full rect holds (x, y): the strip an
     /// Alt+wheel there scrolls (Cmd::ScrollWheel).
     fn scroll_mon_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -8215,6 +8231,72 @@ unsafe fn place_active_instant(mgr: &Manager, mi: usize) {
         }
     }
     SUPPRESS.store(false, Ordering::Relaxed);
+}
+
+fn free_window_rect(r: RECT, source: RECT, target: RECT) -> RECT {
+    let dx = target.left - source.left;
+    let dy = target.top - source.top;
+    clamp_into(rect_offset(r, dx, dy), target)
+}
+
+// A workspace switch without tiling does not place windows. Move just
+// this HWND, preserving its offset and normal size where the area permits.
+unsafe fn move_free_window(h: isize, target: &Monitor) -> bool {
+    let hwnd = hwnd_from(h);
+    let current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if current.0 as isize == target.hmon {
+        return true;
+    }
+    let mut info = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(current, &mut info).as_bool() {
+        return false;
+    }
+    let mut r = RECT::default();
+    let zoomed = IsZoomed(hwnd).as_bool();
+    if zoomed {
+        let mut wp = WINDOWPLACEMENT {
+            length: core::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_err() {
+            return false;
+        }
+        r = wp.rcNormalPosition;
+        if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0 {
+            let dx = info.rcWork.left - info.rcMonitor.left;
+            let dy = info.rcWork.top - info.rcMonitor.top;
+            r = rect_offset(r, dx, dy);
+        }
+    } else if GetWindowRect(hwnd, &mut r).is_err() {
+        return false;
+    }
+    let dest = free_window_rect(r, info.rcWork, target.work_area);
+    if dest.right <= dest.left || dest.bottom <= dest.top {
+        return false;
+    }
+    last_sent_forget(h);
+    if zoomed {
+        if !unmaximize_to(hwnd, dest) {
+            return false;
+        }
+        let _ = ShowWindowAsync(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE);
+        return true;
+    }
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+    let asynchronous = ASYNC_WINDOW_POS.load(Ordering::Relaxed);
+    SetWindowPos(
+        hwnd,
+        None,
+        dest.left,
+        dest.top,
+        dest.right - dest.left,
+        dest.bottom - dest.top,
+        foreign_swp_flags(flags, asynchronous),
+    )
+    .is_ok()
 }
 
 /// Must Cmd::MoveToWs retile the source workspace itself? Only when the
@@ -13314,6 +13396,7 @@ unsafe fn send_chord(vks: &[VIRTUAL_KEY]) {
 /// focus moving with it.
 unsafe fn show_workspace(mgr: &mut Manager, mi: usize, ws: usize) {
     cancel_glide();
+    bump_follow_settle();
     mgr.focused_mon = mi;
     if ws != mgr.monitors[mi].active {
         // Shows the workspace, retiles, focuses + warps the cursor.
@@ -13720,17 +13803,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         Cmd::BarClick(hmon, local) => {
             if let Some(mi) = mgr.mon_by_hmon(hmon) {
                 if local < mgr.monitors[mi].workspaces.len() {
-                    mgr.focused_mon = mi;
-                    if local != mgr.monitors[mi].active {
-                        switch_monitor_workspace(mgr, mi, local);
-                    } else {
-                        let w = &mut mgr.monitors[mi].workspaces[local];
-                        let f = focus_target(w);
-                        w.focused = f;
-                        if f != 0 {
-                            focus_window(f);
-                        }
-                    }
+                    show_workspace(mgr, mi, local);
                 }
             }
         }
@@ -14002,20 +14075,19 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         }
         Cmd::YasbFocus(focus) => yasb::focus_workspace(mgr, focus),
         Cmd::MoveToWs(i) => {
-            if i >= mgr.cfg.workspaces || !mgr.tiling || mgr.monitors.is_empty() {
+            let (from_mi, from_a, h) = mgr.focused();
+            let foreground = GetForegroundWindow().0 as isize;
+            let Some((to_mi, to_local)) = mgr.move_destination(i, foreground) else {
+                return;
+            };
+            if unfocusable(h) || !IsWindowVisible(hwnd_from(h)).as_bool() {
                 return;
             }
-            let from_mi = mgr.focused_mon;
-            let from_a = mgr.monitors[from_mi].active;
-            let h = mgr.monitors[from_mi].workspaces[from_a].focused;
-            if h == 0 {
-                return;
-            }
-            let (to_mi, to_local) = mgr.global_to_ml(i);
-            if to_mi >= mgr.monitors.len() || to_local >= mgr.monitors[to_mi].workspaces.len() {
-                return;
-            }
-            if to_mi == from_mi && to_local == from_a {
+            let free = !mgr.tiling
+                || mgr.monitors[from_mi].workspaces[from_a].floating.contains(&h)
+                || mgr.layout(to_mi, to_local) == "floating";
+            cancel_glide();
+            if free && from_mi != to_mi && !move_free_window(h, &mgr.monitors[to_mi]) {
                 return;
             }
             // Carries the floating flag: sending a floated window to another
@@ -28442,6 +28514,77 @@ mod tests {
             focus_became_empty(before, mgr.focused()),
             "empty to empty workspace"
         );
+    }
+
+    #[test]
+    fn free_moves_follow_shared_keys_and_reject_stale_focus() {
+        let mut mgr = test_manager(2, 4);
+        mgr.cfg.workspaces = 8;
+        mgr.cfg.per_monitor = false;
+        mgr.workspace_anchor = 1;
+        mgr.tiling = false;
+        add(&mut mgr, 0, 0, 11, false);
+        add(&mut mgr, 0, 0, 12, true);
+        assert_eq!(mgr.move_destination(0, 11), None);
+        assert_eq!(mgr.move_destination(1, 12), None);
+        assert_eq!(mgr.move_destination(8, 12), None);
+        assert_eq!(mgr.move_destination(7, 12), Some((0, 3)));
+        let dest = mgr.move_destination(4, 12).unwrap();
+        assert_eq!(dest, (1, 2));
+        assert!(mgr.move_window(12, dest.0, dest.1, None));
+        assert_eq!(mgr.monitors[0].workspaces[0].focused, 11);
+        let moved = &mgr.monitors[1].workspaces[2];
+        assert_eq!(moved.focused, 12);
+        assert_eq!(moved.floating, vec![12]);
+        assert_model_sound(&mgr, &[11, 12]);
+    }
+
+    #[test]
+    fn free_moves_work_for_ordinary_windows_and_local_numbering() {
+        let mut mgr = test_manager(2, 3);
+        mgr.tiling = false;
+        mgr.cfg.workspaces = 3;
+        mgr.cfg.per_monitor = true;
+        mgr.focused_mon = 1;
+        assert_eq!(mgr.move_destination(2, 0), None);
+        add(&mut mgr, 1, 0, 15, false);
+        assert_eq!(mgr.move_destination(2, 15), Some((1, 2)));
+        mgr.tiling = true;
+        assert_eq!(mgr.move_destination(2, 15), Some((1, 2)));
+    }
+
+    #[test]
+    fn free_moves_preserve_offsets_and_fit_smaller_displays() {
+        let mgr = test_manager(2, 1);
+        let src = mgr.monitors[1].work_area;
+        let dst = rect_offset(mgr.monitors[0].work_area, -1920, -200);
+        let small = RECT {
+            left: 2020,
+            top: 50,
+            right: 2320,
+            bottom: 250,
+        };
+        let r = free_window_rect(small, src, dst);
+        assert_eq!((r.left, r.top, r.right, r.bottom), (-1820, -150, -1520, 50));
+        let fit = free_window_rect(src, src, r);
+        assert_eq!((fit.left, fit.top), (r.left, r.top));
+        assert_eq!((fit.right, fit.bottom), (r.right, r.bottom));
+    }
+
+    #[test]
+    fn bar_wheel_and_keys_stop_before_a_move_or_click() {
+        let mut mgr = test_manager(2, 4);
+        mgr.cfg.workspaces = 8;
+        mgr.cfg.per_monitor = false;
+        mgr.workspace_anchor = 1;
+        mgr.tiling = false;
+        let hm = mgr.monitors[1].hmon;
+        for stop in [Cmd::MoveToWs(1), Cmd::BarClick(hm, 0)] {
+            let mut rest = queue(vec![Cmd::BarCycle(hm, 1), stop, Cmd::Switch(1)]);
+            let folded = mgr.fold_switches(&Cmd::Switch(4), &mut rest);
+            assert_eq!(folded, (Some((1, 3)), 1));
+            assert_eq!(rest.len(), 2);
+        }
     }
 
     #[test]
