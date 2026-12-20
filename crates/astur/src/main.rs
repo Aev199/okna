@@ -4990,7 +4990,8 @@ enum SwitchStep {
 struct Manager {
     monitors: Vec<Monitor>,
     focused_mon: usize,
-    primary: usize, // index of the main monitor; workspace 1 starts here
+    primary: usize, // actual Windows primary display
+    workspace_anchor: usize, // monitor where shared workspace numbering starts
     tiling: bool,
     cfg: Config,
     // HMONITOR a launched terminal/browser should land on (the cursor's monitor at
@@ -5043,9 +5044,8 @@ impl Manager {
     }
 
     /// Map a global (shared-mode) workspace index to (monitor, local workspace).
-    /// Numbering starts at the primary monitor and rotates outward, so ws1 is
-    /// always on the user's main screen. In per_monitor mode it targets the
-    /// currently-focused monitor.
+    /// Numbering starts at the selected anchor and rotates outward. In
+    /// per_monitor mode it targets the currently-focused monitor.
     fn global_to_ml(&self, i: usize) -> (usize, usize) {
         self.global_to_ml_at(i, self.focused_mon)
     }
@@ -5058,7 +5058,7 @@ impl Manager {
             (focus.min(self.monitors.len().saturating_sub(1)), i)
         } else {
             let n = self.monitors.len().max(1);
-            ((self.primary + (i % n)) % n, i / n)
+            ((self.workspace_anchor + (i % n)) % n, i / n)
         }
     }
 
@@ -5148,7 +5148,7 @@ impl Manager {
             local
         } else {
             let n = self.monitors.len().max(1);
-            let off = (mi + n - self.primary % n) % n;
+            let off = (mi + n - self.workspace_anchor % n) % n;
             local * n + off
         }
     }
@@ -5882,7 +5882,7 @@ unsafe fn enumerate_monitors() -> Vec<Monitor> {
         .collect()
 }
 
-/// Index of the primary (main) monitor — the one containing the origin (0,0).
+/// Index of the Windows primary monitor — the one containing the origin (0,0).
 unsafe fn primary_index(monitors: &[Monitor]) -> usize {
     let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST).0 as isize;
     monitors.iter().position(|m| m.hmon == hmon).unwrap_or(0)
@@ -5890,11 +5890,11 @@ unsafe fn primary_index(monitors: &[Monitor]) -> usize {
 
 /// Set each monitor's workspace count. In `per_monitor` mode every monitor gets
 /// `total` workspaces; in shared mode `total` is the GLOBAL number, distributed
-/// round-robin from the primary monitor outward (so it's a total, not per-screen).
+/// round-robin from the selected anchor outward (so it's a total, not per-screen).
 /// Existing workspaces (and their windows) are preserved.
 fn distribute_workspaces(
     monitors: &mut [Monitor],
-    primary: usize,
+    anchor: usize,
     total: usize,
     per_monitor: bool,
 ) {
@@ -5903,7 +5903,7 @@ fn distribute_workspaces(
         let count = if per_monitor {
             total
         } else {
-            let off = (idx + n - primary % n) % n;
+            let off = (idx + n - anchor % n) % n;
             if off >= total {
                 0
             } else {
@@ -12582,7 +12582,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     // collate onto a surviving monitor instead of all collapsing onto that
     // monitor's active workspace.
     let old_n = mgr.monitors.len().max(1);
-    let old_primary = mgr.primary;
+    let old_anchor = mgr.workspace_anchor;
     let per_monitor = mgr.cfg.per_monitor;
     // Remember which physical monitor was focused — its index shifts when a
     // monitor to its left is removed, so a bare range-clamp would leave focus
@@ -12601,7 +12601,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
             let global = if per_monitor {
                 wi
             } else {
-                let off = (mi + old_n - old_primary % old_n) % old_n;
+                let off = (mi + old_n - old_anchor % old_n) % old_n;
                 wi * old_n + off
             };
             for &h in &ws.windows {
@@ -12621,7 +12621,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     let mut strips: Vec<(isize, usize, usize, Strip, Option<&'static str>)> = Vec::new();
     for (mi, mon) in mgr.monitors.iter_mut().enumerate() {
         for (wi, ws) in mon.workspaces.iter_mut().enumerate() {
-            let global = wi * old_n + (mi + old_n - old_primary % old_n) % old_n;
+            let global = wi * old_n + (mi + old_n - old_anchor % old_n) % old_n;
             strips.push((
                 mon.hmon,
                 wi,
@@ -12633,7 +12633,14 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     }
     let mut fresh = enumerate_monitors();
     let primary = primary_index(&fresh);
-    distribute_workspaces(&mut fresh, primary, mgr.cfg.workspaces, mgr.cfg.per_monitor);
+    let workspace_anchor =
+        config::workspace_anchor_index(fresh.len(), primary, mgr.cfg.workspace_anchor);
+    distribute_workspaces(
+        &mut fresh,
+        workspace_anchor,
+        mgr.cfg.workspaces,
+        mgr.cfg.per_monitor,
+    );
     for mon in fresh.iter_mut() {
         if let Some((_, a)) = old_active.iter().find(|(hm, _)| *hm == mon.hmon) {
             if *a < mon.workspaces.len() {
@@ -12644,6 +12651,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     reserve_bar(&mut fresh, &mgr.cfg);
     mgr.monitors = fresh;
     mgr.primary = primary;
+    mgr.workspace_anchor = workspace_anchor;
     // New monitors / work areas: new crop targets, every old crop stale.
     wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
     // Re-resolve focus to the same physical monitor (its index may have moved);
@@ -12799,9 +12807,18 @@ unsafe fn log_monitors(mgr: &Manager) {
     } else {
         "shared"
     };
+    let anchor = if mgr.cfg.per_monitor {
+        "focused"
+    } else {
+        match mgr.cfg.workspace_anchor {
+            config::WorkspaceAnchor::Primary => "primary",
+            config::WorkspaceAnchor::Left => "left",
+            config::WorkspaceAnchor::Right => "right",
+        }
+    };
     for (i, m) in mgr.monitors.iter().enumerate() {
         log_debug!(
-            "monitor {i}: hmon={:#x} full={:?} work={:?} dpi={} layout={} active={} primary={} workspace_mode={mode}",
+            "monitor {i}: hmon={:#x} full={:?} work={:?} dpi={} layout={} active={} primary={} workspace_anchor={anchor} workspace_mode={mode}",
             m.hmon,
             m.full,
             m.work_area,
@@ -13729,13 +13746,17 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 }
             }
         }
-        Cmd::Reload(cfg, full) => {
+        Cmd::Reload(mut cfg, full) => {
             // Redo only what the new values change: a colour-only save used to
             // unstyle, re-tile and restyle every window (a visible flash and a
             // full layout pass). Diffed here against mgr.cfg, not
             // in the watcher: apply_theme has already replaced UI_CFG, and
             // mgr.cfg also holds runtime changes the file resets (Alt+H/L
             // master_ratio, layout switches), which must still re-tile.
+            if cfg.workspace_anchor != mgr.cfg.workspace_anchor {
+                log_info!("workspace_anchor changed; restart Okna to apply it");
+                cfg.workspace_anchor = mgr.cfg.workspace_anchor;
+            }
             let mut g = if full {
                 config::ReloadGroups::full()
             } else {
@@ -13794,7 +13815,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // recreated on the main thread (WM_RELOAD -> ensure_bars).
                 distribute_workspaces(
                     &mut mgr.monitors,
-                    mgr.primary,
+                    mgr.workspace_anchor,
                     mgr.cfg.workspaces,
                     mgr.cfg.per_monitor,
                 );
@@ -16273,7 +16294,7 @@ unsafe fn update_bar(mgr: &Manager) {
             }
         }
         // Pill numbers: per_monitor shows 1..count; shared shows this monitor's
-        // slice of the global numbering, which starts at the primary monitor.
+        // slice of the global numbering, which starts at workspace_anchor.
         let labels: Vec<String> = slots
             .iter()
             .map(|&local| {
@@ -19905,10 +19926,22 @@ fn manager_loop(cfg: Config) {
     raise_current_thread(ThreadRole::Manager);
     let mut mgr = unsafe {
         let mut monitors = enumerate_monitors();
-        // The main monitor (contains the origin 0,0) owns workspace 1 and gets
-        // initial focus.
+        // The selected anchor owns workspace 1 in shared mode and gets initial
+        // focus. Per-monitor mode starts on the Windows primary display.
         let primary = primary_index(&monitors);
-        distribute_workspaces(&mut monitors, primary, cfg.workspaces, cfg.per_monitor);
+        let workspace_anchor =
+            config::workspace_anchor_index(monitors.len(), primary, cfg.workspace_anchor);
+        let initial_focus = if cfg.per_monitor {
+            primary
+        } else {
+            workspace_anchor
+        };
+        distribute_workspaces(
+            &mut monitors,
+            workspace_anchor,
+            cfg.workspaces,
+            cfg.per_monitor,
+        );
         if cfg.persist_state {
             for (monitor, active) in monitors.iter_mut().zip(load_active_state()) {
                 monitor.active = active.min(monitor.workspaces.len().saturating_sub(1));
@@ -19917,8 +19950,9 @@ fn manager_loop(cfg: Config) {
         reserve_bar(&mut monitors, &cfg);
         let mut m = Manager {
             monitors,
-            focused_mon: primary,
+            focused_mon: initial_focus,
             primary,
+            workspace_anchor,
             tiling: cfg.start_tiled,
             cfg,
             pending_launch_mon: 0,
@@ -19935,7 +19969,7 @@ fn manager_loop(cfg: Config) {
         // Warm the wallpaper cache now, not on the first animation. Until it
         // lands (one render, ~60-110 ms) glides place instantly.
         wp_publish(&m.monitors, &m.cfg, std::time::Duration::ZERO, false);
-        queue_workspace_wallpaper(&m, primary, m.monitors[primary].active);
+        queue_workspace_wallpaper(&m, initial_focus, m.monitors[initial_focus].active);
         if m.tiling {
             // Instant, never the glide (ANIM-16): the motion handshake (overlay
             // up, DwmFlush; bounded by the 250 ms wait) held back the
@@ -28356,11 +28390,49 @@ mod tests {
             monitors: mons,
             focused_mon: 0,
             primary: 0,
+            workspace_anchor: 0,
             tiling: true,
             cfg: Config::defaults(),
             pending_launch_mon: 0,
             natural: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn shared_workspace_anchor_can_be_left_or_right_independent_of_primary() {
+        let mut mgr = test_manager(2, 2);
+        mgr.primary = 0;
+        assert_eq!(
+            config::workspace_anchor_index(
+                mgr.monitors.len(),
+                1,
+                config::WorkspaceAnchor::Primary,
+            ),
+            1
+        );
+        mgr.workspace_anchor = config::workspace_anchor_index(
+            mgr.monitors.len(),
+            mgr.primary,
+            config::WorkspaceAnchor::Right,
+        );
+        let anchor = mgr.workspace_anchor;
+        distribute_workspaces(&mut mgr.monitors, anchor, 3, false);
+        assert_eq!(mgr.workspace_anchor, 1);
+        assert_eq!(mgr.monitors[0].workspaces.len(), 1);
+        assert_eq!(mgr.monitors[1].workspaces.len(), 2);
+        assert_eq!(mgr.global_to_ml(0), (1, 0));
+        assert_eq!(mgr.global_to_ml(1), (0, 0));
+        assert_eq!(mgr.ml_to_global(1, 0), 0);
+        assert_eq!(mgr.ml_to_global(0, 0), 1);
+
+        mgr.workspace_anchor = config::workspace_anchor_index(
+            mgr.monitors.len(),
+            mgr.primary,
+            config::WorkspaceAnchor::Left,
+        );
+        assert_eq!(mgr.workspace_anchor, 0);
+        assert_eq!(mgr.global_to_ml(0), (0, 0));
+        assert_eq!(mgr.global_to_ml(1), (1, 0));
     }
 
     /// Every tracked window appears exactly once across every workspace, and
