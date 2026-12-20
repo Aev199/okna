@@ -56,9 +56,9 @@ jobs:
           $cargoHome = Join-Path $env:USERPROFILE ".cargo"
           $rustupHome = Join-Path $env:USERPROFILE ".rustup"
 
-          $workspaceGrant = "$($userSid):(OI)(CI)M"
-          $cargoGrant = "$($userSid):(OI)(CI)M"
-          $rustupGrant = "$($userSid):(OI)(CI)RX"
+          $workspaceGrant = "*$($userSid):(OI)(CI)M"
+          $cargoGrant = "*$($userSid):(OI)(CI)M"
+          $rustupGrant = "*$($userSid):(OI)(CI)RX"
           foreach ($item in @(
             @{ Path = $workspace; Grant = $workspaceGrant },
             @{ Path = $cargoHome; Grant = $cargoGrant },
