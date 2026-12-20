@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 330518)
-... 273494 bytes omitted ...
-
 // astur — Alt-drag move/resize for Windows
 //
 // Hold LEFT ALT, then:
@@ -4570,7 +4567,22625 @@ impl Strip {
 
     /// Alt+Shift+T. The tile it was pressed on becomes the shown tab.
     fn toggle_tabbed(&mut self, h: isize, default: f32) {
-        let m = self.col_mut(h, defau…162152 tokens truncated…grown by 32 and clamped.
+        let m = self.col_mut(h, default);
+        m.tabbed = !m.tabbed;
+        m.active = h;
+    }
+
+    /// Remember `h` as its column's last-focused tile (ColMeta::active).
+    fn note_focus(&mut self, h: isize) {
+        if let Some(m) = self.col_of.get(&h).and_then(|id| self.cols.get_mut(id)) {
+            m.active = h;
+        }
+    }
+
+    fn tile_weight(&self, h: isize) -> f32 {
+        self.weights
+            .get(&h)
+            .copied()
+            .filter(|w| *w > 0.0 && w.is_finite())
+            .unwrap_or(1.0)
+    }
+
+    /// `h`'s column and its share of that column's height; None when `h` is
+    /// not in the strip or alone in its column (nothing to share).
+    fn tile_share(&self, tiled: &[isize], h: isize) -> Option<(Vec<isize>, f32)> {
+        let mut cols = self.columns(tiled);
+        let (ci, _) = locate_tile(&cols, h)?;
+        let col = cols.swap_remove(ci);
+        if col.len() < 2 {
+            return None;
+        }
+        let total: f32 = col.iter().map(|&w| self.tile_weight(w)).sum();
+        let share = self.tile_weight(h) / total;
+        Some((col, share))
+    }
+
+    /// `h` takes `share` of its column (clamped 0.1..=0.9), the others split
+    /// the rest equally (Alt+Shift+R).
+    fn set_tile_height(&mut self, tiled: &[isize], h: isize, share: f32) -> bool {
+        let Some((col, _)) = self.tile_share(tiled, h) else {
+            return false;
+        };
+        let p = share.clamp(0.1, 0.9);
+        let rest = (1.0 - p) / (col.len() - 1) as f32;
+        for w in col {
+            self.weights.insert(w, if w == h { p } else { rest });
+        }
+        true
+    }
+
+    /// Alt+Shift+H / L: `h`'s share by `delta` (clamped 0.1..=0.9); the
+    /// others keep their proportions among themselves.
+    fn adjust_tile_height(&mut self, tiled: &[isize], h: isize, delta: f32) -> bool {
+        let Some((col, cur)) = self.tile_share(tiled, h) else {
+            return false;
+        };
+        let new = (cur + delta).clamp(0.1, 0.9);
+        let total: f32 = col.iter().map(|&w| self.tile_weight(w)).sum();
+        // cur < 1: at least two tiles, every weight positive.
+        let scale = (1.0 - new) / (1.0 - cur);
+        let shares: Vec<(isize, f32)> = col
+            .iter()
+            .map(|&w| {
+                let s = if w == h {
+                    new
+                } else {
+                    self.tile_weight(w) / total * scale
+                };
+                (w, s)
+            })
+            .collect();
+        self.weights.extend(shares);
+        true
+    }
+
+    /// Alt+Shift+R: the next `scroll_height_presets` entry for `h`.
+    fn cycle_tile_height(&mut self, tiled: &[isize], h: isize, presets: &[f32]) -> bool {
+        let Some((_, cur)) = self.tile_share(tiled, h) else {
+            return false;
+        };
+        self.set_tile_height(tiled, h, next_preset(presets, cur))
+    }
+}
+
+/// (column, tile) of `h` in `cols`.
+fn locate_tile(cols: &[Vec<isize>], h: isize) -> Option<(usize, usize)> {
+    cols.iter()
+        .enumerate()
+        .find_map(|(ci, c)| c.iter().position(|&w| w == h).map(|ti| (ci, ti)))
+}
+
+/// The neighbour of index `i` one step in `dir`'s direction among `len`, or
+/// None past either end (or for a zero `dir`).
+fn step(i: usize, dir: i32, len: usize) -> Option<usize> {
+    match dir.signum() {
+        -1 => i.checked_sub(1),
+        1 => (i + 1 < len).then_some(i + 1),
+        _ => None,
+    }
+}
+
+/// Rewrite the tiled windows of `windows` into `order` (the same windows,
+/// reordered), leaving every other window (floating, minimised, dead) at its
+/// index, so a column op never moves a window it does not act on.
+/// Swap windows `a` and `b` in `windows` by position; nothing when either is
+/// missing.
+fn swap_windows(windows: &mut [isize], a: isize, b: isize) {
+    let ia = windows.iter().position(|&w| w == a);
+    let ib = windows.iter().position(|&w| w == b);
+    if let (Some(ia), Some(ib)) = (ia, ib) {
+        windows.swap(ia, ib);
+    }
+}
+
+fn write_tiled_order(windows: &mut [isize], order: &[isize]) {
+    let mut next = order.iter();
+    for w in windows.iter_mut() {
+        if order.contains(w) {
+            if let Some(&n) = next.next() {
+                *w = n;
+            }
+        }
+    }
+}
+
+/// `scroll_center` as the geometry's enum (the parser only lets these three
+/// through).
+fn center_mode(s: &str) -> Center {
+    match s {
+        "always" => Center::Always,
+        "on-overflow" => Center::OnOverflow,
+        _ => Center::Never,
+    }
+}
+
+/// The scrolling arm of workspace_layout (pure): a screen rect per window
+/// of `tiled`, column-major, which is `tiled` order since columns are runs
+/// of it. Rects may be off-screen (PlaceMap decides peek or park). Empty on
+/// a degenerate area, which leaves every window where it is.
+fn strip_rects(
+    strip: &Strip,
+    tiled: &[isize],
+    focused: isize,
+    tile: (RECT, i32, i32),
+    cfg: &Config,
+    tab_h: i32,
+    vertical: bool,
+) -> Vec<RECT> {
+    strip_out(strip, tiled, focused, tile, cfg, tab_h, vertical).tiles
+}
+
+/// The tile area's length along the strip: its width, or its height on a
+/// vertical strip. Every 1-D strip function (base, clamp, scroll) gets it.
+fn strip_len(view: RECT, vertical: bool) -> i32 {
+    if vertical {
+        view.bottom - view.top
+    } else {
+        view.right - view.left
+    }
+}
+
+/// strip_rects with the tab-bar rects too (layout::StripOut), so the tab
+/// bars sit exactly where the placement left room for them. `tile` is the
+/// strip's (tile area, outer gap, peek px) and `vertical` its axis:
+/// Manager::strip_tile.
+fn strip_out(
+    strip: &Strip,
+    tiled: &[isize],
+    focused: isize,
+    (area, outer, peek): (RECT, i32, i32),
+    cfg: &Config,
+    tab_h: i32,
+    vertical: bool,
+) -> StripOut {
+    let scs = strip.strip_cols(&strip.columns(tiled), focused, cfg.scroll_default_width);
+    let len = strip_len(area, vertical);
+    let widths: Vec<f32> = scs.iter().map(|c| c.width).collect();
+    let spans = strip_spans(
+        strip_base(len, &widths, peek, outer, cfg.inner_gap).0,
+        &widths,
+        outer,
+        cfg.inner_gap,
+    );
+    // A strip that fits sits centred (#27); a vertical one at the top (D2).
+    let offset = clamp_offset(len, &spans, outer, strip.offset, !vertical);
+    if vertical {
+        strip_layout_v(area, &scs, offset, outer, cfg.inner_gap, tab_h, peek)
+    } else {
+        strip_layout(area, &scs, offset, outer, cfg.inner_gap, tab_h, peek)
+    }
+}
+
+/// The offset that shows the column holding `focused`, per `mode`
+/// (ensure_visible passes `scroll_center`, Alt+C Center::Always; pure),
+/// starting from the stored offset, or from it realigned when `snap`
+/// (layout::snap_offset). None when `focused` is not in the strip and
+/// there is nothing to snap.
+#[allow(clippy::too_many_arguments)]
+fn strip_show_offset(
+    strip: &Strip,
+    tiled: &[isize],
+    focused: isize,
+    (area, outer, peek): (RECT, i32, i32),
+    cfg: &Config,
+    mode: Center,
+    vertical: bool,
+    snap: bool,
+) -> Option<i32> {
+    let cols = strip.columns(tiled);
+    // A focus off the strip (floating, e.g. Settings) has no column to show,
+    // but a snap still applies: scroll_to_show then only clamps.
+    let ci = match locate_tile(&cols, focused) {
+        Some((ci, _)) => ci,
+        None if snap => usize::MAX,
+        None => return None,
+    };
+    let widths: Vec<f32> = strip
+        .strip_cols(&cols, focused, cfg.scroll_default_width)
+        .iter()
+        .map(|c| c.width)
+        .collect();
+    let len = strip_len(area, vertical);
+    let (base, p) = strip_base(len, &widths, peek, outer, cfg.inner_gap);
+    let spans = strip_spans(base, &widths, outer, cfg.inner_gap);
+    let offset = if snap {
+        snap_offset(len, &spans, outer, p, strip.offset, !vertical)
+    } else {
+        strip.offset
+    };
+    Some(scroll_to_show(
+        len, &spans, outer, p, ci, offset, mode, !vertical,
+    ))
+}
+
+/// The column `n` columns over from `from` among `len`, clamped to the strip
+/// (a fast wheel spin stops at the end). With the focus outside the strip
+/// (`from` None: floating, none) n > 0 starts at the first column and n < 0
+/// at the last. None when nothing would move: an empty strip, n = 0, or
+/// already at that end, which Alt+Left/Right turns into the adjacent monitor.
+fn column_target(from: Option<usize>, n: i32, len: usize) -> Option<usize> {
+    if len == 0 || n == 0 {
+        return None;
+    }
+    let to = match from {
+        Some(c) => (c as i64 + n as i64).clamp(0, len as i64 - 1) as usize,
+        None if n > 0 => 0,
+        None => len - 1,
+    };
+    (Some(to) != from).then_some(to)
+}
+
+/// The scrolling drop zone of an Alt+left-drag released at `pt`
+/// (plan/scrolling.md "Keys"). On window `t` (rect `r`): the left quarter is
+/// a new column before it, the right quarter one after it, the middle its own
+/// column right under it. On no window: None (stay put) inside the dragged
+/// window's own slot `own`, since a drag that went nowhere must not reorder;
+/// between the outermost of the strip's `tiles` on `view` (the work area), a
+/// gap, the nearest of them by x (then y) under the same quarter rule (the slot
+/// between two columns either way), an inactive tab (`hidden`, same rect as
+/// the shown one) losing ties; elsewhere a new column at the strip end on
+/// that side of the tiles (of `view` when there are none).
+fn drop_zone(
+    pt: POINT,
+    target: Option<(isize, RECT)>,
+    own: Option<RECT>,
+    view: RECT,
+    tiles: &[(isize, RECT)],
+    hidden: &[isize],
+) -> Option<DropAt> {
+    let inside = |o: RECT| pt.x >= o.left && pt.x < o.right && pt.y >= o.top && pt.y < o.bottom;
+    if target.is_none() && own.is_some_and(inside) {
+        return None;
+    }
+    let shown = tiles
+        .iter()
+        .filter(|(_, r)| r.left < view.right && r.right > view.left);
+    let lo = shown.clone().map(|(_, r)| r.left).min().unwrap_or(i32::MAX);
+    let hi = shown
+        .clone()
+        .map(|(_, r)| r.right)
+        .max()
+        .unwrap_or(i32::MIN);
+    let dist = |r: &RECT| (r.left - pt.x).max(pt.x - r.right + 1).max(0);
+    let gap = (lo <= pt.x && pt.x < hi)
+        .then(|| {
+            // Ties by x (a stacked column): the nearest tile starting above
+            // the point, so Below fills the gap it is in; else the top one.
+            let dy = |r: &RECT| (r.top - pt.y).max(pt.y - r.bottom + 1).max(0);
+            shown
+                .min_by_key(|(t, r)| (dist(r), r.top > pt.y, dy(r), hidden.contains(t)))
+                .copied()
+        })
+        .flatten();
+    if let Some((t, r)) = target.or(gap) {
+        let q = (r.right - r.left) / 4;
+        return Some(if pt.x < r.left + q {
+            DropAt::Before(t)
+        } else if pt.x >= r.right - q {
+            DropAt::After(t)
+        } else {
+            DropAt::Below(t)
+        });
+    }
+    // Outside the tiles (a point inside them always has a gap): the end on
+    // that side, so a start-aligned vertical strip that fits works too.
+    let mid = if lo < hi {
+        lo
+    } else {
+        (view.left + view.right) / 2
+    };
+    Some(if pt.x < mid {
+        DropAt::First
+    } else {
+        DropAt::Last
+    })
+}
+
+/// How far an Alt+right-drag edge must move to count: a vertical drag rarely
+/// keeps x exact, and a stray pixel would pin the column's width.
+const RESIZE_SLOP_PX: i32 = 2;
+
+/// What an Alt+right-drag release changed on a strip tile: its new visible
+/// width and height, each None when that size moved by RESIZE_SLOP_PX or
+/// less. `released` and `placed` are window rects (invisible resize borders
+/// included), `slot` the visible frame the layout gave the tile. Pure.
+fn strip_resize(released: RECT, placed: RECT, slot: RECT) -> (Option<i32>, Option<i32>) {
+    let dw = (released.right - released.left) - (placed.right - placed.left);
+    let dh = (released.bottom - released.top) - (placed.bottom - placed.top);
+    let pick = |d: i32, cur: i32| (d.abs() > RESIZE_SLOP_PX).then_some(cur + d);
+    (
+        pick(dw, slot.right - slot.left),
+        pick(dh, slot.bottom - slot.top),
+    )
+}
+
+/// The bar's layout text on a strip `layout`: its short name and the
+/// focused column's position, `scrolling 2/5` (`vertical 2/5` on
+/// scrolling_vertical); `-` when the focus is not in the strip; the layout
+/// alone on an empty strip.
+fn scroll_label(layout: &str, focus_col: Option<usize>, cols: usize) -> String {
+    let short = layout.strip_prefix("scrolling_").unwrap_or(layout);
+    match focus_col {
+        Some(ci) => format!("{short} {}/{cols}", ci + 1),
+        None if cols > 0 => format!("{short} -/{cols}"),
+        None => layout.to_string(),
+    }
+}
+
+/// The scrolling actions of `extra_hotkeys` and the IPC (plan/scrolling.md
+/// "Keys"): one list for both.
+fn scroll_action(name: &str) -> Option<Cmd> {
+    Some(match name {
+        "focus_column_left" => Cmd::ScrollFocus(-1),
+        "focus_column_right" => Cmd::ScrollFocus(1),
+        "move_column_left" => Cmd::ScrollMove(-1),
+        "move_column_right" => Cmd::ScrollMove(1),
+        "cycle_width" => Cmd::CycleWidth,
+        "cycle_height" => Cmd::CycleHeight,
+        "center_column" => Cmd::CenterColumn,
+        "consume_left" => Cmd::ConsumeOrExpel(-1),
+        "consume_right" => Cmd::ConsumeOrExpel(1),
+        "toggle_tabbed" => Cmd::ToggleTabbed,
+        "maximize_column" => Cmd::MaximizeColumn,
+        "first_column" => Cmd::ColumnEdge {
+            last: false,
+            carry: false,
+        },
+        "last_column" => Cmd::ColumnEdge {
+            last: true,
+            carry: false,
+        },
+        _ => return None,
+    })
+}
+
+/// One physical display: its own workspaces, tiled on its own work area.
+struct Monitor {
+    hmon: isize,     // HMONITOR (raw) — identity across enumerations
+    full: RECT,      // whole monitor (rcMonitor): off-screen tests need it, not the work area
+    base_work: RECT, // taskbar-excluded area, before the bar is subtracted
+    work_area: RECT, // tiling area (base_work minus the status bar)
+    gaps: [i32; 4],  // outer gap per edge (top, right, bottom, left), set by reserve_bar
+    workspaces: Vec<Workspace>,
+    active: usize, // index of the currently-shown workspace
+}
+
+impl Monitor {
+    fn new(hmon: isize, work_area: RECT, count: usize) -> Self {
+        let mut workspaces = Vec::with_capacity(count);
+        for _ in 0..count {
+            workspaces.push(Workspace::new());
+        }
+        Monitor {
+            hmon,
+            full: work_area,
+            base_work: work_area,
+            work_area,
+            gaps: [0; 4],
+            workspaces,
+            active: 0,
+        }
+    }
+
+    /// Where tiles go and the outer gap every layout keeps there: the work
+    /// area with this monitor's per-edge gaps folded in (layout::edge_inset).
+    /// Every tile-geometry path reads this, never work_area + cfg.outer_gap.
+    fn tile_area(&self) -> (RECT, i32) {
+        edge_inset(self.work_area, self.gaps)
+    }
+}
+
+/// One queued switch command, resolved against a burst's virtual state.
+#[derive(Debug, PartialEq)]
+enum SwitchStep {
+    /// Would show (monitor, local workspace).
+    To(usize, usize),
+    /// Changes nothing today: `process` returns before any effect.
+    NoOp,
+    /// Not foldable: another command, or a switch for another monitor.
+    Stop,
+}
+
+struct Manager {
+    monitors: Vec<Monitor>,
+    focused_mon: usize,
+    primary: usize, // index of the main monitor; workspace 1 starts here
+    tiling: bool,
+    cfg: Config,
+    // HMONITOR a launched terminal/browser should land on (the cursor's monitor at
+    // launch time); consumed by the next Add. 0 = none.
+    pending_launch_mon: isize,
+    /// Each window's mosaic natural size (#27), visible frame in DIPs: the
+    /// size it opened at (natural_note) or was last given (drag, Alt+H/L,
+    /// unfloat). The window's, not a workspace's, so it travels with it;
+    /// pruned on destroy (Cmd::Remove), kept across a close-to-tray hide.
+    /// Stored fitted to the tile area (natural_store). Not persisted.
+    natural: HashMap<isize, (i32, i32)>,
+}
+
+impl Manager {
+    fn mon_by_hmon(&self, raw: isize) -> Option<usize> {
+        self.monitors.iter().position(|m| m.hmon == raw)
+    }
+
+    /// Workspace (mi, wi)'s layout, one of config::LAYOUTS (#28): its runtime
+    /// switch, else its `workspace_layouts` entry, else its monitor's layout
+    /// by position (monitor 1 = leftmost), so after a display change a screen
+    /// gets what a restart would give it (#33). "" for no such workspace.
+    fn layout(&self, mi: usize, wi: usize) -> &str {
+        match self.monitors.get(mi).and_then(|m| m.workspaces.get(wi)) {
+            Some(ws) => match ws.layout {
+                Some(l) => l,
+                None => self.cfg.layout_for_workspace(self.ml_to_global(mi, wi), mi),
+            },
+            None => "",
+        }
+    }
+
+    /// The layout monitor `mi` shows: its active workspace's.
+    fn active_layout(&self, mi: usize) -> &str {
+        self.layout(mi, self.monitors.get(mi).map_or(0, |m| m.active))
+    }
+
+    /// Monitor `mi`'s (tile_area, outer gap, `scroll_peek` in px at its
+    /// DPI) and whether workspace `wi`'s strip axis is vertical
+    /// (`scrolling_vertical`): what every strip-geometry path reads
+    /// (placement, scroll, Alt+C, tab bars, Alt+right-drag size, peek
+    /// slivers), each sizing columns through layout::strip_base. `mi` must
+    /// exist.
+    unsafe fn strip_tile(&self, mi: usize, wi: usize) -> ((RECT, i32, i32), bool) {
+        let vertical = config::strip_vertical(self.layout(mi, wi));
+        let m = &self.monitors[mi];
+        let (area, outer) = m.tile_area();
+        let peek = dpi_px(self.cfg.scroll_peek, monitor_dpi(m.hmon));
+        ((area, outer, peek), vertical)
+    }
+
+    /// Map a global (shared-mode) workspace index to (monitor, local workspace).
+    /// Numbering starts at the primary monitor and rotates outward, so ws1 is
+    /// always on the user's main screen. In per_monitor mode it targets the
+    /// currently-focused monitor.
+    fn global_to_ml(&self, i: usize) -> (usize, usize) {
+        self.global_to_ml_at(i, self.focused_mon)
+    }
+
+    /// `global_to_ml` with `focus` standing in for the focused monitor, so a
+    /// burst of queued switches can be resolved against where the earlier
+    /// ones in it would have left focus (see `fold_switches`).
+    fn global_to_ml_at(&self, i: usize, focus: usize) -> (usize, usize) {
+        if self.cfg.per_monitor {
+            (focus.min(self.monitors.len().saturating_sub(1)), i)
+        } else {
+            let n = self.monitors.len().max(1);
+            ((self.primary + (i % n)) % n, i / n)
+        }
+    }
+
+    /// Where `cmd` would switch, resolved exactly as `process` resolves a
+    /// Switch / BarCycle, but against a virtual focused monitor `focus` and,
+    /// once a burst is under way, its monitor and virtual active workspace
+    /// `on`. Pure: reads the model only.
+    fn switch_step(&self, cmd: &Cmd, focus: usize, on: Option<(usize, usize)>) -> SwitchStep {
+        let (mi, ws) = match *cmd {
+            Cmd::Switch(i) => {
+                if i >= self.cfg.workspaces || self.monitors.is_empty() {
+                    return SwitchStep::NoOp;
+                }
+                let (mi, local) = self.global_to_ml_at(i, focus);
+                if mi >= self.monitors.len() || local >= self.monitors[mi].workspaces.len() {
+                    return SwitchStep::NoOp;
+                }
+                (mi, local)
+            }
+            Cmd::BarCycle(hmon, d) => {
+                let Some(mi) = self.mon_by_hmon(hmon) else {
+                    return SwitchStep::NoOp;
+                };
+                let count = self.monitors[mi].workspaces.len();
+                if count <= 1 {
+                    return SwitchStep::NoOp;
+                }
+                // A delta applies to wherever the burst has got to, not to the
+                // real active workspace: [Switch(a), BarCycle(+1)] ends on a+1.
+                let cur = match on {
+                    Some((m, a)) if m == mi => a,
+                    _ => self.monitors[mi].active,
+                };
+                (mi, (cur as i32 + d).rem_euclid(count as i32) as usize)
+            }
+            _ => return SwitchStep::Stop,
+        };
+        match on {
+            Some((m, _)) if m != mi => SwitchStep::Stop,
+            _ => SwitchStep::To(mi, ws),
+        }
+    }
+
+    /// Fold `first` (a Switch or BarCycle just popped) and the Switch /
+    /// BarCycle commands queued directly behind it for the same monitor into
+    /// the one workspace the run ends on (SWITCH-17). Commands are applied in
+    /// order against the virtual state, so a later Switch overrides earlier
+    /// deltas and a no-op (bad index, unknown monitor) never becomes the
+    /// target. Pops what it folds from `q`, and stops without popping at any
+    /// other command (Focused, Add, MoveToWs, Extra: never looked inside) and
+    /// at a switch for another monitor, so ordering against everything else
+    /// is kept. Pure: the caller holds CMDQ, which the LL keyboard hook pushes
+    /// through, so no Win32 call and no switch may happen in here.
+    /// Returns (monitor, workspace) or None when all were no-ops, and how many
+    /// commands it popped.
+    fn fold_switches(&self, first: &Cmd, q: &mut VecDeque<Cmd>) -> (Option<(usize, usize)>, usize) {
+        let mut focus = self.focused_mon;
+        let mut on: Option<(usize, usize)> = None;
+        let apply = |cmd: &Cmd, focus: &mut usize, on: &mut Option<(usize, usize)>| {
+            match self.switch_step(cmd, *focus, *on) {
+                SwitchStep::To(mi, ws) => {
+                    // Every effective Switch / BarCycle sets focused_mon.
+                    *focus = mi;
+                    *on = Some((mi, ws));
+                    true
+                }
+                SwitchStep::NoOp => true,
+                SwitchStep::Stop => false,
+            }
+        };
+        apply(first, &mut focus, &mut on);
+        let mut popped = 0;
+        while let Some(next) = q.front() {
+            if !apply(next, &mut focus, &mut on) {
+                break;
+            }
+            q.pop_front();
+            popped += 1;
+        }
+        (on, popped)
+    }
+
+    /// Inverse of `global_to_ml` for shared mode: the global workspace number a
+    /// monitor's local workspace belongs to.
+    fn ml_to_global(&self, mi: usize, local: usize) -> usize {
+        if self.cfg.per_monitor {
+            local
+        } else {
+            let n = self.monitors.len().max(1);
+            let off = (mi + n - self.primary % n) % n;
+            local * n + off
+        }
+    }
+
+    /// Locate a tracked window as (monitor index, workspace index).
+    ///
+    /// O(1) via the INDEX snapshot (rebuilt by sync_managed after every command);
+    /// falls back to a linear scan for handles added within the current command,
+    /// before the next reindex, so it can never miss a live window.
+    fn locate(&self, h: isize) -> Option<(usize, usize)> {
+        if let Some(map) = INDEX.lock().unwrap().as_ref() {
+            if let Some(&p) = map.get(&h) {
+                // Guard against a stale entry from a since-moved window.
+                if self
+                    .monitors
+                    .get(p.0)
+                    .and_then(|m| m.workspaces.get(p.1))
+                    .is_some_and(|ws| ws.windows.contains(&h))
+                {
+                    return Some(p);
+                }
+            }
+        }
+        for (mi, m) in self.monitors.iter().enumerate() {
+            for (wi, ws) in m.workspaces.iter().enumerate() {
+                if ws.windows.contains(&h) {
+                    return Some((mi, wi));
+                }
+            }
+        }
+        None
+    }
+
+    /// Remove `h` from whichever workspace owns it. Returns where it was and
+    /// whether it was FLOATING there, and repairs that workspace's focus.
+    ///
+    /// This exists because the same three lines were open-coded at five call
+    /// sites, and two of them forgot `floating` — so `Alt+Shift+3` on a floating
+    /// window silently re-tiled it (review B-07). Membership changes go through
+    /// here or through `move_window`; nothing else touches `windows`/`floating`.
+    ///
+    /// On a scrolling monitor focus passes to h's strip neighbour
+    /// (`Workspace::focus_after_removal`) and the strip scrolls to keep it in
+    /// view; the caller retiles.
+    fn detach_window(&mut self, h: isize) -> Option<(usize, usize, bool)> {
+        let (mi, wi) = self.locate(h)?;
+        let scrolling = config::is_strip(self.layout(mi, wi));
+        let ws = self.monitors.get_mut(mi)?.workspaces.get_mut(wi)?;
+        let was_floating = ws.floating.contains(&h);
+        // Read before h leaves. h counts as tiled even when it is already
+        // destroyed (Cmd::Remove runs after the fact).
+        let next = if scrolling && ws.focused == h && !was_floating {
+            let live = unsafe { tiled_windows(ws) };
+            let tiled: Vec<isize> = ws
+                .windows
+                .iter()
+                .copied()
+                .filter(|w| *w == h || live.contains(w))
+                .collect();
+            ws.focus_after_removal(&tiled, h)
+        } else {
+            None
+        };
+        ws.windows.retain(|&x| x != h);
+        ws.floating.retain(|&x| x != h);
+        ws.strip.forget(h);
+        if ws.focused == h {
+            ws.focused = 0; // gone, so focus_target picks a window that is left
+            ws.focused = next.unwrap_or_else(|| focus_target(ws));
+        }
+        if scrolling {
+            unsafe { ensure_visible(self, mi, wi) };
+        }
+        Some((mi, wi, was_floating))
+    }
+
+    /// Move `h` to (`to_mi`, `to_wi`), CARRYING its floating flag, and give it
+    /// that workspace's focus. `at` is where it lands (a drag dropped onto a
+    /// window or a scrolling drop zone, see insert_window); `None` is the
+    /// default (the end, or right of the focused column on scrolling).
+    ///
+    /// Returns false when the window is untracked or the destination does not
+    /// exist — in which case nothing is changed, so a caller can never lose a
+    /// window by moving it somewhere invalid.
+    fn move_window(&mut self, h: isize, to_mi: usize, to_wi: usize, at: Option<DropAt>) -> bool {
+        if self
+            .monitors
+            .get(to_mi)
+            .and_then(|m| m.workspaces.get(to_wi))
+            .is_none()
+        {
+            return false;
+        }
+        let Some((_, _, was_floating)) = self.detach_window(h) else {
+            return false;
+        };
+        self.insert_window(h, to_mi, to_wi, at, was_floating);
+        true
+    }
+
+    /// Add `h` (in no workspace) to (`mi`, `wi`), which must exist, and give
+    /// it that workspace's focus: the one way a window joins a workspace
+    /// (Cmd::Add, move_window). On a scrolling monitor a tiled window goes
+    /// where a drop zone in `at` says, else becomes a new column right of the
+    /// focused column (plan/scrolling.md "Defaults"), scrolled into view
+    /// either way; elsewhere it goes before `windows` index `at`, or at the
+    /// end.
+    fn insert_window(
+        &mut self,
+        h: isize,
+        mi: usize,
+        wi: usize,
+        at: Option<DropAt>,
+        floating: bool,
+    ) {
+        let scrolling = !floating && config::is_strip(self.layout(mi, wi));
+        let ws = &mut self.monitors[mi].workspaces[wi];
+        if scrolling {
+            let tiled = unsafe { tiled_windows(ws) };
+            ws.insert_in_strip(&tiled, h, at);
+        } else {
+            match at {
+                Some(DropAt::Index(i)) if i <= ws.windows.len() => ws.windows.insert(i, h),
+                _ => ws.windows.push(h),
+            }
+        }
+        if floating {
+            ws.floating.push(h);
+        }
+        ws.focused = h;
+        if scrolling {
+            unsafe { ensure_visible(self, mi, wi) };
+        }
+    }
+
+    /// The focused window of the focused monitor's active workspace (0 = none),
+    /// with its (monitor, workspace) — the `mi`/`a`/`focused` dance that was
+    /// repeated ~20 times.
+    fn focused(&self) -> (usize, usize, isize) {
+        let mi = self.focused_mon.min(self.monitors.len().saturating_sub(1));
+        let a = self.monitors.get(mi).map(|m| m.active).unwrap_or(0);
+        let h = self
+            .monitors
+            .get(mi)
+            .and_then(|m| m.workspaces.get(a))
+            .map(|ws| ws.focused)
+            .unwrap_or(0);
+        (mi, a, h)
+    }
+
+    /// The scrolling monitor whose full rect holds (x, y): the strip an
+    /// Alt+wheel there scrolls (Cmd::ScrollWheel).
+    fn scroll_mon_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.monitors.iter().enumerate().position(|(mi, m)| {
+            config::is_strip(self.active_layout(mi))
+                && x >= m.full.left
+                && x < m.full.right
+                && y >= m.full.top
+                && y < m.full.bottom
+        })
+    }
+}
+
+/// Read a window's class name.
+unsafe fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = GetClassNameW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RuleAction {
+    Tile,
+    Float,
+    Ignore,
+}
+
+#[derive(Clone, Copy)]
+struct RulePlacement {
+    action: RuleAction,
+    workspace: Option<usize>,
+    monitor: Option<usize>,
+}
+
+fn glob_match(pattern: &str, value: &str) -> bool {
+    let p = pattern.to_ascii_lowercase().into_bytes();
+    let v = value.to_ascii_lowercase().into_bytes();
+    let (mut pi, mut vi, mut star, mut mark) = (0usize, 0usize, None, 0usize);
+    while vi < v.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == v[vi]) {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = vi;
+        } else if let Some(si) = star {
+            pi = si + 1;
+            mark += 1;
+            vi = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn rule_field(pattern: &str, value: &str, contains: bool) -> bool {
+    if pattern.is_empty() {
+        true
+    } else if pattern.contains('*') || pattern.contains('?') {
+        glob_match(pattern, value)
+    } else if contains {
+        value
+            .to_ascii_lowercase()
+            .contains(&pattern.to_ascii_lowercase())
+    } else {
+        pattern.eq_ignore_ascii_case(value)
+    }
+}
+
+unsafe fn match_window_rule(hwnd: HWND) -> Option<RulePlacement> {
+    let class = window_class(hwnd);
+    let title = window_title(hwnd);
+    let exe_path = window_exe(hwnd).unwrap_or_default();
+    let exe_name = std::path::Path::new(&exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&exe_path);
+    WINDOW_RULES.lock().unwrap().iter().find_map(|rule| {
+        let exe_value = if rule.exe.contains('\\') || rule.exe.contains('/') {
+            exe_path.as_str()
+        } else {
+            exe_name
+        };
+        if !rule_field(&rule.exe, exe_value, false)
+            || !rule_field(&rule.class, &class, false)
+            || !rule_field(&rule.title, &title, true)
+        {
+            return None;
+        }
+        let action = match rule.action.as_str() {
+            "tile" => RuleAction::Tile,
+            "float" => RuleAction::Float,
+            "ignore" => RuleAction::Ignore,
+            _ => return None,
+        };
+        Some(RulePlacement {
+            action,
+            workspace: rule.workspace,
+            monitor: rule.monitor,
+        })
+    })
+}
+
+/// Shell/system window classes that must never be tiled. Tooltips, the lock
+/// screen, the task-view/alt-tab surfaces, and various invisible UWP host and
+/// IME windows all show up as top-level windows and would otherwise be grabbed.
+/// Never an app framework's class: this runs before ignore_classes and
+/// window_rules, so no user rule can undo a wrong entry, and it also takes a
+/// window out of fullscreen (bar auto-hide) detection. #13:
+/// `WinUIDesktopWin32WindowClass`, the main window of every WinUI 3 app, sat
+/// here and left WhatsApp, Photos and PowerToys Settings unmanaged. WinUI
+/// transients that are tool windows or owned (Command Palette, Quick Access)
+/// stay out through the style and owner checks; ones that are neither
+/// (PowerToys Advanced Paste, Peek) tile while shown: ignore them by exe in
+/// window_rules, never by re-blocking this class.
+const BLOCK_CLASSES: &[&str] = &[
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "Windows.UI.Core.CoreWindow",
+    "Windows.UI.Composition.DesktopWindowContentBridge",
+    "Windows.Internal.Shell.TabProxyWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "XamlExplorerHostIslandWindow",
+    "ShellExperienceHost",
+    "tooltips_class32",        // generic Win32 tooltips
+    "LockScreenBackstopFrame", // lock screen
+    "LockApp",
+    "EdgeUiInputTopWndClass",
+    "Windows.UI.Input.InputSite.WindowClass",
+    "IME",
+    "MSCTFIME UI",
+    "Default IME",
+    "astur_marker",
+    "astur_bar",
+    "astur_slide",
+    "astur_tabs",
+];
+
+/// Is an already-tracked handle still worth re-homing on a display change?
+/// Deliberately NOT `is_manageable`: that rejects `SW_HIDE`'d windows (every
+/// window on an inactive workspace), which would silently drop and orphan them
+/// when monitors are added/removed. A tracked window only stops being ours when
+/// its window is actually destroyed.
+unsafe fn tracked_window_alive(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && IsWindow(hwnd).as_bool()
+}
+
+/// Can a window with this style never be an app window? Exactly the three
+/// bits `app_surface_reject` refuses on: WS_CHILD, WS_EX_TOOLWINDOW,
+/// WS_EX_NOACTIVATE. Also the EVENT_OBJECT_SHOW prefilter (EVENTS-1): menus,
+/// tooltips and child controls stop costing a fullscreen probe and a Cmd::Add.
+fn show_rejected_by_style(style: u32, exstyle: u32) -> bool {
+    style & WS_CHILD.0 != 0 || exstyle & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+}
+
+/// Is this a visible top-level app surface (including owned presentation/game
+/// popups with no title)? Used by fullscreen detection, not tiling adoption.
+unsafe fn is_app_surface(hwnd: HWND) -> bool {
+    app_surface_reject(hwnd).is_none()
+}
+
+/// `is_app_surface`, saying why not: None = it is one, else the first failed
+/// check. The reasons feed the Cmd::Add rejection probe; one chain, so the
+/// logged reason can never drift from the real decision.
+unsafe fn app_surface_reject(hwnd: HWND) -> Option<&'static str> {
+    if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+        return Some("invisible");
+    }
+    // Never treat our own windows (console, marker, bars) as app surfaces.
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == GetCurrentProcessId() {
+        return Some("own-process");
+    }
+    // Only true top-level roots. Owned presentation popups remain eligible.
+    if GetAncestor(hwnd, GA_ROOT) != hwnd {
+        return Some("not-root");
+    }
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    // Child windows, tool windows, and non-activatable windows (tooltips, OSDs,
+    // the lock-screen overlay, IME candidates) are never real app windows.
+    // The same test the SHOW prefilter applies, so the two cannot drift.
+    if show_rejected_by_style(style, ex) {
+        return Some("style");
+    }
+    // Skip cloaked windows (e.g. UWP ghost windows on other virtual desktops).
+    let mut cloaked = 0u32;
+    let _ = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut _ as *mut c_void,
+        core::mem::size_of::<u32>() as u32,
+    );
+    if cloaked != 0 {
+        return Some("cloaked");
+    }
+    // Reject known shell/desktop classes.
+    let class = window_class(hwnd);
+    if BLOCK_CLASSES.contains(&class.as_str()) {
+        return Some("class");
+    }
+    None
+}
+
+/// Is this a normal top-level application window (not shell/Astur chrome)?
+/// None = yes, else why not (see `app_surface_reject`). Ignored/floating rules
+/// are deliberately not checked: ignored games still need their monitor's
+/// navbar to auto-hide while fullscreen.
+unsafe fn app_window_reject(hwnd: HWND) -> Option<&'static str> {
+    if let Some(why) = app_surface_reject(hwnd) {
+        return Some(why);
+    }
+    // Tiling adopts only unowned, titled main windows. Fullscreen detection uses
+    // is_app_surface directly so owned/no-title presentation windows still count.
+    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+        if !owner.0.is_null() {
+            return Some("owned");
+        }
+    }
+    (GetWindowTextLengthW(hwnd) <= 0).then_some("untitled")
+}
+
+/// Is this a normal top-level application window we should tile?
+unsafe fn is_manageable(hwnd: HWND) -> bool {
+    manage_reject(hwnd).is_none()
+}
+
+/// `is_manageable` with the reason (see `app_surface_reject`).
+unsafe fn manage_reject(hwnd: HWND) -> Option<&'static str> {
+    if let Some(why) = app_window_reject(hwnd) {
+        return Some(why);
+    }
+    // After the cheap checks, so only a would-be tile pays the OpenProcess
+    // and token read. Startup adoption (enum_proc) runs this same chain.
+    if integrity_above_own(hwnd) {
+        return Some("elevated");
+    }
+    let class = window_class(hwnd);
+    if IGNORE_CLASSES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&class))
+    {
+        return Some("ignore_classes");
+    }
+    match_window_rule(hwnd)
+        .is_some_and(|r| r.action == RuleAction::Ignore)
+        .then_some("rule")
+}
+
+const FULLSCREEN_EDGE_TOLERANCE: i32 = 2;
+
+/// Borderless fullscreen windows normally match rcMonitor exactly; tolerate a
+/// tiny DWM border discrepancy. Maximized windows are detected separately via
+/// IsZoomed because their rect stops at the Windows taskbar work area.
+fn rect_covers_monitor(window: RECT, monitor: RECT) -> bool {
+    window.left <= monitor.left + FULLSCREEN_EDGE_TOLERANCE
+        && window.top <= monitor.top + FULLSCREEN_EDGE_TOLERANCE
+        && window.right >= monitor.right - FULLSCREEN_EDGE_TOLERANCE
+        && window.bottom >= monitor.bottom - FULLSCREEN_EDGE_TOLERANCE
+}
+
+/// #32: did the app itself put this tile into borderless fullscreen (F11, a
+/// video, a game) on `monitor`, its slot's monitor, or did the user or app
+/// maximise it after Astur placed it (`zoomed` with a `sent`, on `monitor`:
+/// one moved to another monitor's workspace is placed there)? Placement
+/// leaves such a tile alone: SetWindowPos into the tile is what dropped it
+/// out of fullscreen (and SW_RESTORE out of maximised) on every workspace
+/// reveal. A maximised window with no LAST_SENT entry (just adopted, after a
+/// restart) is tiled as before. Not a captioned one (Chrome/Edge F11 drop
+/// WS_CAPTION, players and games are WS_POPUP), not one Astur itself sized
+/// to the monitor (`sent`, LAST_SENT: a full-monitor tile with no gaps/bar,
+/// even if the app trimmed a pixel off it). No entry (just adopted, after a
+/// restart, after unpark_tracked) is not fullscreen: placing writes one, but
+/// a declined tile never would, so a full-monitor tile would stay full-monitor
+/// for good. Cost: an app already fullscreen when adopted is tiled once.
+fn is_app_fullscreen(
+    zoomed: bool,
+    style: u32,
+    live: RECT,
+    monitor: Option<RECT>,
+    sent: Option<RECT>,
+) -> bool {
+    if zoomed {
+        let (x, y) = ((live.left + live.right) / 2, (live.top + live.bottom) / 2);
+        return sent.is_some()
+            && monitor
+                .is_some_and(|m| (m.left..m.right).contains(&x) && (m.top..m.bottom).contains(&y));
+    }
+    style & WS_CAPTION.0 != WS_CAPTION.0
+        && monitor.is_some_and(|m| {
+            rect_covers_monitor(live, m) && sent.is_some_and(|s| !rect_covers_monitor(s, m))
+        })
+}
+
+/// Does placement leave tile `h` (slot `raw`) as the app has it
+/// (app_fullscreen)? Never on a slot that parks (scrolled off, an inactive
+/// tab): left full-monitor it would cover every other column.
+unsafe fn app_keeps(h: isize, raw: RECT, map: &PlaceMap) -> bool {
+    !map.parks(h, raw) && app_fullscreen(h, raw)
+}
+
+/// is_app_fullscreen for tile `h` whose layout slot is `slot`.
+unsafe fn app_fullscreen(h: isize, slot: RECT) -> bool {
+    let hwnd = hwnd_from(h);
+    let sent = LAST_SENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&h).copied());
+    is_app_fullscreen(
+        IsZoomed(hwnd).as_bool(),
+        GetWindowLongW(hwnd, GWL_STYLE) as u32,
+        window_rect_of(h),
+        nearest_monitor_info(&slot).map(|mi| mi.rcMonitor),
+        sent,
+    )
+}
+
+/// Monitor occupied by this visible maximized/fullscreen app, if any.
+unsafe fn fullscreen_monitor(hwnd: HWND) -> Option<isize> {
+    if !is_app_surface(hwnd) || IsIconic(hwnd).as_bool() {
+        return None;
+    }
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return None;
+    }
+    (IsZoomed(hwnd).as_bool() || rect_covers_monitor(rect, mi.rcMonitor)).then_some(hmon.0 as isize)
+}
+
+fn fullscreen_window_tracked(hwnd: isize) -> bool {
+    FULLSCREEN_WINDOWS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&hwnd))
+}
+
+/// Refresh one app's fullscreen membership. True only on an actual transition,
+/// so resize WinEvents never flood navbar rebuild messages.
+unsafe fn refresh_fullscreen_window(hwnd: HWND) -> bool {
+    let h = hwnd.0 as isize;
+    let monitor = fullscreen_monitor(hwnd);
+    let mut guard = FULLSCREEN_WINDOWS.lock().unwrap();
+    let windows = guard.get_or_insert_with(HashMap::new);
+    if windows.get(&h).copied() == monitor {
+        return false;
+    }
+    windows.remove(&h);
+    if let Some(hmon) = monitor {
+        windows.insert(h, hmon);
+    }
+    true
+}
+
+fn remove_fullscreen_window(hwnd: isize) -> bool {
+    FULLSCREEN_WINDOWS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&hwnd))
+        .is_some()
+}
+
+unsafe extern "system" fn fullscreen_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let windows = &mut *(lparam.0 as *mut HashMap<isize, isize>);
+    if let Some(hmon) = fullscreen_monitor(hwnd) {
+        windows.insert(hwnd.0 as isize, hmon);
+    }
+    BOOL(1)
+}
+
+/// One-time/display-change reconciliation catches fullscreen apps already open
+/// before Astur starts and drops stale monitor handles after topology changes.
+unsafe fn seed_fullscreen_windows() {
+    let mut windows = HashMap::new();
+    let _ = EnumWindows(
+        Some(fullscreen_enum_proc),
+        LPARAM(&mut windows as *mut HashMap<isize, isize> as isize),
+    );
+    *FULLSCREEN_WINDOWS.lock().unwrap() = Some(windows);
+}
+
+fn monitor_has_fullscreen(hmon: isize) -> bool {
+    FULLSCREEN_WINDOWS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.values().any(|&monitor| monitor == hmon))
+}
+
+unsafe fn request_bar_mode_refresh() {
+    let marker = MARKER_HWND.load(Ordering::Relaxed);
+    if marker != 0 {
+        let _ = PostMessageW(hwnd_from(marker), WM_BAR_MODE_CHANGED, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Should a freshly-managed window start floating? Rich rules take precedence
+/// over legacy class-only lists, so a tile rule can override a broad float list.
+/// Then the built-in floats (`floats_by_default`).
+unsafe fn should_float(hwnd: HWND, rule: Option<RulePlacement>) -> bool {
+    if let Some(rule) = rule {
+        return rule.action == RuleAction::Float;
+    }
+    let class = window_class(hwnd);
+    FLOAT_CLASSES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&class))
+        || window_exe(hwnd).is_some_and(|exe| floats_by_default(&exe))
+}
+
+/// Apps that float unless a window rule says otherwise. Astur's own
+/// settings window: tiled, every gap or bar edit it applies live re-tiles
+/// it under the cursor.
+fn floats_by_default(exe_path: &str) -> bool {
+    std::path::Path::new(exe_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("astur-settings.exe"))
+}
+
+/// Compute the visible-frame correction: Win32 GetWindowRect includes an
+/// invisible DWM shadow border, so we expand the target by that padding to make
+/// the *visible* edges line up flush, giving even gaps.
+unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
+    // The insets are the difference of two reads, GetWindowRect and the DWM
+    // frame bounds. With posted placement (TILE-1) this window's own earlier
+    // SetWindowPos can land between them (back-to-back retiles in an Add
+    // burst, a drop's commit then its retile), and the "insets" are then the
+    // move distance: the window would sit that far off its tile until the next
+    // retile. Such a pair is re-read once (the move has landed by then);
+    // still implausible, the target is used uncorrected, a few px off at worst.
+    let max = dpi_px(BORDER_INSET_MAX, border_dpi(hwnd));
+    for _ in 0..2 {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return target;
+        }
+        let Some(fr) = frame_bounds(hwnd) else {
+            return target;
+        };
+        if let Some((lp, tp, rp, bp)) = bounded_insets(
+            fr.left - wr.left,
+            fr.top - wr.top,
+            wr.right - fr.right,
+            wr.bottom - fr.bottom,
+            max,
+        ) {
+            return RECT {
+                left: target.left - lp,
+                top: target.top - tp,
+                right: target.right + rp,
+                bottom: target.bottom + bp,
+            };
+        }
+    }
+    if log_on(LOG_DEBUG) {
+        // Once per window: one with a genuinely odd frame would log on every
+        // retile otherwise.
+        let first = {
+            let mut seen = BORDER_REJECTED.lock().unwrap();
+            let seen = seen.get_or_insert_with(Default::default);
+            // Bounded: HWNDs are recycled, and a long debug session would
+            // otherwise grow this forever and mute a reused handle.
+            if seen.len() >= BORDER_REJECTED_CAP {
+                seen.clear();
+            }
+            seen.insert(hwnd.0 as isize)
+        };
+        if first {
+            log_debug!(
+                "border insets of {:#x} out of 0..={max} px; placed uncorrected",
+                hwnd.0 as isize
+            );
+        }
+    }
+    target
+}
+
+/// The window's visible frame (DWMWA_EXTENDED_FRAME_BOUNDS): GetWindowRect
+/// without the invisible resize borders, and exactly what a DWM thumbnail
+/// shows. Valid while the window is hidden or parked too.
+unsafe fn frame_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut fr = RECT::default();
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut fr as *mut _ as *mut c_void,
+        core::mem::size_of::<RECT>() as u32,
+    )
+    .ok()?;
+    Some(fr)
+}
+
+/// Largest invisible-border inset (logical px) the border correction trusts.
+/// Real frames are about 7-8 px at 100% on Windows 10 and 11.
+const BORDER_INSET_MAX: i32 = 16;
+
+/// Windows `adjust_for_border` already logged as rejected (debug only).
+static BORDER_REJECTED: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
+const BORDER_REJECTED_CAP: usize = 1024;
+
+/// DPI to scale BORDER_INSET_MAX by. GetDpiForWindow is 96 for a DPI-unaware
+/// app on any monitor, while its border is drawn scaled to the monitor's DPI in
+/// the physical pixels this process reads, so take the larger of the two.
+unsafe fn border_dpi(hwnd: HWND) -> u32 {
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    window_dpi(hwnd).max(monitor_dpi(mon.0 as isize))
+}
+
+/// The border insets (left, top, right, bottom) when every one is a plausible
+/// frame width, in 0..=max px; None for a read that cannot be a frame (see
+/// `adjust_for_border`).
+fn bounded_insets(l: i32, t: i32, r: i32, b: i32, max: i32) -> Option<(i32, i32, i32, i32)> {
+    let ok = |v: i32| (0..=max).contains(&v);
+    (ok(l) && ok(t) && ok(r) && ok(b)).then_some((l, t, r, b))
+}
+
+/// Enumerate physical monitors, sorted left-to-right (0 = leftmost), each with
+/// its own fresh set of workspaces.
+unsafe extern "system" fn monitor_enum_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let v = &mut *(lparam.0 as *mut Vec<(isize, RECT, RECT)>);
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        v.push((hmon.0 as isize, mi.rcMonitor, mi.rcWork));
+    }
+    BOOL(1)
+}
+
+/// Every monitor sorted left-to-right, each with one placeholder workspace
+/// (distribute_workspaces sets the real counts).
+unsafe fn enumerate_monitors() -> Vec<Monitor> {
+    let mut raw: Vec<(isize, RECT, RECT)> = Vec::new();
+    let _ = EnumDisplayMonitors(
+        None,
+        None,
+        Some(monitor_enum_proc),
+        LPARAM(&mut raw as *mut _ as isize),
+    );
+    if raw.is_empty() {
+        let wa = work_area_at(POINT { x: 0, y: 0 });
+        raw.push((0, wa, wa));
+    }
+    raw.sort_by_key(|m| m.1.left); // left-to-right
+    raw.into_iter()
+        .map(|(h, full, wa)| {
+            let mut m = Monitor::new(h, wa, 1);
+            m.full = full;
+            m
+        })
+        .collect()
+}
+
+/// Index of the primary (main) monitor — the one containing the origin (0,0).
+unsafe fn primary_index(monitors: &[Monitor]) -> usize {
+    let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST).0 as isize;
+    monitors.iter().position(|m| m.hmon == hmon).unwrap_or(0)
+}
+
+/// Set each monitor's workspace count. In `per_monitor` mode every monitor gets
+/// `total` workspaces; in shared mode `total` is the GLOBAL number, distributed
+/// round-robin from the primary monitor outward (so it's a total, not per-screen).
+/// Existing workspaces (and their windows) are preserved.
+fn distribute_workspaces(
+    monitors: &mut [Monitor],
+    primary: usize,
+    total: usize,
+    per_monitor: bool,
+) {
+    let n = monitors.len().max(1);
+    for (idx, m) in monitors.iter_mut().enumerate() {
+        let count = if per_monitor {
+            total
+        } else {
+            let off = (idx + n - primary % n) % n;
+            if off >= total {
+                0
+            } else {
+                (total - 1 - off) / n + 1
+            }
+        }
+        .max(1);
+        while m.workspaces.len() < count {
+            m.workspaces.push(Workspace::new());
+        }
+        // Shrinking: don't lose windows on removed workspaces — fold them into
+        // the first workspace so they stay managed.
+        while m.workspaces.len() > count {
+            let extra = m.workspaces.pop().unwrap();
+            m.workspaces[0].windows.extend(extra.windows);
+            m.workspaces[0].floating.extend(extra.floating);
+            // Carry the focus too when workspace 0 has none, or the folded
+            // windows arrive with focus pointing at whatever happened to be
+            // first (review B-14). `splits` is deliberately NOT carried: those
+            // ratios describe a different set of tiled windows and would place
+            // the merged set wrongly.
+            if m.workspaces[0].focused == 0 {
+                m.workspaces[0].focused = extra.focused;
+            }
+        }
+        if m.active >= m.workspaces.len() {
+            m.active = 0;
+        }
+    }
+}
+
+/// Recompute every monitor's tiling work area from its base (taskbar-excluded)
+/// area, leaving room for the status bar so tiled windows never sit under it.
+/// Idempotent — safe to call again on config reload.
+unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
+    let primary = primary_index(monitors);
+    let mask = cfg.bar_monitor_mask();
+    for (index, m) in monitors.iter_mut().enumerate() {
+        m.work_area = m.base_work;
+        // Physical px, as outer_gap always was (never DPI-scaled).
+        m.gaps = cfg.outer_gaps_for_monitor(index);
+        // Auto-hide bars reserve nothing (they overlay on reveal). A floating
+        // bar reserves its height plus the margin on both sides so tiles clear
+        // the detached pill. A screen `monitors` leaves out has no bar: the
+        // same bar_on as ensure_bars_inner, or its tiles would sit offset.
+        if legacy_bar(cfg)
+            && cfg.bar_height > 0
+            && !cfg.bar_autohide
+            && config::bar_on(mask, index, index == primary)
+        {
+            // Physical px on THIS monitor. Must match what ensure_bars actually
+            // places, or every tile on a scaled screen is offset by the
+            // difference — hence the shared helper.
+            let reserved = bar_reserved_px(
+                cfg.bar_height,
+                cfg.effective_bar_shape() == "floating",
+                cfg.bar_margin,
+                monitor_dpi(m.hmon),
+            );
+            if cfg.bar_bottom {
+                m.work_area.bottom -= reserved;
+            } else {
+                m.work_area.top += reserved;
+            }
+        }
+    }
+}
+
+/// Vertical space one bar occupies on a monitor of `dpi`, in physical pixels.
+/// The single source of truth shared by `reserve_bar` (what tiling leaves free)
+/// and `ensure_bars` (where the window is actually put).
+fn bar_reserved_px(height_logical: i32, floating: bool, margin_logical: i32, dpi: u32) -> i32 {
+    dpi_px(height_logical, dpi)
+        + if floating {
+            dpi_px(margin_logical, dpi) * 2
+        } else {
+            0
+        }
+}
+
+/// Resolve which managed monitor a window currently sits on.
+unsafe fn monitor_index_for_window(mgr: &Manager, hwnd: HWND) -> usize {
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
+    mgr.mon_by_hmon(hmon)
+        .unwrap_or_else(|| mgr.focused_mon.min(mgr.monitors.len().saturating_sub(1)))
+}
+
+/// Resolve which managed monitor contains a screen point.
+unsafe fn monitor_index_for_point(mgr: &Manager, pt: POINT) -> usize {
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST).0 as isize;
+    mgr.mon_by_hmon(hmon)
+        .unwrap_or_else(|| mgr.focused_mon.min(mgr.monitors.len().saturating_sub(1)))
+}
+
+/// The tiled (non-floating) window on monitor `mi`'s active workspace whose
+/// current rectangle contains `pt`, ignoring `exclude`.
+unsafe fn window_under_point(mgr: &Manager, mi: usize, pt: POINT, exclude: isize) -> Option<isize> {
+    let a = mgr.monitors[mi].active;
+    let ws = &mgr.monitors[mi].workspaces[a];
+    for &w in &ws.windows {
+        if w == exclude || ws.floating.contains(&w) {
+            continue;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd_from(w), &mut r).is_ok()
+            && pt.x >= r.left
+            && pt.x < r.right
+            && pt.y >= r.top
+            && pt.y < r.bottom
+        {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// HMONITOR currently under the cursor, or 0 if it can't be read. Used to land a
+/// launched terminal/browser on the workspace the cursor is on.
+unsafe fn cursor_hmon() -> isize {
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() {
+        return 0;
+    }
+    MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST).0 as isize
+}
+
+/// Launch an external program detached. ShellExecuteEx (what `start` and
+/// Win+R use) so PATH, App Paths and App Execution Aliases (e.g. wt.exe)
+/// resolve like they do from the shell; text only cmd can run goes through
+/// `cmd /C start` (`launch_now`).
+/// Spawned from a short-lived thread: CreateProcess used to block the manager
+/// (an estimated 2-10 ms per launch, not measured) on the thread every command
+/// waits for. The caller still sets `pending_launch_mon` first.
+fn launch(cmd: &str) {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return;
+    }
+    let owned = cmd.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("launch".to_string())
+        .spawn(move || {
+            // ShellExecuteEx can hand off to shell extensions, which want STA.
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            launch_now(&owned);
+            if com.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+        });
+    if spawned.is_err() {
+        launch_now(cmd);
+    }
+}
+
+/// `launch`'s body. A plain command (`split_command`) goes straight to
+/// ShellExecuteEx: no hidden cmd.exe child per launch, which AV heuristics
+/// weigh (#30). NO_UI so a miss shows no dialog of its own: it falls through
+/// to cmd, whose `start` shows the one dialog it always did. A declined UAC
+/// prompt (taskmgr) does not fall through (it would ask twice), nor does a
+/// DDE failure (the app may already be up).
+/// cmd path, CREATE_NO_WINDOW: Astur has no console in release, so
+/// cmd.exe used to open a console window of its own for the moment `start`
+/// ran, which could flash and be adopted then retiled away. `start` still
+/// gives a console target (cmd, pwsh) its own new console window.
+/// Elevated (`uac_elevated`): the cmd route only, started through Explorer
+/// (`shell_execute_unelevated`), so a command from a user-writable file
+/// never runs as admin. Explorer's ShellExecute reports no failure to fall
+/// through on, and `start` runs what the direct route cannot (cmd's own
+/// commands).
+fn launch_now(cmd: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let text = expand_env(cmd, |n| std::env::var(n).ok());
+    let is_path = std::path::Path::new(&text).exists();
+    let elevated = unsafe { uac_elevated() };
+    if let Some((file, args)) = split_command(&text, is_path).filter(|_| !elevated) {
+        // ShellExecuteEx searches the cwd first; `start` swaps a bare `cmd`
+        // for COMSPEC so a cmd.exe there cannot run instead.
+        let system_cmd = cmd_exe();
+        let file = if file.eq_ignore_ascii_case("cmd") || file.eq_ignore_ascii_case("cmd.exe") {
+            system_cmd.to_str().unwrap_or(file)
+        } else {
+            file
+        };
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (file, args) = (wide(file), wide(args));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            // No SEE_MASK_NO_CONSOLE: that flag inherits Astur's console;
+            // without it a console target (cmd, pwsh) gets its own, as from
+            // `start`.
+            // NOZONECHECKS: `start` CreateProcess'es an exe with no
+            // downloaded-file prompt; keep it that way (and NO_UI must not
+            // turn that prompt into a silent refusal). Only exes and bare
+            // names get here (`split_command`); a document keeps `start`'s
+            // zone prompt.
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOZONECHECKS,
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        match unsafe { ShellExecuteExW(&mut info) } {
+            Ok(()) => return,
+            Err(e)
+                if e.code() == ERROR_CANCELLED.to_hresult()
+                    || e.code() == ERROR_DDE_FAIL.to_hresult() =>
+            {
+                log_debug!("launch not retried through cmd ({cmd}): {e}");
+                return;
+            }
+            Err(e) => log_debug!("launch via ShellExecuteEx failed ({cmd}): {e}; trying cmd"),
+        }
+    }
+    if elevated {
+        // SW_HIDE: cmd's console stays hidden, as CREATE_NO_WINDOW keeps it.
+        let line = format!("/C {}", start_line(cmd, is_path));
+        unsafe { shell_execute_unelevated(&cmd_exe().to_string_lossy(), &line, SW_HIDE.0) };
+        return;
+    }
+    if let Err(e) = std::process::Command::new(cmd_exe())
+        .arg("/C")
+        .raw_arg(start_line(cmd, is_path))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        log_error!("launch failed ({cmd}): {e}");
+    }
+}
+
+/// What `launch_now` hands cmd.exe after `/C`, verbatim (`raw_arg`), so a
+/// command takes arguments as it does typed into cmd: `wt -p Ubuntu`,
+/// `explorer.exe "C:\Tools\rio.exe"`. std's own quoting wrapped any command
+/// with a space in quotes and escaped inner quotes as `\"`, which cmd does not
+/// read, so `start` took the whole text for one program name and nothing with
+/// arguments launched (#16). `""` is `start`'s window title, so a quoted
+/// program is not taken for one. `is_path` (the whole text, `%VAR%`s
+/// expanded, names an existing file or folder) keeps a bare path with spaces
+/// working as it did: quoted whole. cmd characters (& | < > ^ %) are live, as
+/// in a shell: callers pass config text, opt-in IPC text or a constant, and
+/// the launcher's typed web query is URL-encoded before it can get here.
+/// ponytail: `is_path` knows only real paths, not PATH/PATHEXT names or
+/// `shell:`/URI targets, so such a target with spaces, unquoted, runs split;
+/// quote it.
+fn start_line(cmd: &str, is_path: bool) -> String {
+    if is_path {
+        format!("start \"\" \"{cmd}\"")
+    } else {
+        format!("start \"\" {cmd}")
+    }
+}
+
+/// `launch_now`'s (program, arguments) for ShellExecuteEx, split as cmd
+/// reads a command line: a quoted program up to its closing quote, else up
+/// to the first space; a bare existing path (`is_path`) is the program whole.
+/// None = cmd's `start` keeps it, as before #30: a cmd operator (& | < > ^),
+/// an unbalanced quote, a leading `/` (a `start` switch such as `/min`), two
+/// `%` left after `expand_env` (cmd's own %CD% %DATE% %RANDOM% %X:~0,4%), a
+/// bare name only the cwd has (`start` tries a PATH exe before a cwd folder),
+/// or a program with an extension other than .exe/.com: `start` gives a .bat
+/// its kept-open `cmd /K` and a downloaded document its zone prompt, which
+/// ShellExecuteEx with NOZONECHECKS would skip.
+/// ponytail: a bare name is taken for an exe; one PATHEXT resolves to a
+/// .bat/.cmd/.js runs as ShellExecuteEx does it (a .bat closes when done, no
+/// zone prompt). Write the extension to keep `start`'s handling.
+fn split_command(text: &str, is_path: bool) -> Option<(&str, &str)> {
+    let (file, args) = if is_path {
+        (text, "")
+    } else if text.contains(['&', '|', '<', '>', '^'])
+        || text.matches('"').count() % 2 == 1
+        || text.matches('%').count() > 1
+        || text.starts_with('/')
+    {
+        return None;
+    } else {
+        match text.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"')?,
+            None => text.split_once(char::is_whitespace).unwrap_or((text, "")),
+        }
+    };
+    let exe = std::path::Path::new(file)
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
+    let named = !is_path || file.contains(['\\', '/', ':']);
+    (!file.is_empty() && exe && named).then(|| (file, args.trim_start()))
+}
+
+/// System32\cmd.exe by full path. `Command::new("cmd")` searches the folder
+/// astur.exe runs from before System32, so a cmd.exe dropped beside a
+/// portable astur.exe (Downloads) would run instead.
+fn cmd_exe() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return "cmd".into();
+    }
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("cmd.exe")
+}
+
+/// `text` with each `%NAME%` replaced by `var(NAME)`, as cmd expands a
+/// command line (an unset or invalid name stays as written), so `launch_now`
+/// probes the path cmd will run: `%ProgramFiles%\Mozilla Firefox\firefox.exe`
+/// launched unquoted before #16 and must keep doing so. Empty names and names
+/// with `=` never reach `var`, which may panic on them (and panic = abort).
+fn expand_env(text: &str, var: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('%') {
+        let after = &rest[i + 1..];
+        let Some(j) = after.find('%') else { break };
+        let name = &after[..j];
+        let value = (!name.is_empty() && !name.contains(['=', '\0']))
+            .then(|| var(name))
+            .flatten();
+        match value {
+            Some(v) => {
+                out.push_str(&rest[..i]);
+                out.push_str(&v);
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=i]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn queue_wallpaper(path: &str) {
+    let path = path.trim();
+    if path.is_empty() || *WALLPAPER_LAST.lock().unwrap() == path {
+        return;
+    }
+    *WALLPAPER_REQ.lock().unwrap() = Some(path.to_string());
+    WALLPAPER_CV.notify_one();
+}
+
+fn queue_workspace_wallpaper(mgr: &Manager, mi: usize, wi: usize) {
+    let index = if mgr.cfg.per_monitor {
+        wi
+    } else {
+        mgr.ml_to_global(mi, wi)
+    };
+    if let Some(path) = mgr.cfg.workspace_wallpapers.get(index) {
+        queue_wallpaper(path);
+    }
+}
+
+fn wallpaper_worker() {
+    loop {
+        let path = {
+            let mut slot = WALLPAPER_REQ.lock().unwrap();
+            loop {
+                if let Some(path) = slot.take() {
+                    break path;
+                }
+                slot = WALLPAPER_CV.wait(slot).unwrap();
+            }
+        };
+        let mut wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let applied = unsafe {
+            SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                Some(wide.as_mut_ptr() as *mut c_void),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            )
+            .is_ok()
+        };
+        if applied {
+            *WALLPAPER_LAST.lock().unwrap() = path;
+            // Per-workspace wallpapers land here on nearly every switch; the
+            // cached crops show the previous one from now on.
+            wp_invalidate();
+        }
+    }
+}
+
+fn hex_encode(value: &str) -> String {
+    value
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn hex_decode(value: &str) -> Option<String> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok())
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
+fn load_active_state() -> Vec<usize> {
+    let path = config_path("ASTUR_STATE", "state.conf");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .find_map(|line| line.strip_prefix("active="))
+        .map(|values| {
+            values
+                .split(',')
+                .filter_map(|value| value.trim().parse::<usize>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn queue_manager_state(mgr: &Manager) {
+    if !mgr.cfg.persist_state {
+        return;
+    }
+    let active = mgr
+        .monitors
+        .iter()
+        .map(|monitor| monitor.active.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    *STATE_REQ.lock().unwrap() = Some(format!("version=1\nactive={active}\n"));
+    STATE_CV.notify_one();
+}
+
+fn state_worker() {
+    loop {
+        let text = {
+            let mut slot = STATE_REQ.lock().unwrap();
+            loop {
+                if let Some(text) = slot.take() {
+                    break text;
+                }
+                slot = STATE_CV.wait(slot).unwrap();
+            }
+        };
+        let path = config_path("ASTUR_STATE", "state.conf");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn load_launcher_mru() {
+    let path = config_path("ASTUR_MRU", "launcher-mru.conf");
+    let mut map = HashMap::new();
+    let mut max_tick = 0u64;
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            let Some((tick, key)) = line.split_once('|') else {
+                continue;
+            };
+            let Some(key) = hex_decode(key) else { continue };
+            let Ok(tick) = tick.parse::<u64>() else {
+                continue;
+            };
+            max_tick = max_tick.max(tick);
+            map.insert(key, tick);
+        }
+    }
+    MRU_TICK.store(max_tick, Ordering::Relaxed);
+    *LAUNCHER_MRU.lock().unwrap() = Some(map);
+}
+
+fn touch_window_mru(hwnd: isize) {
+    let mut order = WINDOW_MRU.lock().unwrap();
+    order.retain(|item| *item != hwnd);
+    order.push_front(hwnd);
+    order.truncate(100);
+}
+
+fn launcher_mru_score(key: &str) -> i32 {
+    let tick = LAUNCHER_MRU
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|map| map.get(key))
+        .copied()
+        .unwrap_or(0);
+    if tick == 0 {
+        0
+    } else {
+        let age = MRU_TICK.load(Ordering::Relaxed).saturating_sub(tick);
+        (30i32 - age.min(25) as i32).max(5)
+    }
+}
+
+fn launcher_mru_bump(key: &str) {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    if !cfg.launcher_mru {
+        return;
+    }
+    let tick = MRU_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    let text = {
+        let mut state = LAUNCHER_MRU.lock().unwrap();
+        let map = state.get_or_insert_with(HashMap::new);
+        map.insert(key.to_string(), tick);
+        if !cfg.persist_state {
+            return;
+        }
+        let mut rows: Vec<(u64, String)> = map
+            .iter()
+            .map(|(key, tick)| (*tick, hex_encode(key)))
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+        rows.truncate(200);
+        rows.into_iter()
+            .map(|(tick, key)| format!("{tick}|{key}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    *MRU_REQ.lock().unwrap() = Some(text);
+    MRU_CV.notify_one();
+}
+
+fn mru_worker() {
+    loop {
+        let text = {
+            let mut slot = MRU_REQ.lock().unwrap();
+            loop {
+                if let Some(text) = slot.take() {
+                    break text;
+                }
+                slot = MRU_CV.wait(slot).unwrap();
+            }
+        };
+        let path = config_path("ASTUR_MRU", "launcher-mru.conf");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
+/// Is this process elevated (admin token)? False if the token can't be read.
+unsafe fn process_elevated() -> bool {
+    token_elevated(GetCurrentProcess()).unwrap_or(false)
+}
+
+/// Elevated across UAC: Astur holds the full admin token while the user's
+/// ordinary programs run with its unelevated twin, and those can write
+/// astur.conf / navbar.conf and open a pipe that has no label. False with
+/// UAC off or for the built-in Administrator (TokenElevationTypeDefault:
+/// nothing on the desktop runs below Astur), and for a standard user.
+unsafe fn uac_elevated() -> bool {
+    use windows::Win32::Security::{
+        TokenElevationType, TokenElevationTypeFull, TOKEN_ELEVATION_TYPE,
+    };
+    static FULL: OnceLock<bool> = OnceLock::new();
+    *FULL.get_or_init(|| {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut kind = TOKEN_ELEVATION_TYPE(0);
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut kind as *mut TOKEN_ELEVATION_TYPE as *mut c_void),
+            core::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && kind == TokenElevationTypeFull
+    })
+}
+
+/// Elevated Astur only (`uac_elevated`): start `file args` as the desktop
+/// user, unelevated, through Explorer's own IShellDispatch2::ShellExecute
+/// (Raymond Chen, The Old New Thing 2013-11-18). Launch commands come from
+/// files any unelevated program can write. Explorer not reachable: logged
+/// and not started; never falls back to starting it elevated. It runs in
+/// Astur's working folder, as the unelevated route's child does (a relative
+/// tools path), not Explorer's. Needs COM (STA) on the calling thread.
+unsafe fn shell_execute_unelevated(file: &str, args: &str, show: i32) {
+    use windows::core::{Interface, BSTR, VARIANT};
+    use windows::Win32::System::Com::{IDispatch, IServiceProvider, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser,
+        ShellWindows, CSIDL_DESKTOP, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    };
+    let dir = std::env::current_dir().map_or_else(|_| String::new(), |d| d.display().to_string());
+    let run = || -> windows::core::Result<()> {
+        let shells: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let mut hwnd = 0i32;
+        let desktop = shells.FindWindowSW(
+            &VARIANT::from(CSIDL_DESKTOP as i32),
+            &VARIANT::default(),
+            SWC_DESKTOP,
+            &mut hwnd,
+            SWFO_NEEDDISPATCH,
+        )?;
+        let browser: IShellBrowser = desktop
+            .cast::<IServiceProvider>()?
+            .QueryService(&SID_STopLevelBrowser)?;
+        let view: IShellFolderViewDual = browser
+            .QueryActiveShellView()?
+            .GetItemObject::<IDispatch>(SVGIO_BACKGROUND)?
+            .cast()?;
+        let shell: IShellDispatch2 = view.Application()?.cast()?;
+        shell.ShellExecute(
+            &BSTR::from(file),
+            &VARIANT::from(args),
+            &VARIANT::from(dir.as_str()),
+            &VARIANT::from(""),
+            &VARIANT::from(show),
+        )
+    };
+    if let Err(e) = run() {
+        log_error!("elevated Astur: not started, Explorer unreachable ({file}): {e}");
+    }
+}
+
+/// Whether `process`'s token is elevated. None if the token can't be read.
+unsafe fn token_elevated(process: HANDLE) -> Option<bool> {
+    let mut token = HANDLE::default();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
+        return None;
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    let ok = GetTokenInformation(
+        token,
+        TokenElevation,
+        Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+        core::mem::size_of::<TOKEN_ELEVATION>() as u32,
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(token);
+    ok.then_some(elevation.TokenIsElevated != 0)
+}
+
+/// Integrity level of `process`'s token as its mandatory-label RID (0x1000
+/// low, 0x2000 medium, 0x3000 high, 0x4000 system). None if it can't be read.
+unsafe fn token_integrity(process: HANDLE) -> Option<u32> {
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL,
+    };
+    let mut token = HANDLE::default();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
+        return None;
+    }
+    // A TOKEN_MANDATORY_LABEL, then the label SID it points at (S-1-16-<rid>,
+    // one sub-authority): 28 bytes on x64. u64s keep the pointer aligned.
+    let mut buf = [0u64; 8];
+    let mut len = 0u32;
+    let ok = GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        core::mem::size_of_val(&buf) as u32,
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(token);
+    if !ok {
+        return None;
+    }
+    let sid = (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+    let count = *GetSidSubAuthorityCount(sid);
+    (count > 0).then(|| *GetSidSubAuthority(sid, u32::from(count) - 1))
+}
+
+/// SECURITY_MANDATORY_HIGH_RID, an elevated (admin) token's level. Spelled
+/// out because its windows feature (Win32_System_SystemServices) is off.
+const INTEGRITY_HIGH: u32 = 0x3000;
+
+/// UIPI's rule: we cannot move, show or hide a window whose process runs at
+/// a higher integrity level than ours. `theirs` None = the process or its
+/// token would not open: another account's process or a protected one.
+/// Below high that is a SYSTEM tool or an over-the-shoulder admin shell, out
+/// of reach (foreground_elevated reads it the same way). At high it is mostly
+/// a standard user's window seen from an admin account's Astur: their DACL
+/// grants only that user, SYSTEM and the logon session (measured), yet UIPI
+/// lets us drive it, and refusing would leave every window untiled.
+/// `own` u32::MAX (our own level unreadable) turns the check off.
+fn integrity_out_of_reach(theirs: Option<u32>, own: u32) -> bool {
+    match theirs {
+        Some(level) => level > own,
+        None => own < INTEGRITY_HIGH,
+    }
+}
+
+/// Would adopting this window leave a dead tile? An unelevated Astur cannot
+/// place or hide an admin terminal (or Task Manager on an admin account), so
+/// its tile stays empty and the window shows on every workspace. Adoption
+/// only (manage_reject): fullscreen detection still counts an elevated game.
+/// Integrity, not TokenElevation: UIPI compares levels, some unelevated
+/// processes run at high (measured: ctfmon, TabTip), and an admin Astur still
+/// cannot drive SYSTEM windows.
+unsafe fn integrity_above_own(hwnd: HWND) -> bool {
+    // A process's level never changes: read ours once.
+    static OWN: OnceLock<u32> = OnceLock::new();
+    let own = *OWN.get_or_init(|| token_integrity(GetCurrentProcess()).unwrap_or(u32::MAX));
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    // A dead window: nothing to reach, and OpenProcess(0) fails, which would
+    // read as out of reach (a spurious main_reset or pending-launch clear).
+    if pid == 0 {
+        return false;
+    }
+    let theirs = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+        .ok()
+        .and_then(|process| {
+            let level = token_integrity(process);
+            let _ = CloseHandle(process);
+            level
+        });
+    integrity_out_of_reach(theirs, own)
+}
+
+/// The IPC pipe's SDDL. D: = DACL, A = allow, GA = generic all, for `sid`
+/// only. Elevated (`uac_elevated`), S:(ML;;NWNR;;;HI) labels it high: no
+/// label counts as medium, and the user's unelevated programs carry the
+/// same SID, so they could send any verb (`launch`). NW blocks their writes,
+/// NR their read-only connect (which would hold the one IPC thread in
+/// ReadFile). A HI label is only legal from a creator at high or above,
+/// hence the gate.
+fn pipe_sddl(sid: &str, elevated: bool) -> String {
+    let label = if elevated { "S:(ML;;NWNR;;;HI)" } else { "" };
+    format!("D:(A;;GA;;;{sid}){label}")
+}
+
+/// A security descriptor granting full access to the current user's SID and
+/// nobody else, for the IPC pipe. Leaked deliberately: it lives for the process
+/// lifetime and is handed to CreateNamedPipeW on every accept loop iteration.
+/// Returns None if anything fails, in which case the caller falls back to the
+/// default DACL (which is what shipped before).
+unsafe fn owner_only_security_descriptor() -> Option<*mut c_void> {
+    static SD: OnceLock<usize> = OnceLock::new();
+    let value = *SD.get_or_init(|| {
+        // Own SID, as a string, straight from the process token.
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return 0;
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let ok = len > 0
+            && GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                len,
+                &mut len,
+            )
+            .is_ok();
+        let sid_string = ok
+            .then(|| {
+                let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                let mut out = windows::core::PWSTR::null();
+                ConvertSidToStringSidW(user.User.Sid, &mut out)
+                    .ok()
+                    .map(|_| {
+                        let s = out.to_string().unwrap_or_default();
+                        let _ = LocalFree(HLOCAL(out.0 as *mut c_void));
+                        s
+                    })
+            })
+            .flatten();
+        let _ = CloseHandle(token);
+        let Some(sid) = sid_string.filter(|s| !s.is_empty()) else {
+            return 0;
+        };
+        let sddl: Vec<u16> = pipe_sddl(&sid, uac_elevated())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut psd,
+            None,
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        psd.0 as usize
+    });
+    (value != 0).then_some(value as *mut c_void)
+}
+
+unsafe fn ipc_dispatch(line: &str) -> String {
+    let line = line.trim();
+    let mut parts = line.split_whitespace();
+    let command = parts.next().unwrap_or("").to_ascii_lowercase();
+    let argument = parts.collect::<Vec<_>>().join(" ");
+    let one_based = || {
+        argument
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+    };
+    match command.as_str() {
+        "switch" => match one_based() {
+            Some(index) => push_cmd(Cmd::Switch(index)),
+            None => return "error expected: switch <workspace>\n".to_string(),
+        },
+        "move" => match one_based() {
+            Some(index) => push_cmd(Cmd::MoveToWs(index)),
+            None => return "error expected: move <workspace>\n".to_string(),
+        },
+        "focus_next" => push_cmd(Cmd::FocusDir(1)),
+        "focus_prev" => push_cmd(Cmd::FocusDir(-1)),
+        "toggle_tiling" => push_cmd(Cmd::ToggleTiling),
+        "toggle_float" => push_cmd(Cmd::ToggleFloat),
+        "close" => push_cmd(Cmd::CloseFocused),
+        "promote_master" => push_cmd(Cmd::PromoteMaster),
+        // A name, `next` or `previous`: the active workspace's (#28).
+        "layout" if config::layout_step(&[], "", &argument).is_some() => {
+            push_cmd(Cmd::SetLayout(argument));
+        }
+        "scratchpad" => push_cmd(Cmd::ToggleScratchpad),
+        "terminal" => push_cmd(Cmd::LaunchTerminal),
+        "browser" => push_cmd(Cmd::LaunchBrowser),
+        "launcher" => open_launcher_popup(),
+        "system_menu" => open_system_popup(),
+        "reload" => reload_config_now(),
+        // Arbitrary exec is opt-in. Astur can otherwise be used as a
+        // convenient parent process by anything already running as the user
+        // (review S-02). Window-management verbs above are always available.
+        "launch" if !argument.is_empty() => {
+            if !UI_CFG
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.ipc_allow_launch)
+                .unwrap_or(false)
+            {
+                log_error!("IPC launch refused (ipc_allow_launch = false): {argument}");
+                return "error launch is disabled (set ipc_allow_launch = true)
+"
+                .to_string();
+            }
+            log_info!("IPC launch: {argument}");
+            launch(&argument);
+        }
+        // The layout of every monitor and workspace, as one JSON line.
+        "layouts" => return yasb::layouts_reply(),
+        "status" => {
+            return format!(
+                "ok windows={} launcher={} system_menu={}\n",
+                MANAGED.lock().unwrap().len(),
+                LAUNCHER_OPEN.load(Ordering::Relaxed),
+                SYSMENU_OPEN.load(Ordering::Relaxed)
+            );
+        }
+        "help" => {
+            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status layouts focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
+        }
+        // The scrolling actions, the same list as extra_hotkeys.
+        other => match scroll_action(other) {
+            Some(cmd) => push_cmd(cmd),
+            None => return "error unknown command; send help\n".to_string(),
+        },
+    }
+    "ok\n".to_string()
+}
+
+fn ipc_worker() {
+    loop {
+        // Cheap check first. IPC is off by default, and this used to deep-clone
+        // the whole Config every 500 ms forever just to read one bool — pure
+        // waste on an idle desktop (review P-07).
+        let enabled = UI_CFG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.ipc_enabled)
+            .unwrap_or(false);
+        if !enabled {
+            // Sleep on the reload condvar instead of polling: a config change
+            // wakes us immediately, and an idle desktop costs nothing at all.
+            let guard = IPC_WAKE.0.lock().unwrap();
+            let _ = IPC_WAKE
+                .1
+                .wait_timeout(guard, std::time::Duration::from_secs(30));
+            continue;
+        }
+        let cfg = UI_CFG
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(Config::defaults);
+        let clean: String = cfg
+            .ipc_pipe
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .collect();
+        let name = if clean.is_empty() {
+            "astur"
+        } else {
+            clean.as_str()
+        };
+        let path = format!(r"\\.\pipe\{name}");
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            // Explicit DACL: only this user account. The default (NULL) SD is
+            // already restrictive in practice, but "in practice" is not a
+            // security property — say what is allowed (review S-02).
+            let sd = owner_only_security_descriptor();
+            // Elevated, the default descriptor has no high label, so an
+            // unelevated program could connect. No IPC rather than that.
+            if sd.is_none() && uac_elevated() {
+                log_error!("IPC off: no pipe security descriptor while elevated");
+                return;
+            }
+            let sa = sd.map(|sd| SECURITY_ATTRIBUTES {
+                nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: BOOL(0),
+            });
+            // FIRST_PIPE_INSTANCE: pipe names are machine-wide. If another
+            // process made this name first, a plain create joins its pipe
+            // under its descriptor; this fails instead and retries in 1 s.
+            // Each loop closes its instance before the next create, so every
+            // create here is a first instance.
+            let pipe = CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                4096,
+                4096,
+                0,
+                sa.as_ref().map(|sa| sa as *const SECURITY_ATTRIBUTES),
+            );
+            if pipe == INVALID_HANDLE_VALUE {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            }
+            let _ = ConnectNamedPipe(pipe, None);
+            let mut buffer = [0u8; 4096];
+            let mut read = 0u32;
+            if ReadFile(pipe, Some(&mut buffer), Some(&mut read), None).is_ok() && read > 0 {
+                let input = String::from_utf8_lossy(&buffer[..read as usize]);
+                let mut output = String::new();
+                for line in input.lines() {
+                    output.push_str(&ipc_dispatch(line));
+                }
+                let mut written = 0u32;
+                let _ = WriteFile(pipe, Some(output.as_bytes()), Some(&mut written), None);
+                // DisconnectNamedPipe drops a reply the client has not read
+                // yet (a slow first PowerShell call read 0 bytes): wait for
+                // the read. Returns early when the client closes.
+                // ponytail: a same-user client that never reads or closes
+                // holds the IPC thread; add a timeout if that ever happens.
+                let _ = FlushFileBuffers(pipe);
+            }
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+        }
+    }
+}
+/// Undo Astur's per-window styling: full opacity, default border, and — the bit
+/// that used to be missed — REMOVE the `WS_EX_LAYERED` bit we added.
+///
+/// Setting alpha back to 255 is not enough. A layered window stays layered for
+/// the rest of its life, on a separate composition path, even after Astur exits
+/// (review B-16). `unfocused_opacity` defaults to 0.8, so this applied to every
+/// window Astur ever dimmed.
+unsafe fn unstyle_window(hwnd: HWND) {
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    unstyle_visible(hwnd);
+    unlayer_window(hwnd);
+}
+
+/// Drop the `WS_EX_LAYERED` bit, if set. SetWindowLongW sends the window
+/// WM_STYLECHANGING / WM_STYLECHANGED and waits for its app.
+unsafe fn unlayer_window(hwnd: HWND) {
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_LAYERED.0 != 0 {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as i32);
+    }
+}
+
+/// The part of `unstyle_window` the user can see: full opacity and the
+/// default border. The exit restore runs it for every window before any
+/// SetWindowLongW, which waits on the app (#19).
+unsafe fn unstyle_visible(hwnd: HWND) {
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    let def: u32 = 0xFFFFFFFF; // DWMWA_COLOR_DEFAULT
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &def as *const _ as *const c_void,
+        core::mem::size_of::<u32>() as u32,
+    );
+}
+
+/// Set by the first exit restore (`restore_windows`) and never cleared: every
+/// caller exits right after it (a cancellable WM_QUERYENDSESSION restores
+/// nothing, see `exit_restore_msg`). From then on the manager drops every
+/// command, and set_pos_raw / switch_plain refuse, so nothing re-parks or
+/// re-hides a window the restore just brought back.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// True while the manager runs a command. With EXITING a Dekker pair, both
+/// SeqCst: the manager sets this then reads EXITING, `restore_all_windows`
+/// sets EXITING then reads this, so either the command is dropped or the
+/// restore waits for it to finish.
+static MGR_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// How long a graceful exit may take from the start of its restore before
+/// the exit watchdog ends the process. Normal exits finish far inside it;
+/// only a busy or hung app reaches it (reasoned, not measured).
+const EXIT_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// End the process EXIT_WATCHDOG from now, whatever the exit still waits on
+/// (#19: one busy or hung app held a quit for good, tray icon gone,
+/// single-instance lock still held). Armed by restore_windows, so by every
+/// exit route, the panic hook included, and never by a cancellable
+/// WM_QUERYENDSESSION, which restores nothing. Ending mid-restore loses no
+/// window: every reveal is posted before anything waits on an app, and
+/// rescue.lst is removed only after the restore, so the next start finishes
+/// what was cut short. TerminateProcess, not exit or abort: no CRT or DLL
+/// teardown to wait on a stuck thread, no fail-fast crash report. Not
+/// spawn_named: it panics if the spawn fails, and this also runs inside the
+/// panic hook; a failed spawn here just means no watchdog.
+fn arm_exit_watchdog() {
+    let _ = std::thread::Builder::new()
+        .name("exit-watchdog".to_string())
+        .spawn(|| {
+            use windows::Win32::System::Threading::TerminateProcess;
+            std::thread::sleep(EXIT_WATCHDOG);
+            if log_on(LOG_ERROR) {
+                log_sync("exit watchdog: exit not done in 2 s (a busy or hung window); ending the process");
+            }
+            // SAFETY: this process's own pseudo-handle.
+            unsafe {
+                let _ = TerminateProcess(GetCurrentProcess(), 1);
+            }
+        });
+}
+
+/// Reveal + un-style a specific list of window handles: every tracked window
+/// on exit, so nothing is left hidden on another workspace, each left where
+/// it is (a parked tile aside) so quitting doesn't disturb the layout. Takes
+/// the list by ref so callers control how they acquire it (the panic path
+/// must not re-lock a mutex it may already hold — see `restore_on_panic`).
+/// Exit paths only: it sets EXITING and arms the exit watchdog.
+unsafe fn restore_windows(list: &[isize]) {
+    EXITING.store(true, Ordering::SeqCst);
+    arm_exit_watchdog();
+    // The panic path never blocks: it may have fired while this thread held
+    // the lock. A graceful exit does wait (briefly; nothing holds it across a
+    // window call), or a manager placing at that moment would leave the map
+    // empty and an in-flight park would read as on screen.
+    let sent = if std::thread::panicking() {
+        LAST_SENT.try_lock().ok()
+    } else {
+        LAST_SENT.lock().ok()
+    }
+    .and_then(|g| g.clone())
+    .unwrap_or_default();
+    SUPPRESS.store(true, Ordering::Relaxed);
+    // Passes, most important first, so a call that waits on an app costs
+    // only what comes after it if the watchdog ends the exit there.
+    // Reveal: ShowWindowAsync posts the show to the window's own queue and
+    // returns; a busy or hung app shows it when it pumps again, after Astur
+    // has exited if need be. ShowWindow waited for the app, so one hung
+    // window held the quit for good and every window after it stayed hidden
+    // (#19). SHOWNA, as switch_plain: SW_SHOW activated every hidden window
+    // it showed (SWITCH-4), one FOREGROUND event each, and the manager
+    // followed the last one to its workspace, hiding the rest again.
+    let mut unposted = Vec::new();
+    for &h in list {
+        let hwnd = hwnd_from(h);
+        if IsWindow(hwnd).as_bool() {
+            unmark_hidden_by_us(h);
+            if !ShowWindowAsync(hwnd, SW_SHOWNA).as_bool() {
+                unposted.push(hwnd);
+            }
+        }
+    }
+    // Positions stay, except a parked or peeking scrolling tile's: it sits
+    // (mostly) outside every monitor and comes back onto the nearest one
+    // (posted, see `reveal`: the shows above may not have landed yet).
+    for &h in list {
+        unpark_window(h, sent.get(&h).copied(), true);
+    }
+    // Undo dimming and the border for every window, a hung app's last; then
+    // the layered style, which waits on each app (unlayer_window), so a hung
+    // app's windows keep it. A watchdog cut then costs at most that
+    // invisible bit. Whether SLWA or the DWM border call waits on a hung app
+    // is unmeasured; the watchdog bounds them either way.
+    let (hung, ok): (Vec<isize>, Vec<isize>) = list
+        .iter()
+        .partition(|&&h| IsHungAppWindow(hwnd_from(h)).as_bool());
+    for &h in ok.iter().chain(&hung) {
+        unstyle_visible(hwnd_from(h));
+    }
+    // A reveal that could not be posted waits for its app, after everything
+    // else visible: a watchdog cut here keeps rescue.lst for the next start.
+    for hwnd in unposted {
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+    }
+    for &h in &ok {
+        unlayer_window(hwnd_from(h));
+    }
+    SUPPRESS.store(false, Ordering::Relaxed);
+}
+
+/// `r` moved, and shrunk only where it does not fit, to lie inside `area`:
+/// a rescued window keeps its size and lands as near its old spot as it can.
+fn clamp_into(r: RECT, area: RECT) -> RECT {
+    let w = (r.right - r.left).min(area.right - area.left);
+    let h = (r.bottom - r.top).min(area.bottom - area.top);
+    // min then max, not clamp: no panic whatever the OS reports.
+    let left = r.left.min(area.right - w).max(area.left);
+    let top = r.top.min(area.bottom - h).max(area.top);
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// Less than half of `r`'s area lies on `m`.
+fn mostly_outside(r: &RECT, m: &RECT) -> bool {
+    let w = (r.right.min(m.right) - r.left.max(m.left)).max(0) as i64;
+    let h = (r.bottom.min(m.bottom) - r.top.max(m.top)).max(0) as i64;
+    2 * w * h < (r.right - r.left) as i64 * (r.bottom - r.top) as i64
+}
+
+/// GetMonitorInfoW of the monitor nearest `r`.
+unsafe fn nearest_monitor_info(r: &RECT) -> Option<MONITORINFO> {
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mut mi)
+        .as_bool()
+        .then_some(mi)
+}
+
+/// The showCmd for unpark_window's SetWindowPlacement, which applies it as a
+/// ShowWindow, so it must name the state to keep. SW_SHOWMINNOACTIVE would
+/// SHOW a hidden (inactive workspace, float mode, untracked) window onto the
+/// taskbar; SW_HIDE on a window already hidden is a no-op that keeps its
+/// state. SW_SHOWNA keeps a visible maximised one maximised and inactive.
+/// `reveal` wants it shown whatever `visible` read: the caller's
+/// ShowWindowAsync is posted, so it can land between that read and the
+/// SetWindowPlacement, and SW_HIDE would then hide for good a window the
+/// caller had just shown.
+fn placement_show_cmd(visible: bool, iconic: bool, reveal: bool) -> u32 {
+    if !visible && !reveal {
+        SW_HIDE.0 as u32
+    } else if iconic {
+        SW_SHOWMINNOACTIVE.0 as u32
+    } else {
+        SW_SHOWNA.0 as u32
+    }
+}
+
+/// Bring a window that sits on no monitor (a parked scrolling tile) back
+/// onto the nearest monitor's work area, size kept where it fits. Win32 only,
+/// no Astur lock or state, so every exit path can call it, the panic hook
+/// included. `sent` is the rect Astur last sent the window, when known: a
+/// posted park move still in flight reads as on screen until it lands, and
+/// the move made here is posted behind it (foreign_swp_flags) so it lands
+/// last. A minimised or maximised window keeps its state but gets an on-screen
+/// restore rect, or restoring it later would put it back off screen. True when it
+/// moved the window. Manager-thread callers use unpark_tracked: this move
+/// bypasses set_pos_raw. `reveal`: the caller is showing the window too, with
+/// a posted ShowWindowAsync (the exit restore, the startup rescue); see
+/// placement_show_cmd. A reveal's move or placement is posted as well, so it
+/// never waits on a hung app.
+unsafe fn unpark_window(h: isize, sent: Option<RECT>, reveal: bool) -> bool {
+    let hwnd = hwnd_from(h);
+    if !IsWindow(hwnd).as_bool() {
+        return false;
+    }
+    let off = |r: &RECT| MonitorFromRect(r, MONITOR_DEFAULTTONULL).0.is_null();
+    let iconic = IsIconic(hwnd).as_bool();
+    // A maximised window already sits on a monitor; moving it would leave
+    // WS_MAXIMIZE on a non-maximised rect and its restore rect parked.
+    if iconic || IsZoomed(hwnd).as_bool() {
+        let mut wp = WINDOWPLACEMENT {
+            length: core::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // rcNormalPosition is in workspace coordinates, a taskbar's width
+        // off screen ones at most; a park spot clears every monitor by far
+        // more (layout::PARK_MARGIN), so the test holds in either.
+        if GetWindowPlacement(hwnd, &mut wp).is_err() || !off(&wp.rcNormalPosition) {
+            return false;
+        }
+        let Some(mi) = nearest_monitor_info(&wp.rcNormalPosition) else {
+            return false;
+        };
+        let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        let work_off = (
+            mi.rcWork.left - mi.rcMonitor.left,
+            mi.rcWork.top - mi.rcMonitor.top,
+        );
+        let screen = placement_to_workspace(wp.rcNormalPosition, (-work_off.0, -work_off.1), tool);
+        wp.rcNormalPosition = placement_to_workspace(clamp_into(screen, mi.rcWork), work_off, tool);
+        // Only the restore rect changes; the show state is kept.
+        wp.showCmd = placement_show_cmd(IsWindowVisible(hwnd).as_bool(), iconic, reveal);
+        // A reveal posts it, like its show: without the flag SetWindowPlacement
+        // waits for the app (WPF_ASYNCWINDOWPLACEMENT remarks), so a hung app
+        // held the exit here. Either order with the posted show ends shown,
+        // since a reveal never picks SW_HIDE.
+        if reveal {
+            wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+        }
+        return SetWindowPlacement(hwnd, &wp).is_ok();
+    }
+    let mut live = RECT::default();
+    if GetWindowRect(hwnd, &mut live).is_err() {
+        return false;
+    }
+    // A strip sliver (scroll_peek) Astur left mostly off its monitor comes in
+    // too: every caller is a path where nothing places the window any more
+    // (quit, a floating workspace, tiling off, float, untrack), so nothing
+    // scrolls it back, and a top or left sliver shows no title bar to drag.
+    // Only a rect Astur sent, so a window the user put half off screen stays
+    // put (a user move forgets LAST_SENT).
+    let sliver =
+        |r: &RECT| nearest_monitor_info(r).is_some_and(|mi| mostly_outside(r, &mi.rcMonitor));
+    let from = match sent {
+        Some(s) if off(&s) || sliver(&s) => s,
+        _ if off(&live) => live,
+        _ => return false,
+    };
+    let Some(mi) = nearest_monitor_info(&from) else {
+        return false;
+    };
+    let to = clamp_into(from, mi.rcWork);
+    SetWindowPos(
+        hwnd,
+        None,
+        to.left,
+        to.top,
+        to.right - to.left,
+        to.bottom - to.top,
+        foreign_swp_flags(
+            SWP_NOACTIVATE | SWP_NOZORDER,
+            // A reveal always posts: it must not wait on a hung app, and it
+            // still lands after any earlier move (posted ones queue ahead of
+            // it; synchronous ones have already landed).
+            reveal || ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+        ),
+    )
+    .is_ok()
+}
+
+/// unpark_window from the manager thread: with the last-sent rect, which it
+/// forgets once the window moved (the move bypassed set_pos_raw, see
+/// LAST_SENT).
+unsafe fn unpark_tracked(h: isize) -> bool {
+    let sent = LAST_SENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&h).copied());
+    let moved = unpark_window(h, sent, false);
+    if moved {
+        last_sent_forget(h);
+    }
+    moved
+}
+
+/// unpark_tracked for every tracked window, hidden ones included (moving a
+/// hidden window shows nothing).
+unsafe fn unpark_all(mgr: &Manager) {
+    for m in &mgr.monitors {
+        for ws in &m.workspaces {
+            for &h in &ws.windows {
+                unpark_tracked(h);
+            }
+        }
+    }
+}
+
+unsafe fn restore_all_windows() {
+    // Stop the manager first, then let a command already running finish: a
+    // retile or switch landing after the restore re-parked or re-hid what it
+    // brought back. Bounded, so a manager blocked on a hung app (or on this
+    // thread's windows) cannot hold the exit; set_pos_raw and switch_plain
+    // refuse once EXITING is set, which covers a command that outlives it.
+    EXITING.store(true, Ordering::SeqCst);
+    // Before the wait and the restore, which can stall this thread (see
+    // unhook_input).
+    unhook_input();
+    let deadline = Instant::now() + std::time::Duration::from_millis(500);
+    while MGR_BUSY.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let list = MANAGED.lock().unwrap().clone();
+    restore_windows(&list);
+    // Everything is visible again — nothing left for the crash-rescue pass.
+    rescue_remove_now();
+    // A command that outlived the wait above may still persist: it must
+    // write the file again, not skip it as unchanged.
+    LAST_RESCUE_HASH.store(0, Ordering::Relaxed);
+    // Every graceful exit route funnels through here (tray Quit, Ctrl+C, End
+    // task, logoff, the panic hook), so it is also where the system-wide
+    // foreground-lock setting goes back to what the user had.
+    restore_foreground_lock();
+}
+
+/// Panic-path restore: a thread panic with `panic = "abort"` runs the panic hook
+/// but then aborts, skipping the console handler — so reveal managed windows here
+/// or a window hidden on an inactive workspace is orphaned. Uses `try_lock`: the
+/// panic may have fired while this thread already held MANAGED, and std mutexes
+/// are not reentrant, so a blocking lock would deadlock instead of aborting.
+fn restore_on_panic() {
+    // A panic on the hook thread (a hook proc, a main-thread wndproc) runs the
+    // restore there: the same input stall as a graceful exit (unhook_input).
+    unsafe { unhook_input() };
+    let list = MANAGED.try_lock().map(|g| g.clone()).unwrap_or_default();
+    unsafe { restore_windows(&list) };
+}
+
+/// Console control handler: on Ctrl+C / window-close / logoff, un-hide every
+/// managed window before the process dies so the user never loses them.
+unsafe extern "system" fn console_handler(_ctrl_type: u32) -> BOOL {
+    restore_all_windows();
+    BOOL(0) // not fully handled — let the default handler terminate us
+}
+
+/// Place a window at `target` (a raw layout slot) immediately. Restores
+/// minimised/maximised windows first, then maps the slot through `map`
+/// (border correction, peek/park) so the visible edges sit flush.
+/// (Named `animate_to` for historical reasons; placement is now always instant.)
+unsafe fn animate_to(hwnd: HWND, target: RECT, map: &PlaceMap) {
+    if IsIconic(hwnd).as_bool()
+        || IsZoomed(hwnd).as_bool() && !app_keeps(hwnd.0 as isize, target, map)
+    {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+    place_slot(hwnd.0 as isize, target, map);
+}
+
+/// The raw layout slot of each tile's last placement: the visible frame
+/// Astur put it at, on a scrolling monitor a strip rect that may lie off
+/// screen. The motion compositor starts a PARKED tile from here, since its
+/// real rect is a park spot far from where it scrolls in. Manager thread
+/// only (the mutex is for the static); pruned with LAST_SENT in
+/// sync_managed.
+static LAST_SLOT: Mutex<Option<HashMap<isize, RECT>>> = Mutex::new(None);
+
+/// `h`'s slot is no longer what it shows (resized by a drag, floated): its
+/// next motion is judged on its frame alone. A kept slot would read as an app
+/// refusing its size (Static, motion_kind) and jump at the reveal instead of
+/// morphing.
+fn slot_forget(h: isize) {
+    if let Some(slots) = LAST_SLOT.lock().unwrap().as_mut() {
+        slots.remove(&h);
+    }
+}
+
+/// Windows whose DWM surface holds what they show ("warm"): placed on screen
+/// (Full or Peek) while shown since they were last hidden or minimised. DWM
+/// drops a window's surface on SW_HIDE and minimise, and a window shown or
+/// created at a park spot never repaints it, so a thumbnail of a COLD parked
+/// tile is blank white (plan/animations.md, measured). One parked by a move
+/// keeps its last frame and stays warm (an inactive tab, a column scrolled
+/// off). Absent = cold, so an unknown window is never thumbnailed blank: a
+/// false cold costs a snapshot, a false warm a white slide. Manager thread
+/// only (a static because placement takes `&Manager`, like LAST_SLOT);
+/// pruned in sync_managed.
+static WARM: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
+
+/// `h` was placed on screen while shown: it paints there, so its surface is
+/// current again and any snapshot of it is not needed any more.
+// ponytail: warm from the placement on, not from the first paint (~11 ms
+// later for a trivial app). A cold column placed on screen and parked again
+// before it painted reads warm and would slide in blank; mark warm from a
+// later look at its frame if that shows.
+fn warm_note(h: isize) {
+    let newly = WARM
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(h);
+    if newly {
+        cold_evict(h);
+    }
+}
+
+/// `h` is cold from now on (hidden, minimised). A snapshot of it predates
+/// that and goes too, whether or not it was warm.
+fn warm_forget(h: isize) {
+    if let Some(s) = WARM.lock().unwrap().as_mut() {
+        s.remove(&h);
+    }
+    cold_evict(h);
+}
+
+fn is_warm(h: isize) -> bool {
+    WARM.lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.contains(&h))
+}
+
+/// Send tile `h` to its layout slot `raw` through `map` (call it after any
+/// SW_RESTORE, see PlaceMap::target) and remember the slot (LAST_SLOT). The
+/// one placement step of every path that places tiles. Returns the rect sent.
+/// A visible tile it puts on screen becomes warm (WARM). Declines a tile the
+/// app made fullscreen or the user maximised (#32, app_keeps): that one
+/// keeps its rect, which it returns.
+unsafe fn place_slot(h: isize, raw: RECT, map: &PlaceMap) -> RECT {
+    if app_keeps(h, raw, map) {
+        return window_rect_of(h);
+    }
+    let to = map.target(h, raw);
+    // Debug (#31): a column that would peek on a lone monitor but parks,
+    // because its off-screen part lands on another monitor. The `monitor`
+    // lines (log_monitors) say which.
+    if let Some(own) = map.own.filter(|_| log_on(LOG_DEBUG)) {
+        if map.parks(h, raw) && !map.hidden.contains(&h) && classify(raw, own, &[]) == Vis::Peek {
+            log_debug!("strip bleed-park {h:#x} raw={raw:?} -> {to:?}");
+        }
+    }
+    LAST_SLOT
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(h, raw);
+    set_pos_raw(h, to);
+    if !map.parks(h, raw) && IsWindowVisible(hwnd_from(h)).as_bool() {
+        warm_note(h);
+    }
+    to
+}
+
+/// The windows workspace_layout tiles, in order: alive, not floating, not
+/// minimised. A scrolling column is a run of these (Strip), so every strip
+/// op takes this list.
+unsafe fn tiled_windows(ws: &Workspace) -> Vec<isize> {
+    ws.windows
+        .iter()
+        .copied()
+        // Skip dead HWNDs: if a window was destroyed but its EVENT_OBJECT_DESTROY was
+        // missed (WinEvent hooks can drop events under load), a stale entry would
+        // otherwise reserve an empty tile — the "ghost window taking a tile" bug.
+        .filter(|h| {
+            IsWindow(hwnd_from(*h)).as_bool()
+                && !ws.floating.contains(h)
+                && !IsIconic(hwnd_from(*h)).as_bool()
+        })
+        .collect()
+}
+
+/// The peek/park step of placement (plan/scrolling.md "Placement"), built
+/// once per pass over one workspace so every path that places tiles (retile,
+/// workspace reveal, hidden layout, cursor warp) maps them the same way. Off
+/// a scrolling monitor it is the border correction alone.
+#[derive(Default)]
+struct PlaceMap {
+    own: Option<RECT>,  // the monitor's full rect; None = not scrolling
+    others: Vec<RECT>,  // every other monitor's full rect
+    all: Vec<RECT>,     // every monitor's full rect
+    hidden: Vec<isize>, // inactive tabs: parked whatever their rect
+}
+
+impl PlaceMap {
+    unsafe fn new(mgr: &Manager, mi: usize, wi: usize) -> Self {
+        let Some(mon) = mgr
+            .monitors
+            .get(mi)
+            .filter(|_| config::is_strip(mgr.layout(mi, wi)))
+        else {
+            return PlaceMap::default();
+        };
+        let all: Vec<RECT> = mgr.monitors.iter().map(|m| m.full).collect();
+        PlaceMap {
+            own: Some(mon.full),
+            others: all
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != mi)
+                .map(|(_, &r)| r)
+                .collect(),
+            all,
+            hidden: mon
+                .workspaces
+                .get(wi)
+                .map(|ws| ws.strip.hidden_tabs(&tiled_windows(ws), ws.focused))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Does `h`'s layout slot `raw` go to a park spot? Judged on the raw
+    /// rect, the visible frame. The border-corrected rect is a few px wider,
+    /// and its invisible edge reaching a neighbour monitor is no bleed: with
+    /// outer_gap 0 it would park every edge column of a side-by-side pair.
+    fn parks(&self, h: isize, raw: RECT) -> bool {
+        self.vis(h, raw) == Vis::Park
+    }
+
+    /// Full, Peek or Park for `h`'s slot `raw` (an inactive tab parks). Off a
+    /// scrolling monitor every tile is Full.
+    fn vis(&self, h: isize, raw: RECT) -> Vis {
+        match self.own {
+            Some(_) if self.hidden.contains(&h) => Vis::Park,
+            Some(own) => classify(raw, own, &self.others),
+            None => Vis::Full,
+        }
+    }
+
+    /// The rect a placement sends `h` for its layout slot `raw`:
+    /// border-corrected, then moved to a park spot when it parks, size kept so
+    /// coming back is a pure move. Call it after any SW_RESTORE: a maximised
+    /// window's border insets differ from a restored one's.
+    unsafe fn target(&self, h: isize, raw: RECT) -> RECT {
+        let to = adjust_for_border(hwnd_from(h), raw);
+        match self.own {
+            Some(own) if self.parks(h, raw) => park_rect(to, own, &self.all),
+            _ => to,
+        }
+    }
+}
+
+/// `r` moved to its park spot outside every monitor in `all`, owned by `own`
+/// (layout::park_spot), size kept.
+fn park_rect(r: RECT, own: RECT, all: &[RECT]) -> RECT {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (x, y) = park_spot(w, h, own, all);
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+/// Scroll (mi, wi)'s strip so its focused column shows, per `scroll_center`.
+/// Model only: the caller retiles. A no-op off scrolling monitors and when
+/// the focus is not in the strip (floating, minimised, none).
+unsafe fn ensure_visible(mgr: &mut Manager, mi: usize, wi: usize) {
+    show_focus(mgr, mi, wi, false);
+}
+
+/// ensure_visible, realigning the stored offset first when `snap`
+/// (strip_show_offset).
+unsafe fn show_focus(mgr: &mut Manager, mi: usize, wi: usize, snap: bool) {
+    // "" (no such workspace) is no strip, so strip_tile's mi exists.
+    if !config::is_strip(mgr.layout(mi, wi)) {
+        return;
+    }
+    let (tile, vertical) = mgr.strip_tile(mi, wi);
+    let Some(ws) = mgr.monitors[mi].workspaces.get_mut(wi) else {
+        return;
+    };
+    let mode = center_mode(&mgr.cfg.scroll_center);
+    if let Some(off) = strip_show_offset(
+        &ws.strip,
+        &tiled_windows(ws),
+        ws.focused,
+        tile,
+        &mgr.cfg,
+        mode,
+        vertical,
+        snap,
+    ) {
+        ws.strip.offset = off;
+    }
+}
+
+/// ensure_visible on every workspace of every monitor, the stored offset
+/// snapped to the new geometry first (a px value for the old view would
+/// leave the columns off their edges, a hidden strip's too once shown):
+/// after anything that changes the view width or the column widths under a
+/// strip (startup, reload, display and work-area changes, tiling back on).
+unsafe fn ensure_visible_all(mgr: &mut Manager) {
+    for mi in 0..mgr.monitors.len() {
+        for wi in 0..mgr.monitors[mi].workspaces.len() {
+            show_focus(mgr, mi, wi, true);
+        }
+    }
+}
+
+/// Compute the tiled (hwnd, screen-rect) targets for one workspace, in tiling
+/// order — shared by retiling and the slide compositor. Rects are raw layout
+/// rects: not yet border-corrected and, on a scrolling monitor, strip rects
+/// that may lie off-screen. Every placement maps them through PlaceMap.
+unsafe fn workspace_layout(mgr: &Manager, mi: usize, wi: usize) -> Vec<(isize, RECT)> {
+    if mi >= mgr.monitors.len() {
+        return Vec::new();
+    }
+    let mon = &mgr.monitors[mi];
+    let Some(ws) = mon.workspaces.get(wi) else {
+        return Vec::new();
+    };
+    let tiled = tiled_windows(ws);
+    let n = tiled.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let (area, outer) = mon.tile_area();
+    let inner = mgr.cfg.inner_gap;
+    let rects = match mgr.layout(mi, wi) {
+        "master" => master_stack(area, n, mgr.cfg.master_ratio, outer, inner),
+        "columns" => columns_layout(area, n, outer, inner),
+        "rows" => rows_layout(area, n, outer, inner),
+        "grid" => grid_layout(area, n, outer, inner),
+        "monocle" => monocle_layout(area, n, outer),
+        "mosaic" => mosaic_layout(area, &mosaic_sizes(mgr, mi, &tiled), outer, inner),
+        // Places nothing; before the `_` arm, which is dwindle.
+        "floating" => Vec::new(),
+        l if config::is_strip(l) => {
+            let (tile, vertical) = mgr.strip_tile(mi, wi);
+            strip_rects(
+                &ws.strip,
+                &tiled,
+                ws.focused,
+                tile,
+                &mgr.cfg,
+                dpi_px(mgr.cfg.tab_bar_height, monitor_dpi(mon.hmon)),
+                vertical,
+            )
+        }
+        _ => dwindle_layout(area, n, outer, inner, &ws.splits),
+    };
+    if rects.len() < n {
+        return Vec::new();
+    }
+    tiled.into_iter().zip(rects).collect()
+}
+
+/// The mosaic sizes of `tiled` on monitor `mi`: what workspace_layout lays
+/// out, shared so a drop's prediction cannot drift from the retile.
+unsafe fn mosaic_sizes(mgr: &Manager, mi: usize, tiled: &[isize]) -> Vec<(i32, i32)> {
+    tiled.iter().map(|&h| natural_px(mgr, mi, h)).collect()
+}
+
+/// The tiled window `h` should swap with so its mosaic slot lands nearest
+/// `c` (doubled coordinates, layout::mosaic_pick) on monitor `mi`'s active
+/// workspace; None = stay. A drop on wallpaper used to glide home (#27).
+unsafe fn mosaic_target(mgr: &Manager, mi: usize, h: isize, c: (i32, i32)) -> Option<isize> {
+    let mon = mgr.monitors.get(mi)?;
+    let tiled = tiled_windows(mon.workspaces.get(mon.active)?);
+    let k = tiled.iter().position(|&w| w == h)?;
+    let (area, outer) = mon.tile_area();
+    let sizes = mosaic_sizes(mgr, mi, &tiled);
+    let j = mosaic_pick(area, &sizes, outer, mgr.cfg.inner_gap, k, c);
+    (j != k).then(|| tiled.get(j).copied()).flatten()
+}
+
+/// `h`'s mosaic natural size (#27) in px at monitor `mi`'s DPI, capped by
+/// layout::mosaic_fit like the layout (so Alt+H/L and a drag's ratio work
+/// on the size it shows at, not on a maximised size above the cap); half
+/// the tile area's inner box when it has none. `mi` must exist.
+unsafe fn natural_px(mgr: &Manager, mi: usize, h: isize) -> (i32, i32) {
+    let mon = &mgr.monitors[mi];
+    let (a, outer) = mon.tile_area();
+    let (ww, bh) = (a.right - a.left - 2 * outer, a.bottom - a.top - 2 * outer);
+    match mgr.natural.get(&h) {
+        Some(&(w, hh)) => {
+            let dpi = monitor_dpi(mon.hmon);
+            let (w, hh) = (dpi_px(w, dpi) as f64, dpi_px(hh, dpi) as f64);
+            let (w, hh) = mosaic_fit(w, hh, ww.max(1) as f64, bh.max(1) as f64);
+            (w.round() as i32, hh.round() as i32)
+        }
+        None => (ww / 2, bh / 2),
+    }
+}
+
+/// Store px size `px` on monitor `mi` as `h`'s natural size, in DIPs, each
+/// axis clamped to the cap mosaic_layout applies (layout::MOSAIC_MAX of the
+/// tile area's inner box) on its own: growing past it would only bank
+/// invisible size that later shrinks have to undo first, and a drag of one
+/// edge past it must not shrink the other axis (as a shape-kept fit would).
+unsafe fn natural_store(mgr: &mut Manager, mi: usize, h: isize, px: (i32, i32)) {
+    let (a, outer) = mgr.monitors[mi].tile_area();
+    let cap = |v: i32, len: i32| (v.max(1) as f64).min(len.max(1) as f64 * MOSAIC_MAX);
+    let w = cap(px.0, a.right - a.left - 2 * outer);
+    let hh = cap(px.1, a.bottom - a.top - 2 * outer);
+    let dpi = monitor_dpi(mgr.monitors[mi].hmon) as f64;
+    let d = |v: f64| (v * DPI_BASE as f64 / dpi).round() as i32;
+    mgr.natural.insert(h, (d(w), d(hh)));
+}
+
+/// The size `h` shows at, in DIPs, as its mosaic natural size (#27): a
+/// maximised or minimised window's restored size (a browser that opens
+/// maximised), else its visible frame. None when no read works.
+unsafe fn natural_dips(h: isize) -> Option<(i32, i32)> {
+    let hwnd = hwnd_from(h);
+    let r = if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        // ponytail: rcNormalPosition includes the invisible borders (~1%);
+        // subtract the frame insets if anyone notices.
+        let mut wp = WINDOWPLACEMENT {
+            length: core::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut wp).ok()?;
+        wp.rcNormalPosition
+    } else {
+        match frame_bounds(hwnd) {
+            Some(r) => r,
+            None => {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).ok()?;
+                r
+            }
+        }
+    };
+    let dpi = monitor_dpi(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize) as i32;
+    let d = |v: i32| v * DPI_BASE as i32 / dpi;
+    Some((d(r.right - r.left), d(r.bottom - r.top)))
+}
+
+/// Record `h`'s natural size unless it has one: at adoption, on every
+/// layout, so a later switch to mosaic gets the app's own size, not a tile.
+unsafe fn natural_note(mgr: &mut Manager, h: isize) {
+    if let std::collections::hash_map::Entry::Vacant(e) = mgr.natural.entry(h) {
+        if let Some(s) = natural_dips(h) {
+            e.insert(s);
+        }
+    }
+}
+
+/// A `floating` workspace (#28) places nothing, so a window a strip parked
+/// there would stay off screen: bring each back. unpark_tracked moves only
+/// windows off every monitor or left as a sliver Astur sent (the sliver
+/// rect is forgotten once moved), so this is idempotent and cheap. The mirror
+/// of ToggleTiling's unpark_all, scoped to one workspace. A window showing
+/// on another monitor (opened there but given this one by the launch
+/// monitor or a monitor rule, Alt+Shift+arrow, MoveToWs) is centred on
+/// this work area, size kept: left there, this monitor's next switch would
+/// hide a window the user is looking at elsewhere.
+unsafe fn unpark_floating(mgr: &Manager, mi: usize, wi: usize) {
+    if mgr.layout(mi, wi) != "floating" {
+        return;
+    }
+    let Some(mon) = mgr.monitors.get(mi) else {
+        return;
+    };
+    let Some(ws) = mon.workspaces.get(wi) else {
+        return;
+    };
+    for &h in &ws.windows {
+        unpark_tracked(h);
+        let hwnd = hwnd_from(h);
+        let mut r = RECT::default();
+        if IsIconic(hwnd).as_bool()
+            || IsZoomed(hwnd).as_bool()
+            || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize == mon.hmon
+            || GetWindowRect(hwnd, &mut r).is_err()
+        {
+            continue;
+        }
+        let wa = mon.work_area;
+        let w = (r.right - r.left).min(wa.right - wa.left);
+        let hh = (r.bottom - r.top).min(wa.bottom - wa.top);
+        let (x, y) = (
+            wa.left + (wa.right - wa.left - w) / 2,
+            wa.top + (wa.bottom - wa.top - hh) / 2,
+        );
+        commit_rect(h, x, y, w, hh);
+    }
+}
+
+/// Tile a single monitor's active workspace on that monitor's work area,
+/// animating windows to their targets (the motion compositor) when
+/// animations are on.
+unsafe fn retile_monitor(mgr: &Manager, mi: usize) {
+    retile_monitor_opts(mgr, mi, false);
+}
+
+/// A drop's animated retile of monitor `mi`. Layouts the drag deferred on the
+/// other monitors (RETILE_AFTER_DRAG) are placed first, instantly: the main
+/// loop's replay would otherwise cancel this motion right after its
+/// handshake. This retile lays out `mi`'s current state, deferred changes
+/// included.
+unsafe fn retile_drop(mgr: &Manager, mi: usize) {
+    if RETILE_AFTER_DRAG.swap(false, Ordering::Relaxed) {
+        for o in (0..mgr.monitors.len()).filter(|&o| o != mi) {
+            retile_monitor_opts(mgr, o, true);
+        }
+    }
+    retile_monitor(mgr, mi);
+}
+
+/// Shared placement entry. `force_instant` places without a motion: the
+/// source of a cross-monitor move (one motion runs at a time, and the
+/// destination's is the one that shows the window), every monitor but the
+/// focused one in retile_all, and the replay of layouts a drag deferred
+/// (retile_drop, the main loop). A drop itself animates: the motion starts from
+/// the live frames, so a posted drop rect still in flight costs at most one
+/// drag sample at frame 0.
+unsafe fn retile_monitor_opts(mgr: &Manager, mi: usize, force_instant: bool) {
+    // Every way out without a motion cancels the running one first: a new
+    // layout must never remain hidden beneath an obsolete overlay.
+    if ANY_DRAG.load(Ordering::Relaxed) || NATIVE_DRAG.load(Ordering::Relaxed) != 0 {
+        cancel_glide();
+        RETILE_AFTER_DRAG.store(true, Ordering::Relaxed);
+        return;
+    }
+    if !mgr.tiling {
+        cancel_glide();
+        return;
+    }
+    let Some(mon) = mgr.monitors.get(mi) else {
+        return;
+    };
+    let wi = mon.active;
+    let rects = workspace_layout(mgr, mi, wi);
+    if rects.is_empty() {
+        unpark_floating(mgr, mi, wi);
+        cancel_glide();
+        return;
+    }
+    let animate = !force_instant
+        && glide_enabled(&mgr.cfg)
+        && !SLIDE_BUSY.load(Ordering::Acquire)
+        && !ANY_DRAG.load(Ordering::Relaxed);
+    // A motion still running on THIS monitor is re-aimed in place (its
+    // overlay is up, so this layout's windows land under it); any other is
+    // cancelled, and this one waits (bounded) for its teardown rather than
+    // stack a second overlay (GLIDE_BUSY stays set until that teardown).
+    let reaim = animate && motion_on(mon.hmon);
+    let generation = if reaim {
+        GLIDE_GENERATION.load(Ordering::Acquire)
+    } else {
+        cancel_glide()
+    };
+    let map = PlaceMap::new(mgr, mi, wi);
+    let mut probe = Probe::start("retile");
+    probe.note(format_args!("mon={mi} windows={}", rects.len()));
+
+    // A new motion composes over the capture thread's wallpaper crop and
+    // bails to instant without a current one. Check that lock-free BEFORE
+    // reading every window's frame and the worker round trip for nothing: no
+    // Explorer, a replacement shell, the warm-up not done yet, or a wallpaper
+    // that just changed and is still being re-rendered. A re-aim has its crop
+    // already.
+    let fresh = animate && !reaim;
+    let wp_ok = fresh && wp_ready();
+    if fresh && !wp_ok {
+        probe.note(format_args!("wp_not_ready=instant"));
+        // A failed render has no pending retry of its own; this is it
+        // (at most once per WP_TTL, never while Explorer is known absent).
+        wp_ttl_hint();
+    }
+    if reaim || wp_ok {
+        motion_start(mgr, mi, &rects, &map, generation, reaim, &mut probe);
+    }
+    // Under the overlay just raised or re-aimed, or the instant path
+    // (animations off, busy elsewhere, no crop, nothing moved).
+    place_tiles(rects, &map, &mut probe);
+    // The motion may reveal now (its loop holds a finished segment for this).
+    GLIDE_PLACED.store(generation, Ordering::Release);
+}
+
+/// Raise or re-aim the motion for this retile, BEFORE its windows are
+/// placed. Returns once they may be placed: at once for a re-aim (the
+/// overlay is up) or when nothing visibly moves, after the worker's
+/// overlay-up signal (bounded) for a new motion. For monitor `mi`'s active
+/// workspace, as retile_monitor_opts lays it out.
+unsafe fn motion_start(
+    mgr: &Manager,
+    mi: usize,
+    rects: &[(isize, RECT)],
+    map: &PlaceMap,
+    generation: u64,
+    reaim: bool,
+    probe: &mut Probe,
+) {
+    let mon = &mgr.monitors[mi];
+    let wi = mon.active;
+    let wa = mon.work_area;
+    let gf = global_focus(mgr);
+    let (mut items, cold) = motion_tiles(mon.workspaces[wi].focused, rects, map, wa, gf, &mgr.cfg);
+    // Nothing visibly moves: no overlay. A re-aim is sent anyway: the worker
+    // makes the same layout a no-op, and drops an item this list lacks (a
+    // window hidden, minimised or floated away), which it would otherwise
+    // keep drawing, shadow and all, to the end of the segment.
+    if !reaim && !items.iter().any(motion_changes) {
+        return;
+    }
+    let dpi = monitor_dpi(mon.hmon);
+    let need = motion_area(
+        map.own.is_some(),
+        &items,
+        wa,
+        dpi_px(GLIDE_SHADOW_PX, dpi),
+        !reaim,
+    );
+    let area = if reaim {
+        let running = *GLIDE_AREA.lock().unwrap();
+        // No damage (nothing moves, or only outside the work area): the
+        // running overlay covers it.
+        if need.is_some_and(|need| !rect_contains(&running, &need)) {
+            // The running overlay does not cover this change (off scrolling,
+            // a move outside its box; or a work-area change), and the
+            // windows are placed right after this returns: reveal now rather
+            // than show them jump beside it.
+            cancel_glide();
+            probe.note(format_args!("reaim_outside=instant"));
+            return;
+        }
+        running
+    } else {
+        let Some(need) = need else {
+            return; // every move lies outside the work area
+        };
+        // One motion at a time, and any running one was cancelled by this
+        // retile. It may still be tearing down (a frame or two: a
+        // cross-monitor move or drop right after a motion on the source):
+        // now that this one moves something, wait for that, bounded; still
+        // busy = instant.
+        if GLIDE_BUSY.load(Ordering::Acquire) {
+            let t = Instant::now();
+            while GLIDE_BUSY.load(Ordering::Acquire)
+                && t.elapsed() < std::time::Duration::from_millis(GLIDE_TEARDOWN_WAIT_MS)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            probe.mark("teardown_wait");
+            if GLIDE_BUSY.load(Ordering::Acquire) {
+                probe.note(format_args!("busy=instant"));
+                return;
+            }
+        }
+        need
+    };
+    // A new motion shows only what its overlay shows; anything else is a live
+    // window outside it. A re-aim lists every tile, shown or not: the worker
+    // reads a missing item as one that left the layout and drops it, and a
+    // column still half in view mid-slide, now headed further off screen,
+    // would vanish. The worker skips new items that never enter its overlay.
+    if !reaim {
+        items.retain(|it| rects_overlap(&motion_swept(it), &area));
+    }
+    // Cold tiles: their snapshot, TAKEN out of the cache into the request
+    // (single-owner hand-off; the worker frees it), or None. A new motion
+    // leaves one without a snapshot out (it appears at the reveal rather than
+    // slide in white). A re-aim lists it anyway, so a cold tile the motion
+    // already draws keeps going; the worker never starts a thumbnail for it.
+    // Only tiles whose path enters the overlay: a re-aim lists every tile, and
+    // taking a far one's snapshot now would leave none for the key press that
+    // actually scrolls it in (the worker joins only items that enter).
+    let cold: Vec<isize> = cold
+        .into_iter()
+        .filter(|h| {
+            items
+                .iter()
+                .any(|it| it.hwnd == *h && rects_overlap(&motion_swept(it), &area))
+        })
+        .collect();
+    let cold = if reaim && !items.iter().any(motion_changes) {
+        // A re-aim that moves nothing joins nothing: the snapshots stay in
+        // the cache (the worker would free them unused); the windows are
+        // still listed cold, so none gets a blank thumbnail.
+        cold.into_iter().map(|h| (h, None)).collect()
+    } else {
+        cold_take(&cold)
+    };
+    if !reaim {
+        items.retain(|it| !cold.iter().any(|c| c.0 == it.hwnd && c.1.is_none()));
+        if !items.iter().any(motion_changes) {
+            return;
+        }
+    }
+    motion_extras(mgr, mi, map, &mut items, area, gf, dpi);
+    probe.note(format_args!(
+        "motion={} items={} area={}x{} cold={}/{}",
+        if reaim { "reaim" } else { "new" },
+        items.len(),
+        area.right - area.left,
+        area.bottom - area.top,
+        cold.iter().filter(|c| c.1.is_some()).count(),
+        cold.len()
+    ));
+    // A strip glide lasts at least STRIP_GLIDE_MIN_MS (a half-screen scroll
+    // at 140 ms read as a jump, #15); other layouts take animation_ms as is.
+    let ms = if map.own.is_some() {
+        mgr.cfg.animation_ms.max(STRIP_GLIDE_MIN_MS)
+    } else {
+        mgr.cfg.animation_ms.max(1)
+    };
+    let req = GlideReq {
+        generation,
+        retarget: reaim,
+        hmon: mon.hmon,
+        rect: wa,
+        area,
+        items,
+        cold,
+        dur_ms: ms as u64,
+        dpi,
+        queued: probe_now(),
+        ex_style: overlay_ex_style(ms),
+    };
+    GLIDE_GF.store(gf, Ordering::Relaxed);
+    if reaim {
+        retarget_glide(req);
+        return;
+    }
+    *GLIDE_AREA.lock().unwrap() = area;
+    dispatch_glide(req);
+    // Wait until the overlay covers the area, then the caller places the real
+    // windows underneath it (hidden), exactly like the workspace slide.
+    let up = wait_glide_overlay_up();
+    if !up {
+        cancel_glide(); // A delayed worker must not show a stale frame 0.
+    }
+    probe.mark(if up { "glide_up" } else { "glide_TIMEOUT" });
+}
+
+/// The tiles' motion items for a retile to `rects` (raw layout slots, each
+/// the visible frame its tile will show; on a scrolling monitor strip rects,
+/// maybe off screen). `from` is the live visible frame or, for a tile at a
+/// park spot, its last slot (LAST_SLOT): where it sat in the strip, not the
+/// park spot far away, so it scrolls in from where the strip had it. Left out (it
+/// appears at the reveal): a tile not visible, without a frame, or parked
+/// with no known slot. It ends at motion_end (its slot, or there at its real
+/// size when the slot kept its size); one whose slot did not change and that
+/// stands there is Static (motion_kind). The dim starts at the layered alpha
+/// the window shows now and ends at the one style_window leaves it at once
+/// `gf` (global_focus) is styled; with dimming off it keeps what it has. The
+/// focused tile (`focused`, this workspace's) is MotionRole::Focus and goes
+/// last (a re-aim joins items in list order; a new motion's worker sorts by
+/// z-order, motion_order). Also returns the COLD ones among them (parked and
+/// not WARM): their thumbnail would be blank, so the motion draws their
+/// snapshot or nothing.
+unsafe fn motion_tiles(
+    focused: isize,
+    rects: &[(isize, RECT)],
+    map: &PlaceMap,
+    wa: RECT,
+    gf: isize,
+    cfg: &Config,
+) -> (Vec<MotionItem>, Vec<isize>) {
+    // Copied out first: no lock is held across the Win32 reads below.
+    let slots: Vec<Option<RECT>> = {
+        let g = LAST_SLOT.lock().unwrap();
+        rects
+            .iter()
+            .map(|(h, _)| g.as_ref().and_then(|m| m.get(h).copied()))
+            .collect()
+    };
+    let mut items = Vec::with_capacity(rects.len());
+    let mut cold = Vec::new();
+    for (&(h, raw), slot) in rects.iter().zip(slots) {
+        let hwnd = hwnd_from(h);
+        if !IsWindowVisible(hwnd).as_bool() {
+            continue;
+        }
+        let Some(frame) = frame_bounds(hwnd) else {
+            continue;
+        };
+        // On no monitor at all = at its park spot (unpark_window's test).
+        let parked = MonitorFromRect(&frame, MONITOR_DEFAULTTONULL).0.is_null();
+        let from = match (parked, slot) {
+            (false, _) => frame,
+            (true, Some(s)) => s,
+            (true, None) => continue,
+        };
+        let tab_hidden = map.own.is_some() && map.hidden.contains(&h);
+        let Some((a0, a1)) = motion_alphas(parked, from, map.parks(h, raw), tab_hidden, raw, wa)
+        else {
+            continue;
+        };
+        // On screen it paints, whatever WARM says; only a parked one can be
+        // showing a dropped surface.
+        if parked && !is_warm(h) {
+            cold.push(h);
+        }
+        let slot_same = slot.is_some_and(|s| glide_still(&s, &raw));
+        // An app-fullscreen or user-maximised tile stays put unless it parks
+        // (place_slot declines it, #32). A maximized one Astur never placed
+        // is restored into its slot (animate_to), whatever its frame now.
+        let to = if app_keeps(h, raw, map) {
+            frame
+        } else if IsZoomed(hwnd).as_bool() {
+            raw
+        } else {
+            motion_end(raw, slot, frame)
+        };
+        let (d0, d1) = motion_dims(hwnd, h == gf, cfg);
+        items.push(MotionItem {
+            hwnd: h,
+            from,
+            to,
+            kind: motion_kind(from, to, slot_same),
+            a0,
+            a1,
+            d0,
+            d1,
+            role: if h == focused {
+                MotionRole::Focus
+            } else {
+                MotionRole::Tile
+            },
+            slot_same,
+        });
+    }
+    if let Some(i) = items.iter().position(|it| it.hwnd == focused) {
+        let f = items.remove(i);
+        items.push(f);
+    }
+    (items, cold)
+}
+
+/// What else shows inside the overlay `area` of monitor `mi`'s active
+/// workspace and must not vanish under it, appended after the tiles (the
+/// worker stacks a new motion by z-order): the tab bars (each morphs to the
+/// slot tab_bars_sync will give it), then the workspace's floating windows
+/// (Static, dimmed like tiles: `gf` as in motion_tiles). `dpi` is the
+/// monitor's.
+unsafe fn motion_extras(
+    mgr: &Manager,
+    mi: usize,
+    map: &PlaceMap,
+    items: &mut Vec<MotionItem>,
+    area: RECT,
+    gf: isize,
+    dpi: u32,
+) {
+    let mon = &mgr.monitors[mi];
+    let ws = &mon.workspaces[mon.active];
+    // Tab bars exist only on scrolling monitors. Found by class: they belong
+    // to the main thread (TAB_WINS), and reading another thread's window
+    // rect and GWLP_USERDATA sends it no message.
+    if map.own.is_some() {
+        // The bars' new slots, as tab_bars_build computes them after this
+        // command (its no-tabs check included): a bar's last frame is where
+        // (and how wide) it lands.
+        let (cols, slots) = if ws.strip.cols.values().any(|c| c.tabbed) {
+            let tiled = tiled_windows(ws);
+            let cols = ws.strip.columns(&tiled);
+            let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
+            let (tile, vertical) = mgr.strip_tile(mi, mon.active);
+            let out = strip_out(
+                &ws.strip, &tiled, ws.focused, tile, &mgr.cfg, tab_h, vertical,
+            );
+            let slots = tab_bar_slots(&ws.strip, &cols, ws.focused, &out, map);
+            (cols, slots)
+        } else {
+            Default::default()
+        };
+        let mut after = HWND::default();
+        while let Ok(b) = FindWindowExW(None, after, w!("astur_tabs"), PCWSTR::null()) {
+            after = b;
+            if !IsWindowVisible(b).as_bool() {
+                continue;
+            }
+            let from = window_rect_of(b.0 as isize);
+            if !rects_overlap(&from, &area) {
+                continue;
+            }
+            // tab_bars_sync keeps a bar window on the column holding the tab
+            // it last showed (tab_bar_pick): that column's bar slot. None:
+            // the column parks, is untabbed or the tab left it, and sync
+            // destroys the window (motion_step retires it then) or moves it
+            // to another monitor: it fades out where it is.
+            let shown = GetWindowLongPtrW(b, GWLP_USERDATA);
+            let (to, a1) = match slots.iter().find(|s| cols[s.0].contains(&shown)) {
+                Some(s) => (s.1, 255),
+                None => (from, 0),
+            };
+            items.push(MotionItem {
+                hwnd: b.0 as isize,
+                from,
+                to,
+                kind: motion_kind(from, to, false),
+                a0: 255,
+                a1,
+                d0: 255, // never styled
+                d1: 255,
+                role: MotionRole::Bar,
+                slot_same: false,
+            });
+        }
+    }
+    for &h in ws.windows.iter().filter(|h| ws.floating.contains(h)) {
+        let hwnd = hwnd_from(h);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            continue;
+        }
+        if let Some(fr) = frame_bounds(hwnd).filter(|fr| rects_overlap(fr, &area)) {
+            let (d0, d1) = motion_dims(hwnd, h == gf, &mgr.cfg);
+            items.push(MotionItem {
+                hwnd: h,
+                from: fr,
+                to: fr,
+                kind: MotionKind::Static,
+                a0: 255,
+                a1: 255,
+                d0,
+                d1,
+                role: MotionRole::Float,
+                slot_same: false,
+            });
+        }
+    }
+}
+
+/// The placement loop of `retile_monitor`: every window straight to its tile
+/// under SUPPRESS. With probes on it also times each window, because one slow
+/// app's synchronous SetWindowPos is what stretches a whole retile.
+unsafe fn place_tiles(rects: Vec<(isize, RECT)>, map: &PlaceMap, probe: &mut Probe) {
+    // A drag can start while the overlay setup is in flight. Re-check at
+    // placement too, so that older layout cannot pull the window off the cursor.
+    if ANY_DRAG.load(Ordering::Relaxed) || NATIVE_DRAG.load(Ordering::Relaxed) != 0 {
+        RETILE_AFTER_DRAG.store(true, Ordering::Relaxed);
+        return;
+    }
+    let timed = probe.on();
+    let mut slowest = (0u128, 0isize);
+    SUPPRESS.store(true, Ordering::Relaxed);
+    for (h, target) in rects {
+        let t = timed.then(Instant::now);
+        animate_to(hwnd_from(h), target, map);
+        if let Some(t) = t {
+            slowest = slowest.max((t.elapsed().as_micros(), h));
+        }
+    }
+    SUPPRESS.store(false, Ordering::Relaxed);
+    probe.mark("placed");
+    probe.note(format_args!("slowest={}us@{:#x}", slowest.0, slowest.1));
+}
+
+/// The window motion animation is on. It shows live thumbnails scaled into
+/// each window's moving rect: a resized window morphs, its content stretched
+/// between the ends and 1:1 at both. Any `window_anim` but off: `spring`
+/// (the old Springy preset) used to turn every glide off.
+fn glide_enabled(cfg: &Config) -> bool {
+    cfg.animations && cfg.animation_ms > 0 && cfg.window_anim != "off"
+}
+
+/// The workspace switch animates (slide or fade).
+fn slide_enabled(cfg: &Config) -> bool {
+    cfg.animations && cfg.animation_ms > 0 && WsAnim::from_cfg(cfg) != WsAnim::Off
+}
+
+/// GetWindowRect, or an empty rect when the window is gone.
+unsafe fn window_rect_of(h: isize) -> RECT {
+    let mut r = RECT::default();
+    let _ = GetWindowRect(hwnd_from(h), &mut r);
+    r
+}
+
+/// Place the active workspace's windows at their targets INSTANTLY (no glide).
+/// Used on workspace switch: the windows were just revealed from a hidden state,
+/// so gliding them from a stale position would look like a jump.
+unsafe fn place_active_instant(mgr: &Manager, mi: usize) {
+    if !mgr.tiling {
+        return;
+    }
+    let wi = mgr.monitors.get(mi).map(|m| m.active).unwrap_or(0);
+    unpark_floating(mgr, mi, wi);
+    let rects = workspace_layout(mgr, mi, wi);
+    // A scrolling workspace's parked windows land parked again.
+    let map = PlaceMap::new(mgr, mi, wi);
+    // Debug only: a window that did not land where it was put. Windows are
+    // also laid out while hidden (place_hidden_workspace), and a placement
+    // that silently failed there would otherwise only show as a wrong tile.
+    // Synchronous placement only: a posted one has not landed yet when read
+    // back here, so every window would be reported.
+    let check = log_on(LOG_DEBUG) && !ASYNC_WINDOW_POS.load(Ordering::Relaxed);
+    SUPPRESS.store(true, Ordering::Relaxed);
+    for (h, target) in rects {
+        let hwnd = hwnd_from(h);
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() && !app_keeps(h, target, &map) {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let to = place_slot(h, target, &map);
+        let mut got = RECT::default();
+        if check && GetWindowRect(hwnd, &mut got).is_ok() && got != to {
+            log_debug!(
+                "placed {h:#x} at {},{} {}x{}, wanted {},{} {}x{}",
+                got.left,
+                got.top,
+                got.right - got.left,
+                got.bottom - got.top,
+                to.left,
+                to.top,
+                to.right - to.left,
+                to.bottom - to.top
+            );
+        }
+    }
+    SUPPRESS.store(false, Ordering::Relaxed);
+}
+
+/// Must Cmd::MoveToWs retile the source workspace itself? Only when the
+/// destination is on another monitor: then the source stays on screen. On the
+/// same monitor the follow-switch hides it, and `place_hidden_workspace` lays
+/// it out afterwards, unseen.
+fn move_needs_source_retile(to_mi: usize, from_mi: usize) -> bool {
+    to_mi != from_mi
+}
+
+/// Lay out a HIDDEN workspace's tiled windows at their slots, so its next
+/// reveal (place_active_instant) finds them already there. No glide, no
+/// SUPPRESS: a SetWindowPos without SWP_SHOWWINDOW on a hidden window raises
+/// no show or hide event. The border correction reads DWM frame bounds, which
+/// stay valid while hidden (measured: 12/12 windows, WINQUERY-18). Maximised
+/// windows are skipped, since SW_RESTORE would show them; the reveal tiles
+/// those Astur never placed and leaves a user-maximised one maximised. Minimised ones are not in the layout at all.
+unsafe fn place_hidden_workspace(mgr: &Manager, mi: usize, wi: usize) {
+    if !mgr.tiling || mgr.monitors.get(mi).is_none_or(|m| m.active == wi) {
+        return;
+    }
+    let map = PlaceMap::new(mgr, mi, wi);
+    for (h, target) in workspace_layout(mgr, mi, wi) {
+        let hwnd = hwnd_from(h);
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            continue;
+        }
+        place_slot(h, target, &map);
+    }
+}
+
+/// Tile every monitor's active workspace. One motion runs at a time, so only
+/// the focused monitor's animates, retiled last; the others place instantly
+/// rather than raise an overlay the next retile cancels (and waits out).
+unsafe fn retile_all(mgr: &Manager) {
+    let f = mgr.focused_mon;
+    for mi in (0..mgr.monitors.len()).filter(|&mi| mi != f) {
+        retile_monitor_opts(mgr, mi, true);
+    }
+    retile_monitor(mgr, f);
+}
+
+/// Does a layered window's alpha still need setting? `read_ok`, `flags` and
+/// `cur` are what GetLayeredWindowAttributes returned. Only a successful read
+/// of exactly LWA_ALPHA at the target value is a skip: a failed read (never set
+/// through SLWA, or UpdateLayeredWindow), a colour key, or another value is set
+/// as before.
+fn alpha_set_needed(read_ok: bool, flags: u32, cur: u8, target: u8) -> bool {
+    !read_ok || flags != LWA_ALPHA.0 || cur != target
+}
+
+/// The layered alpha style_window gives a window: 255 focused, the
+/// `unfocused_opacity` share of 255 otherwise. None when dimming is off
+/// (>= 0.999): style_window then leaves the window's alpha alone. The motion
+/// compositor ends each window's dim here, so its last frame is what the
+/// reveal uncovers.
+fn styled_alpha(focused: bool, unfocused_opacity: f32) -> Option<u8> {
+    let alpha = if focused {
+        255
+    } else {
+        (unfocused_opacity * 255.0) as u8
+    };
+    (unfocused_opacity < 0.999).then_some(alpha)
+}
+
+/// The layered alpha `hwnd` is composited at now (styled or the app's own),
+/// 255 when it has none: a DWM thumbnail leaves it out (measured), so the
+/// motion draws it in. Reads window attributes only, no message to the app.
+unsafe fn shown_alpha(hwnd: HWND) -> u8 {
+    if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0 {
+        return 255;
+    }
+    let mut cur = 255u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    let ok = GetLayeredWindowAttributes(
+        hwnd,
+        None,
+        Some(&mut cur as *mut u8),
+        Some(&mut flags as *mut _),
+    )
+    .is_ok();
+    if ok && flags.0 & LWA_ALPHA.0 != 0 {
+        cur
+    } else {
+        255
+    }
+}
+
+/// A managed window's dim across a motion: (what it shows now, what
+/// style_window leaves it at when it ends `focused` or not).
+unsafe fn motion_dims(hwnd: HWND, focused: bool, cfg: &Config) -> (u8, u8) {
+    let now = shown_alpha(hwnd);
+    (
+        now,
+        styled_alpha(focused, cfg.unfocused_opacity).unwrap_or(now),
+    )
+}
+
+/// Apply opacity + border colour to a single window based on focus state.
+unsafe fn style_window(hwnd: HWND, focused: bool, cfg: &Config) {
+    // Exit restore under way or done: a command that outlived its wait must
+    // not re-dim or re-border what restore_windows just unstyled.
+    if EXITING.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(alpha) = styled_alpha(focused, cfg.unfocused_opacity) {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let was_layered = ex & WS_EX_LAYERED.0 != 0;
+        if !was_layered {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as i32);
+            // Debug (#31): which windows Astur layers, and whether one
+            // presents without a redirection bitmap (DirectComposition).
+            log_debug!(
+                "layered {:#x} class='{}' ex={ex:#x} noredir={}",
+                hwnd.0 as isize,
+                window_class(hwnd),
+                ex & windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP.0 != 0
+            );
+        }
+        // Skip a SetLayeredWindowAttributes that would re-send the alpha the
+        // window already has (SWITCH-18): every switch restyles each incoming
+        // window, and hidden windows keep their alpha, so nearly all of those
+        // are repeats. SLWA measured ~250 us per call (0.7-1.3 ms under load),
+        // on the manager thread before focus lands. The read is the live
+        // value, not a cache, so an app that changed its own opacity, or a
+        // cancelled shutdown that un-styled everything, is still corrected. A
+        // freshly-layered window has no alpha to read and is always set.
+        let needed = !was_layered || {
+            let mut cur = 0u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            let ok = GetLayeredWindowAttributes(
+                hwnd,
+                None,
+                Some(&mut cur as *mut u8),
+                Some(&mut flags as *mut _),
+            )
+            .is_ok();
+            alpha_set_needed(ok, flags.0, cur, alpha)
+        };
+        if needed {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+    if cfg.border_enabled {
+        set_border(hwnd, focused, cfg);
+    }
+}
+
+/// The window currently styled as focused, so a focus change only has to touch
+/// the two windows whose state actually flipped instead of every window.
+static STYLED_FOCUS: AtomicIsize = AtomicIsize::new(0);
+
+/// Monotonic millisecond clock anchored at first use. Used for short-lived
+/// timing guards (e.g. the focus-follow settle window) where a stored deadline
+/// is needed and `Instant` can't live in an atomic.
+fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Deadline (in `now_ms()`) before which focus-follows-mouse stays quiet. Set
+/// whenever the manager moves focus programmatically (keyboard focus, workspace
+/// switch) so the fast hover poll can't immediately yank focus back to whatever
+/// window the cursor happens to be sitting over. A genuine cursor move after the
+/// window expires still focuses normally.
+static FOLLOW_SETTLE_MS: AtomicU64 = AtomicU64::new(0);
+const FOLLOW_SETTLE_GUARD_MS: u64 = 200;
+
+/// Suppress focus-follows-mouse for a short settle window after a programmatic
+/// focus change. Cheap; called from the manager thread only.
+fn bump_follow_settle() {
+    FOLLOW_SETTLE_MS.store(now_ms() + FOLLOW_SETTLE_GUARD_MS, Ordering::Relaxed);
+}
+
+/// May a Cmd::FocusMouse act now, given the settle deadline?
+fn focus_mouse_allowed(now: u64, settle_deadline: u64) -> bool {
+    now >= settle_deadline
+}
+
+/// Compute the globally-focused window handle (0 if none).
+fn global_focus(mgr: &Manager) -> isize {
+    if mgr.monitors.is_empty() {
+        return 0;
+    }
+    let fm = mgr.focused_mon.min(mgr.monitors.len() - 1);
+    let fa = mgr.monitors[fm].active;
+    mgr.monitors[fm].workspaces[fa].focused
+}
+
+/// Style every managed window from scratch — used once at startup. After that
+/// `apply_styles` keeps things current by touching only what changed.
+unsafe fn style_all(mgr: &Manager) {
+    let focused_h = global_focus(mgr);
+    STYLED_FOCUS.store(focused_h, Ordering::Relaxed);
+    for m in &mgr.monitors {
+        for ws in &m.workspaces {
+            for &h in &ws.windows {
+                style_window(hwnd_from(h), h != 0 && h == focused_h, &mgr.cfg);
+            }
+        }
+    }
+}
+
+/// Style every window of a monitor's active workspace to its final opacity +
+/// border immediately (focused vs dimmed). Called on workspace switch so the
+/// revealed windows are already at their resting opacity — otherwise they pop in
+/// at 100% and visibly dim a frame later.
+unsafe fn style_active(mgr: &Manager, mi: usize) {
+    let a = mgr.monitors[mi].active;
+    let f = mgr.monitors[mi].workspaces[a].focused;
+    for &h in &mgr.monitors[mi].workspaces[a].windows {
+        style_window(hwnd_from(h), h != 0 && h == f, &mgr.cfg);
+    }
+}
+
+/// Keep focus highlighting current. `style_window` makes cross-process DWM
+/// border + layered-alpha calls, so doing it for every window after every
+/// command was the dominant cost. Focus highlight only changes for at most two
+/// windows (the one losing focus and the one gaining it), so restyle exactly
+/// those. A newly-added window that takes the focus is styled here too; one
+/// adopted quietly on an uncloak (#16a) does not, so Cmd::Add styles it as
+/// unfocused itself — nothing is left unstyled.
+unsafe fn apply_styles(mgr: &Manager) {
+    let focused_h = global_focus(mgr);
+    let prev = STYLED_FOCUS.swap(focused_h, Ordering::Relaxed);
+    if prev == focused_h {
+        return;
+    }
+    if prev != 0 && IsWindow(hwnd_from(prev)).as_bool() {
+        style_window(hwnd_from(prev), false, &mgr.cfg);
+    }
+    if focused_h != 0 {
+        style_window(hwnd_from(focused_h), true, &mgr.cfg);
+    }
+}
+
+/// The DWM border colour alone: style_window's border half, and the whole of
+/// the #19.1 re-assert (reassert_borders), which must not touch the alpha.
+unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
+    // Per window, not per pass: a call that outlived the exit wait (a busy
+    // app) must not re-border what restore_windows just reset.
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    let color = COLORREF(if focused {
+        cfg.focused_border
+    } else {
+        cfg.unfocused_border
+    });
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &color as *const _ as *const c_void,
+        core::mem::size_of::<COLORREF>() as u32,
+    );
+}
+
+/// When the BorderRecheck passes run, counted from the latest focus change.
+/// The first is meant to land after the app's own write (not measured); the
+/// late one covers an app whose UI thread was busy when it was (de)activated.
+const BORDER_RECHECK: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(600),
+];
+
+/// #19.1: windows owed their border colour again after a focus change, and
+/// when. The DWM border is not Astur's alone: Electron (>= 36.8 / 37.3 / 38,
+/// PR #47740) writes DWMWA_BORDER_COLOR on every activation AND deactivation
+/// (NativeWindowViews::OnWidgetActivationChanged -> UpdateWindowAccentColor,
+/// Windows 11: the app's colour, the system accent, or DWMWA_COLOR_DEFAULT)
+/// on its own UI thread, so it races the colour style_window set on the flip
+/// and wipes the focused and the unfocused border alike. It also rewrites
+/// every window, focused or not, on a system accent / colour change (a
+/// light-dark switch, an Automatic accent after a wallpaper change, Astur's
+/// own workspace_wallpapers included): not covered here. Chrome shows the
+/// same symptom by a path not verified. A pass a moment later wins that race;
+/// the real fix is a border Astur draws itself (#19.2). A local of
+/// manager_loop: no thread, no Cmd, and nothing owed means the plain wait.
+#[derive(Default)]
+struct BorderRecheck {
+    windows: Vec<isize>,   // activation changed since the last late pass
+    flip: Option<Instant>, // the latest focus change; None = nothing owed
+    passes: usize,         // passes already run since `flip`
+}
+
+impl BorderRecheck {
+    /// A focus change, or a foreground change Astur's focus did not follow:
+    /// `lost` and `gained` (0 = none) are owed a pass. Restarts the passes,
+    /// so a burst of changes is rechecked once, after it settles.
+    fn note(&mut self, now: Instant, lost: isize, gained: isize) {
+        if lost == 0 && gained == 0 {
+            return;
+        }
+        for h in [lost, gained] {
+            if h != 0 && !self.windows.contains(&h) {
+                self.windows.push(h);
+            }
+        }
+        self.flip = Some(now);
+        self.passes = 0;
+    }
+
+    /// How long until the next pass (zero = run it now); None = none owed.
+    fn wait(&self, now: Instant) -> Option<std::time::Duration> {
+        let due = self.flip? + BORDER_RECHECK.get(self.passes).copied()?;
+        Some(due.saturating_duration_since(now))
+    }
+
+    /// A pass ran; after the last one the windows are no longer owed.
+    fn ran(&mut self) {
+        self.passes += 1;
+        if self.passes >= BORDER_RECHECK.len() {
+            *self = Self::default();
+        }
+    }
+}
+
+/// One BorderRecheck pass: the border colour only (the alpha is Astur's
+/// alone), for windows still tracked and shown, focused or not by
+/// STYLED_FOCUS now, not at the flip. A hidden one is left to style_active,
+/// which restyles its workspace when it is next shown (show_workspace's
+/// rule). A hung app is skipped: it has not pumped for 5 s, so it has not
+/// re-written its border, and the call may wait on it (win32-reference).
+/// Runs between commands, so it takes the exit handshake a command takes
+/// (MGR_BUSY), and set_border re-checks EXITING per window.
+unsafe fn reassert_borders(mgr: &Manager, windows: &[isize]) {
+    MGR_BUSY.store(true, Ordering::SeqCst);
+    if !EXITING.load(Ordering::SeqCst) && mgr.cfg.border_enabled {
+        let f = STYLED_FOCUS.load(Ordering::Relaxed);
+        for &h in windows {
+            let hwnd = hwnd_from(h);
+            if mgr.locate(h).is_some()
+                && IsWindowVisible(hwnd).as_bool()
+                && !IsHungAppWindow(hwnd).as_bool()
+            {
+                set_border(hwnd, h == f, &mgr.cfg);
+            }
+        }
+    }
+    MGR_BUSY.store(false, Ordering::SeqCst);
+}
+
+/// Warp the mouse cursor to the centre of a window. A tiled window is centred
+/// on the tile it was just given, not on its live rect: placement is posted
+/// (TILE-1), so straight after a retile the live rect can still be the old one,
+/// or a neighbour can still sit under the new centre. Floating and untiled
+/// windows use their live rect. A parked tile gets no warp: nothing of it is
+/// on screen to point at (focus scrolls it into view first, slice 5).
+unsafe fn center_cursor_on(mgr: &Manager, h: isize) {
+    let mut r = RECT::default();
+    let r = match tile_slot(mgr, h) {
+        Some((_, Vis::Park)) => return,
+        Some((t, _)) => t,
+        None if GetWindowRect(hwnd_from(h), &mut r).is_ok() => r,
+        None => return,
+    };
+    let _ = SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+}
+
+/// The tile a retile of h's monitor puts h in (raw layout rect) and how much
+/// of that slot is on screen (PlaceMap::vis: always Full off scrolling), or
+/// None when that retile would not place it: tiling off, untracked, on a
+/// hidden workspace, floating, minimised, dead, or a layout that came up
+/// short. The same `workspace_layout` and PlaceMap the retile itself runs.
+unsafe fn tile_slot(mgr: &Manager, h: isize) -> Option<(RECT, Vis)> {
+    if !mgr.tiling {
+        return None;
+    }
+    let (mi, wi) = mgr
+        .locate(h)
+        .filter(|&(mi, wi)| wi == mgr.monitors[mi].active)?;
+    let raw = workspace_layout(mgr, mi, wi)
+        .into_iter()
+        .find(|&(w, _)| w == h)?
+        .1;
+    Some((raw, PlaceMap::new(mgr, mi, wi).vis(h, raw)))
+}
+
+/// Scroll `h`'s tile fully into view when it sits on an ACTIVE scrolling
+/// workspace and is not Full: a click on a peeking window, a parked one
+/// picked from the taskbar or Alt+Tab, an app activating itself
+/// (plan/scrolling.md "Focus"). `h` becomes that workspace's focus first, so
+/// the strip scrolls to it and a hidden tab shows. The retile is the
+/// animated one. A cheap no-op on every other layout.
+unsafe fn strip_reveal(mgr: &mut Manager, h: isize) {
+    let Some((mi, wi)) = mgr
+        .locate(h)
+        .filter(|&(mi, wi)| config::is_strip(mgr.layout(mi, wi)) && wi == mgr.monitors[mi].active)
+    else {
+        return;
+    };
+    if tile_slot(mgr, h).is_none_or(|(_, v)| v == Vis::Full) {
+        return;
+    }
+    mgr.monitors[mi].workspaces[wi].focused = h;
+    // Before the retile: the motion ends each window's dim at global_focus
+    // (BarFocus arrives here without it).
+    mgr.focused_mon = mi;
+    ensure_visible(mgr, mi, wi);
+    retile_monitor(mgr, mi);
+}
+
+/// The end of every scrolling key on (mi, wi): scroll to the focused column
+/// (model), one retile (the animated path; skip-unchanged makes a focus move
+/// inside the view free), then with `focus` the real focus, then the cursor
+/// to the tile's new on-screen slot, so it always follows the scroll.
+unsafe fn strip_settle(mgr: &mut Manager, mi: usize, wi: usize, focus: bool) {
+    ensure_visible(mgr, mi, wi);
+    retile_monitor(mgr, mi);
+    let f = mgr.monitors[mi].workspaces[wi].focused;
+    if focus {
+        focus_window(f);
+    }
+    if mgr.cfg.cursor_follows_focus && f != 0 {
+        center_cursor_on(mgr, f);
+    }
+    // The retile is posted: the old occupant can still be under the cursor
+    // for a moment, and the hover poll would focus it.
+    bump_follow_settle();
+}
+
+/// Focus `target` on scrolling (mi, wi) and show it (strip_settle).
+unsafe fn strip_focus(mgr: &mut Manager, mi: usize, wi: usize, target: isize) {
+    mgr.monitors[mi].workspaces[wi].focused = target;
+    strip_settle(mgr, mi, wi, true);
+}
+
+/// Where focus lands entering a column: its last-focused tile (the tab it
+/// shows).
+fn column_entry(strip: &Strip, col: &[isize]) -> isize {
+    col[strip.active_tab(col, 0)]
+}
+
+#[inline]
+fn rect_center(r: RECT) -> (i32, i32) {
+    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+}
+
+/// From `items[from]`, pick the nearest other window lying in direction `dir`.
+fn pick_directional(items: &[(isize, RECT)], from: usize, dir: Dir) -> Option<usize> {
+    let (cx, cy) = rect_center(items[from].1);
+    let mut best = None;
+    let mut best_score = i64::MAX;
+    for (i, (_, r)) in items.iter().enumerate() {
+        if i == from {
+            continue;
+        }
+        let (ox, oy) = rect_center(*r);
+        let (primary, secondary, valid) = match dir {
+            Dir::Left => ((cx - ox) as i64, (cy - oy).unsigned_abs() as i64, ox < cx),
+            Dir::Right => ((ox - cx) as i64, (cy - oy).unsigned_abs() as i64, ox > cx),
+            Dir::Up => ((cy - oy) as i64, (cx - ox).unsigned_abs() as i64, oy < cy),
+            Dir::Down => ((oy - cy) as i64, (cx - ox).unsigned_abs() as i64, oy > cy),
+        };
+        if !valid || primary <= 0 {
+            continue;
+        }
+        let score = primary + secondary * 2;
+        if score < best_score {
+            best_score = score;
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// Collect the active workspace's windows with rectangles for directional nav.
+/// Tiled windows use their LAYOUT TARGET rect (stable even while a glide is in
+/// flight — live GetWindowRect would return transient mid-animation positions
+/// and make Alt+arrow / Alt+Shift+arrow pick the wrong neighbour). Floating /
+/// untiled windows fall back to their live rect.
+unsafe fn active_window_rects(mgr: &Manager, mi: usize) -> Vec<(isize, RECT)> {
+    let a = mgr.monitors[mi].active;
+    let mut items: Vec<(isize, RECT)> = if mgr.tiling {
+        workspace_layout(mgr, mi, a)
+    } else {
+        Vec::new()
+    };
+    for &h in &mgr.monitors[mi].workspaces[a].windows {
+        if items.iter().any(|(w, _)| *w == h) {
+            continue;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd_from(h), &mut r).is_ok() {
+            items.push((h, r));
+        }
+    }
+    // A hidden window still has a rect: Alt+arrow picked the scratchpad. A
+    // minimised one sits at about (-32000,-32000), a Left/Up winner at an edge.
+    items.retain(|&(h, _)| !unfocusable(h));
+    items
+}
+
+/// The monitor to the left/right of `mi` (monitors are ordered left-to-right).
+/// Vertical directions have no neighbour in this layout.
+fn adjacent_monitor(mgr: &Manager, mi: usize, dir: Dir) -> Option<usize> {
+    match dir {
+        Dir::Left if mi > 0 => Some(mi - 1),
+        Dir::Right if mi + 1 < mgr.monitors.len() => Some(mi + 1),
+        _ => None,
+    }
+}
+
+/// Best-effort focus that defeats the Windows foreground lock by briefly
+/// attaching to the current foreground thread's input queue.
+unsafe fn focus_window(h: isize) {
+    // Backstop: the SW_SHOW below would reveal a toggled-away scratchpad.
+    if h == 0 || scratch_hidden(h) {
+        return;
+    }
+    let hwnd = hwnd_from(h);
+    // The focus sink stays hidden (paste_text hands it back as the launcher's
+    // previous foreground): shown, Windows could activate it on its own.
+    if h != FOCUS_SINK.load(Ordering::Relaxed) {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let fg = GetForegroundWindow();
+    let cur = GetCurrentThreadId();
+    let fgt = GetWindowThreadProcessId(fg, None);
+    // AttachThreadInput joins two threads' input queues and can block when the
+    // other thread is not pumping messages — with no timeout. This runs on the
+    // manager thread, which owns ALL window state, so one hung app would stall
+    // every workspace switch, hotkey and retile behind it (review B-12).
+    // Skipping the attach costs at worst a focus that does not take; blocking
+    // costs the whole WM.
+    let took = if !fg.0.is_null() && IsHungAppWindow(fg).as_bool() {
+        log_error!(
+            "skipped focus attach: foreground window {:#x} is not responding",
+            fg.0 as isize
+        );
+        let took = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        took
+    } else if fgt != 0 && fgt != cur {
+        let _ = AttachThreadInput(cur, fgt, BOOL(1));
+        let took = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        let _ = AttachThreadInput(cur, fgt, BOOL(0));
+        took
+    } else {
+        let took = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        took
+    };
+    // Refused by the foreground lock: an input event from Astur makes it the
+    // process that received the last input, which may take the foreground
+    // (komorebi's trick). Only on a refusal, so a focus that took sends
+    // nothing. Measured: the #25 sink was refused on 2 of 3 empty switches.
+    let took = if took.as_bool() {
+        took
+    } else {
+        let nudge = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        NUDGE_TICK.store(GetTickCount(), Ordering::Relaxed);
+        SendInput(&[nudge], core::mem::size_of::<INPUT>() as i32);
+        let took = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        took
+    };
+    if !took.as_bool() {
+        let n = FOCUS_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if focus_fail_log_due() {
+            log_error!("SetForegroundWindow refused {h:#x} (refused={n} since start)");
+        }
+    }
+}
+
+/// Focus that did not land. The workspace reveal no longer activates each
+/// window it shows (SW_SHOWNA, SWITCH-4), so focus_window is the only
+/// activation on a switch: if it fails, keystrokes go to a window that is
+/// now hidden, with nothing on screen to say so. Counted always (diagnostics
+/// prints them); logged at most once per FOCUS_FAIL_LOG_GAP_MS, since a
+/// foreground lock can refuse every call.
+static FOCUS_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// GetTickCount() at focus_window's input nudge. The empty mouse input moves
+/// GetLastInputInfo but reaches no LL hook (measured, a zero move too), so the
+/// hook watchdog must not read it as user input its hooks missed.
+static NUDGE_TICK: AtomicU32 = AtomicU32::new(0);
+static FOCUS_MISSED: AtomicU64 = AtomicU64::new(0);
+static FOCUS_FAIL_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
+const FOCUS_FAIL_LOG_GAP_MS: u64 = 30_000;
+
+fn focus_fail_log_due() -> bool {
+    let now = now_ms().max(1);
+    let last = FOCUS_FAIL_LOGGED_MS.load(Ordering::Relaxed);
+    if last != 0 && now < last + FOCUS_FAIL_LOG_GAP_MS {
+        return false;
+    }
+    FOCUS_FAIL_LOGGED_MS.store(now, Ordering::Relaxed);
+    true
+}
+
+/// After a switch's focus_window(f): count (and rate-limit log) a foreground
+/// that ended up on some other app. Foreground changes land asynchronously on
+/// the target's thread, so "no foreground yet" and "another window of f's own
+/// thread" (its previous active window, before it processes the activation)
+/// are in flight, not failures.
+unsafe fn check_focus_landed(f: isize) {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() || GetAncestor(fg, GA_ROOTOWNER) == hwnd_from(f) {
+        return;
+    }
+    if GetWindowThreadProcessId(fg, None) == GetWindowThreadProcessId(hwnd_from(f), None) {
+        return;
+    }
+    let n = FOCUS_MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if focus_fail_log_due() {
+        log_error!(
+            "switch focus did not land: foreground is {:#x}, not {f:#x} (missed={n} since start)",
+            fg.0 as isize
+        );
+    }
+}
+
+/// Did Astur's focus just turn to nothing? before/now = Manager::focused()
+/// around one command. Already empty is never claimed again by an unrelated
+/// command: that would steal the keyboard back from wherever the user went.
+fn focus_became_empty(before: (usize, usize, isize), now: (usize, usize, isize)) -> bool {
+    now.2 == 0 && now != before
+}
+
+/// A foreground older than this was not Windows' pick after a close: the
+/// pick's event lands a few ms before the manager handles the Remove. A
+/// manager lagging past it just skips the claim (the old behaviour).
+const FG_PICK_MS: u64 = 500;
+
+/// #25: run after every command, so no path can forget it. Focus just turned
+/// to nothing (last window closed or hidden, a switch or focus move to an
+/// empty workspace or monitor): Windows hands the keyboard to the next window
+/// in z-order, often on another monitor, and Cmd::Focused would follow it
+/// there. Take the foreground with the sink, moved onto the focused monitor
+/// (for launcher_placement = focused_monitor); the queued FOREGROUND for
+/// Windows' pick then fails Cmd::Focused's check. Never taken from a visible
+/// window Astur does not manage (Start, an elevated app, one not adopted yet),
+/// nor from one that has held the foreground over FG_PICK_MS: Windows' pick
+/// is always fresh, while a window that showed without activating (Cmd::Add
+/// still moves focused_mon to it) and then closed leaves the keyboard where
+/// the user is typing. A refused claim leaves the old behaviour
+/// (FOCUS_REFUSED counts it).
+// ponytail: assumes HIDE is processed before Windows' pick. A pick processed
+// first (a HIDE dropped under SUPPRESS, an app that cloaks to close) still
+// moves focused_mon, and focus never turns empty here; guard Cmd::Focused if
+// a log shows that order.
+unsafe fn claim_empty_focus(mgr: &Manager, before: (usize, usize, isize)) {
+    let now = mgr.focused();
+    let sink = FOCUS_SINK.load(Ordering::Relaxed);
+    if !focus_became_empty(before, now) || sink == 0 {
+        return;
+    }
+    let Some(m) = mgr.monitors.get(now.0) else {
+        return;
+    };
+    let fg = GetForegroundWindow();
+    let root = GetAncestor(fg, GA_ROOTOWNER);
+    let r = root.0 as isize;
+    // Raw fg against LAST_FG: the event's window, maybe an owned dialog.
+    let held = fg.0 as isize == LAST_FG.load(Ordering::Relaxed)
+        && now_ms().saturating_sub(LAST_FG_MS.load(Ordering::Relaxed)) > FG_PICK_MS;
+    if r != 0
+        && r != before.2
+        && r != sink
+        && (held
+            || (mgr.locate(r).is_none()
+                && IsWindowVisible(root).as_bool()
+                && !is_wallpaper_class(root)))
+    {
+        return;
+    }
+    let wa = m.work_area;
+    let _ = SetWindowPos(
+        hwnd_from(sink),
+        None,
+        wa.left,
+        wa.top,
+        1,
+        1,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+    );
+    // The sink's own FOREGROUND is skipped (WINEVENT_SKIPOWNPROCESS), so
+    // LAST_FG would keep naming the window it took over from, and the user's
+    // next click on that window would be dropped as a repeat.
+    LAST_FG.store(0, Ordering::Relaxed);
+    focus_window(sink);
+}
+
+unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let v = &mut *(lparam.0 as *mut Vec<isize>);
+    if is_manageable(hwnd) {
+        v.push(hwnd.0 as isize);
+    }
+    BOOL(1)
+}
+
+/// Add every currently-manageable window to its monitor's active workspace.
+unsafe fn assign_existing_windows(mgr: &mut Manager) {
+    let mut v: Vec<isize> = Vec::new();
+    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut v as *mut Vec<isize> as isize));
+    for h in v {
+        if mgr.locate(h).is_some() {
+            continue;
+        }
+        let hwnd = hwnd_from(h);
+        let mi = monitor_index_for_window(mgr, hwnd);
+        let a = mgr.monitors[mi].active;
+        natural_note(mgr, h);
+        mgr.monitors[mi].workspaces[a].windows.push(h);
+        if should_float(hwnd, match_window_rule(hwnd)) {
+            mgr.monitors[mi].workspaces[a].floating.push(h);
+        }
+        mgr.monitors[mi].workspaces[a].focused = h;
+    }
+}
+
+/// A cosmetic workspace-slide request handed from the manager to the transition
+/// thread. The manager has already performed the real (instant) switch; this is
+/// purely a visual overlay, so losing or dropping it never affects windows.
+struct SlideReq {
+    // Frozen outgoing workspace, handed over uncopied: the worker hands it back
+    // (SNAP_RETURNS) as `old_ws`'s snapshot when done with it.
+    out_bmp: Bmp,
+    // Frozen incoming workspace (worker frees); None = first visit, no
+    // snapshot: the worker holds the outgoing frame, then reveals.
+    in_bmp: Option<Bmp>,
+    out_rects: Vec<RECT>, // work-area-local rects of the outgoing windows
+    in_rects: Vec<RECT>,  // work-area-local rects of the incoming windows
+    hmon: isize,          // monitor, with `rect` the wallpaper-crop key
+    old_ws: usize,        // workspace `out_bmp` shows: its snapshot key, with hmon
+    rect: RECT,           // work-area rect (overlay geometry)
+    dir: i32,             // +1 = new ws came from the right, -1 from the left
+    dur_ms: u64,
+    mode: WsAnim,              // slide / fade (off never reaches the worker)
+    queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
+    gen: u64,                  // SLIDE_GEN of this request (see the overlay state notes)
+    ex_style: WINDOW_EX_STYLE, // overlay_ex_style of the configured animation_ms
+}
+static SLIDE_REQ: Mutex<Option<SlideReq>> = Mutex::new(None);
+static SLIDE_CV: Condvar = Condvar::new();
+// Handshake: the worker stores (its request's gen, overlay up?) once the
+// overlay covers the monitor showing the outgoing image, or once it knows
+// there will be none, so the manager can do the (now hidden) switch
+// underneath without the destination workspace flashing first. Keyed by gen:
+// a signal meant for another request never releases this one's wait.
+static SLIDE_READY: Mutex<(u64, bool)> = Mutex::new((0, false));
+static SLIDE_READY_CV: Condvar = Condvar::new();
+
+// ---- slide overlay state (SWITCH-2) ----------------------------------------
+// A switch that landed while the previous slide was still on the glass used to
+// capture the screen (the old overlay's mid-slide frame), wait up to 250 ms for
+// the one transition worker to finish that slide and raise a new overlay, then
+// slide the stale frame again over a switch that had already happened: a jump
+// back in time, with that frame cached as the snapshot of the workspace just
+// left. Now such a switch runs UNDER the overlay already up: it "holds" it (the
+// worker freezes the frame on the glass) and the worker reveals once the
+// manager releases it. The real switch runs on every path; only the cosmetic
+// overlay branches.
+//
+// Every request carries a generation `k` (SLIDE_GEN). The rules:
+//   * The manager waits for k's own signal. On a timeout it marks k aborted
+//     (SLIDE_ABORT) under the handshake lock, so the worker, after signalling,
+//     knows whether anyone was still waiting.
+//   * The worker never shows an overlay for a request that is aborted or no
+//     longer the newest: shown late, it would paint the pre-switch frame over a
+//     switch that already finished. A stale abort cannot touch the next gen.
+//   * GLASS = k << 16 | holds: k's overlay is on the glass. The worker sets it
+//     right after the signal and clears it by CAS on its own gen on every exit
+//     path (GlassGuard), never "after run returns" like GLIDE_BUSY: the worker
+//     picks the next request up at once, and would clear ITS flag. The manager
+//     holds only by CAS from the value it read, so it can never hold an
+//     overlay that is already leaving; the worker leaves only by CAS from the
+//     value it last saw, so it can never leave under a hold it has not seen.
+//   * SLIDE_RELEASED = the GLASS value of the hold the manager is done with,
+//     stored only after switch_plain (and the styling) returned. A release for
+//     another gen or an older hold never matches.
+//   * No lock is held across switch_plain, and the worker caps every hold
+//     (HOLD_CAP_MS): the overlay is topmost, so an unbounded hold would pin a
+//     stale frame over the desktop while the manager is stuck on a hung app
+//     (review B-12).
+static SLIDE_GEN: AtomicU64 = AtomicU64::new(0);
+static SLIDE_ABORT: AtomicU64 = AtomicU64::new(0);
+static GLASS: AtomicU64 = AtomicU64::new(0);
+static GLASS_HMON: AtomicIsize = AtomicIsize::new(0);
+/// now_ms() at which the on-glass overlay's own animation ends.
+static GLASS_END_MS: AtomicU64 = AtomicU64::new(0);
+static SLIDE_RELEASED: AtomicU64 = AtomicU64::new(0);
+const GLASS_HOLDS: u64 = 0xFFFF;
+/// A hold the worker has seen and that is not released within this long is
+/// torn down anyway (the switch underneath then finishes uncovered).
+const HOLD_CAP_MS: u64 = 250;
+/// The manager holds an overlay only until this long past its animation end;
+/// a later switch takes a fresh overlay, so a stream of switches cannot pin
+/// one. The longest legitimate on-glass time is therefore about the animation
+/// + HOLD_LATE_MS + HOLD_CAP_MS + COVER_HOLD_MS (~550 ms past its end) ...
+const HOLD_LATE_MS: u64 = 250;
+/// ... and GLASS still set this long past the end is a bug, not a hold: log
+/// it and reset, or every later switch would skip its slide for good.
+const GLASS_STUCK_MS: u64 = 1_000;
+/// How long a switch waits for this monitor's leaving overlay (a released
+/// hold's COVER_HOLD_MS plus the teardown's DwmFlush, ~65 ms) before it
+/// captures anyway and does not keep the capture.
+const SLIDE_LEAVE_WAIT_MS: u64 = 100;
+
+/// Is request `k` still worth showing? Not once the manager gave up on it
+/// (`aborted` == k) or dispatched a newer one.
+fn slide_gen_live(k: u64, newest: u64, aborted: u64) -> bool {
+    k == newest && k != aborted
+}
+
+/// The GLASS value a manager hold moves `glass` to. None = nothing on the
+/// glass (or the hold counter is full).
+fn glass_hold(glass: u64) -> Option<u64> {
+    (glass != 0 && glass & GLASS_HOLDS != GLASS_HOLDS).then_some(glass + 1)
+}
+
+/// Has the manager released the hold that `glass` records?
+fn glass_released(glass: u64, released: u64) -> bool {
+    glass & GLASS_HOLDS != 0 && released == glass
+}
+
+/// Manager: run this switch under the slide overlay already on `hmon`'s
+/// glass, if there is one to hold. Some(v) = held; release `v` after the
+/// switch. Lock-free, never waits.
+fn slide_hold(hmon: isize) -> Option<u64> {
+    let g = GLASS.load(Ordering::SeqCst);
+    if g == 0 || GLASS_HMON.load(Ordering::SeqCst) != hmon {
+        return None;
+    }
+    let late = now_ms().saturating_sub(GLASS_END_MS.load(Ordering::SeqCst));
+    if late > GLASS_STUCK_MS {
+        if GLASS
+            .compare_exchange(g, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            log_error!("slide overlay state stuck {late} ms past its end (glass={g:#x}); reset");
+        }
+        return None;
+    }
+    if late > HOLD_LATE_MS {
+        return None;
+    }
+    let v = glass_hold(g)?;
+    GLASS
+        .compare_exchange(g, v, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| v)
+}
+
+/// Worker: request `k`'s overlay is on the glass over `hmon`.
+fn glass_on(k: u64, hmon: isize, end_ms: u64) {
+    GLASS_HMON.store(hmon, Ordering::SeqCst);
+    GLASS_END_MS.store(end_ms, Ordering::SeqCst);
+    GLASS.store(k << 16, Ordering::SeqCst);
+}
+
+/// Worker: take the overlay off the glass, unless a hold newer than `seen`
+/// started meanwhile. true = off.
+fn glass_leave(seen: u64) -> bool {
+    GLASS
+        .compare_exchange(seen, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// Worker: take `k`'s overlay off the glass whatever holds it (cap hit, or
+/// any exit). Leaves another gen's state alone.
+fn glass_clear(k: u64) {
+    loop {
+        let g = GLASS.load(Ordering::SeqCst);
+        if g >> 16 != k
+            || GLASS
+                .compare_exchange(g, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Clears GLASS for its gen when dropped: every exit path of run_transition.
+struct GlassGuard(u64);
+impl Drop for GlassGuard {
+    fn drop(&mut self) {
+        glass_clear(self.0);
+    }
+}
+
+/// Hands the outgoing capture back to the manager when dropped: every exit
+/// path of run_transition, early returns included, where it is still a valid
+/// capture of the workspace just left. Every path deselects it first.
+struct SnapHome(Option<SnapReturn>);
+impl SnapHome {
+    fn raw(&self) -> isize {
+        self.0.as_ref().map_or(0, |r| r.snap.bmp.raw())
+    }
+    fn rects(&self) -> &[RECT] {
+        self.0.as_ref().map_or(&[], |r| &r.snap.rects)
+    }
+}
+impl Drop for SnapHome {
+    fn drop(&mut self) {
+        if let Some(r) = self.0.take() {
+            snap_return(r);
+        }
+    }
+}
+
+/// Block (bounded) until the transition worker has request `k`'s overlay up
+/// and covering the monitor, or has said there will be none. Returns true only
+/// for k's own overlay-up; false on a no-overlay signal, and on the timeout,
+/// which also marks k aborted (under the handshake lock, see the notes above)
+/// so a late overlay is never shown.
+fn wait_slide_overlay_up(k: u64) -> bool {
+    let guard = SLIDE_READY.lock().unwrap();
+    let (guard, res) = SLIDE_READY_CV
+        .wait_timeout_while(guard, std::time::Duration::from_millis(250), |s| s.0 != k)
+        .unwrap();
+    if res.timed_out() {
+        SLIDE_ABORT.store(k, Ordering::SeqCst);
+        return false;
+    }
+    guard.1
+}
+
+/// Worker → manager: request `k`'s overlay is up (`up`), or there is none.
+/// Requests run one at a time, so gens only grow; never step backwards.
+fn signal_slide_overlay_up(k: u64, up: bool) {
+    {
+        let mut s = SLIDE_READY.lock().unwrap();
+        if k >= s.0 {
+            *s = (k, up);
+        }
+    }
+    SLIDE_READY_CV.notify_one();
+}
+
+/// An owned GDI bitmap (HBITMAP), never 0: exactly one owner at a time, freed
+/// exactly once, when that owner drops it. Deliberately neither Clone nor Copy,
+/// so a second owner of one handle is a compile error rather than a second
+/// DeleteObject: by then the handle value can already name an unrelated live
+/// GDI object (a bar font or brush), which would be deleted silently.
+struct Bmp(isize);
+
+impl Bmp {
+    /// Take ownership of a fresh handle; None for a failed (0) one.
+    fn new(h: isize) -> Option<Bmp> {
+        // Lazy `then`: `then_some(Bmp(h))` would build, and drop (delete), a
+        // Bmp(0) on the failure path.
+        (h != 0).then(|| Bmp(h))
+    }
+
+    /// The raw handle, to select it for a while. Ownership stays here: the
+    /// caller deselects it before this moves on or drops (a selected bitmap
+    /// cannot be deleted, and is never selected on two threads).
+    fn raw(&self) -> isize {
+        self.0
+    }
+}
+
+impl Drop for Bmp {
+    fn drop(&mut self) {
+        bmp_delete(self.0);
+    }
+}
+
+#[cfg(not(test))]
+fn bmp_delete(h: isize) {
+    // SAFETY: called only from Bmp::drop. Bmp is the handle's sole owner and
+    // is going away, so nothing can still select, use or free it.
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(h as *mut c_void));
+    }
+}
+
+// Tests swap the deleter for a recorder, so ownership (freed exactly once) is
+// checked without GDI.
+#[cfg(test)]
+thread_local! {
+    static BMP_FREED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(test)]
+fn bmp_delete(h: isize) {
+    BMP_FREED.with(|f| f.borrow_mut().push(h));
+}
+
+/// Per-(monitor, workspace) frozen snapshot of how that workspace last looked
+/// when it was left: the work-area image plus the work-area-local rects of its
+/// tiled windows (so the slide can move only the windows and leave the wallpaper
+/// in the gaps still). Populated for free from the outgoing capture on every
+/// switch. HBITMAPs are GPU-backed DDBs (~no process RAM). The map is touched
+/// only on the manager thread, and every bitmap moves by single-owner
+/// hand-off, never shared (`Bmp`): the incoming image leaves the map through
+/// `snap_take` and the SlideReq carries it to the worker, which frees it; the
+/// outgoing capture goes to the worker uncopied (no dup_ddb: a full-frame
+/// copy, ~7 ms at 1080p per the ANIM audit, on the manager's pre-switch path)
+/// and comes back through SNAP_RETURNS, which the manager drains into the map.
+/// Neither SNAP nor SNAP_RETURNS is ever held across a GDI or window call, and
+/// bitmaps are dropped (DeleteObject) only after the lock is released.
+struct Snap {
+    bmp: Bmp,
+    rects: Vec<RECT>,
+    // Size of `bmp`: a take for a different work-area size is rejected, so a
+    // wrong-size image can never reach the worker.
+    w: i32,
+    h: i32,
+}
+type SnapMap = HashMap<(isize, usize), Snap>;
+
+#[derive(Default)]
+struct SnapCache {
+    map: SnapMap,
+    /// Per (hmon, ws): the SLIDE_GEN of the one outgoing capture of that
+    /// workspace still out with the worker that should become its snapshot.
+    /// Set when the manager leaves the workspace with a keepable capture;
+    /// removed when it leaves without one, or the snapshot is dropped. A
+    /// returning capture is stored only if it matches, so a late or
+    /// superseded one (a newer departure since, an overlay in the capture, a
+    /// reload or display change: snap_clear empties this) can never land as
+    /// a stale snapshot after the fact.
+    newest: HashMap<(isize, usize), u64>,
+}
+static SNAP: Mutex<Option<SnapCache>> = Mutex::new(None);
+
+/// An outgoing capture handed back to the manager: by the worker once its
+/// slide is done with it (every exit path, see SnapHome), or by the manager
+/// itself for a request that never reached the worker.
+struct SnapReturn {
+    key: (isize, usize),
+    gen: u64,
+    snap: Snap,
+}
+/// Worker -> manager hand-back queue. The worker only ever pushes; only the
+/// manager drains it (snap_drain, snap_clear), so the map stays manager-only.
+static SNAP_RETURNS: Mutex<Vec<SnapReturn>> = Mutex::new(Vec::new());
+
+/// Remove `key`'s snapshot from `map` and return it if it is still `w` x `h`.
+/// A wrong-size one is removed too and its bitmap handed to `reject` (the
+/// caller drops it once the lock is released). Either way the entry is gone:
+/// a snapshot is taken at most once.
+fn snap_take_from(
+    map: &mut SnapMap,
+    key: (isize, usize),
+    w: i32,
+    h: i32,
+    reject: impl FnOnce(Bmp),
+) -> Option<Snap> {
+    let s = map.remove(&key)?;
+    if s.w == w && s.h == h {
+        Some(s)
+    } else {
+        reject(s.bmp);
+        None
+    }
+}
+
+/// Take (hmon, ws)'s snapshot (bmp, window rects) for a slide INTO that
+/// workspace: ownership moves to the caller, no copy. Only called for a
+/// workspace about to become active, whose snapshot is re-created from the
+/// outgoing capture when it is next left.
+unsafe fn snap_take(hmon: isize, ws: usize, w: i32, h: i32) -> Option<(Bmp, Vec<RECT>)> {
+    let mut wrong_size = None;
+    let got = SNAP
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|c| snap_take_from(&mut c.map, (hmon, ws), w, h, |b| wrong_size = Some(b)));
+    drop(wrong_size); // freed after the lock is released
+    got.map(|s| (s.bmp, s.rects))
+}
+
+/// Remove `key`'s snapshot from `map`, handing its bitmap to `free` (the caller
+/// drops it once the lock is released). Returns whether there was one.
+fn snap_remove_from(map: &mut SnapMap, key: (isize, usize), free: impl FnOnce(Bmp)) -> bool {
+    match map.remove(&key) {
+        Some(s) => {
+            free(s.bmp);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Drop (hmon, ws)'s snapshot: it no longer shows that workspace (the visit
+/// changed it without a fresh capture, or the capture was of an overlay) and
+/// would slide in a stale image on the next visit, which now gets the
+/// first-visit cover-hold instead. Simply not storing is not enough: an older
+/// entry would survive, and so would a capture of it still out with the
+/// worker, which is disowned here too. Returns whether there was an entry.
+unsafe fn snap_remove(hmon: isize, ws: usize) -> bool {
+    let mut bmp = None;
+    let had = SNAP.lock().unwrap().as_mut().is_some_and(|c| {
+        c.newest.remove(&(hmon, ws));
+        snap_remove_from(&mut c.map, (hmon, ws), |b| bmp = Some(b))
+    });
+    drop(bmp); // freed after the lock is released
+    had
+}
+
+/// The manager is leaving (hmon, ws) with outgoing capture `gen`, handed to
+/// the worker: that capture, once back, is ws's snapshot. Any entry stored
+/// before this departure predates the visit just ending, so it goes now; an
+/// older capture still out with the worker no longer matches `newest`.
+unsafe fn snap_keep(hmon: isize, ws: usize, gen: u64) {
+    let old = {
+        // get_or_insert, not as_mut: the first switch after startup or a
+        // snap_clear finds no cache yet, and must still record its capture.
+        let mut guard = SNAP.lock().unwrap();
+        let c = guard.get_or_insert_with(SnapCache::default);
+        c.newest.insert((hmon, ws), gen);
+        c.map.remove(&(hmon, ws))
+    };
+    drop(old); // freed after the lock is released
+}
+
+/// Store the returned captures that are still wanted (see `newest`), in
+/// order, and move everything else, including any entry a store replaces, to
+/// `dead`, which the caller drops once the lock is released.
+fn snap_apply_returns(cache: &mut SnapCache, rets: Vec<SnapReturn>, dead: &mut Vec<Snap>) {
+    for r in rets {
+        if cache.newest.get(&r.key) == Some(&r.gen) {
+            cache.newest.remove(&r.key);
+            dead.extend(cache.map.insert(r.key, r.snap));
+        } else {
+            dead.push(r.snap);
+        }
+    }
+}
+
+/// Hand an outgoing capture back to the manager. The bitmap must already be
+/// deselected; the flush then makes the GDI batch that drew it visible to the
+/// thread that selects it next (GdiFlush docs, objects shared across threads).
+fn snap_return(ret: SnapReturn) {
+    // SAFETY: GdiFlush takes no arguments and only flushes this thread's batch.
+    unsafe {
+        let _ = GdiFlush();
+    }
+    SNAP_RETURNS.lock().unwrap().push(ret);
+}
+
+/// Manager: move the captures the worker has handed back into the map.
+unsafe fn snap_drain() {
+    let rets = std::mem::take(&mut *SNAP_RETURNS.lock().unwrap());
+    if rets.is_empty() {
+        return;
+    }
+    let mut dead = Vec::new();
+    {
+        let mut guard = SNAP.lock().unwrap();
+        let cache = guard.get_or_insert_with(SnapCache::default);
+        snap_apply_returns(cache, rets, &mut dead);
+    }
+    drop(dead); // freed after the lock is released
+}
+
+/// Drop every cached snapshot (resolution/style no longer valid), and every
+/// capture handed back but not yet drained. Call on display change and config
+/// reload. Captures still out with the worker no longer match `newest` (now
+/// empty), so the drain after their return frees them.
+unsafe fn snap_clear() {
+    // Take each in its own statement so the guard drops before the frees.
+    let cache = SNAP.lock().unwrap().take();
+    let rets = std::mem::take(&mut *SNAP_RETURNS.lock().unwrap());
+    drop(cache);
+    drop(rets);
+}
+
+// =========================================================================
+// Wallpaper cache: one capture thread, a private crop per compositor
+// =========================================================================
+// The slide and the glide fill the gaps that open up as windows move with the
+// still wallpaper, rendered by PrintWindow(PW_RENDERFULLCONTENT) of Explorer's
+// wallpaper window. That render costs 56-110 ms (56 ms median measured in
+// review on the owner's 3-monitor machine, 96-108 ms per the ANIM audit) and
+// used to run on the compositor BEFORE its overlay signal, so on every animated
+// switch and retile the manager sat blocked on it (ANIM-1). It also has no
+// timeout: the call is processed by Explorer's desktop thread.
+//
+// This reverses the old "captured fresh every slide, no cache to go stale"
+// choice, and these rules are why that is safe:
+//   * Only `wallpaper_capture_worker` calls `wallpaper_window` or PrintWindow
+//     on the wallpaper (the cold-snapshot worker prints app windows, nothing
+//     else). Never a compositor: with its overlay up, a PrintWindow blocked on a busy
+//     Explorer would pin a frozen, click-eating topmost frame over windows that
+//     are already placed underneath it.
+//   * WALLPAPER_GEN says which crops are current. Bump sites only fetch_add
+//     (`wp_invalidate`, no GDI); a crop stamped with an older gen is NEVER
+//     blitted. An older gen means a different wallpaper (per-workspace
+//     wallpapers change on nearly every switch; on a sparse workspace the gaps
+//     are most of the screen) or a different monitor geometry, not a sub-pixel
+//     gap difference. A miss costs a flat slide or an instant glide, nothing
+//     worse: a slide's frame 0 still comes from the exact capture_monitor
+//     grab, a motion's from the windows' own live thumbnails.
+//   * Crops are keyed by hmon AND the exact work-area RECT, so a wrong-size
+//     bitmap can never be blitted after a display or bar change.
+//   * Each compositor gets its own copy through its WP_SLOTS slot (a bitmap is
+//     selectable into one DC at a time, and a slide and a glide can overlap).
+//     One owner at a time, and only the owner DeleteObjects: the capture thread
+//     for untaken slot entries, the compositor for the copies it took.
+//   * Render only at startup, WP_DEBOUNCE after a gen bump (so Explorer's own
+//     wallpaper fade has finished), and after a teardown once the last try is
+//     older than WP_TTL (the backstop for changes nobody announces:
+//     slideshows, or WM_SETTINGCHANGE not reaching an elevated Astur). Never on
+//     a timer, never while an animation runs, and not at all when no
+//     configured animation uses the wallpaper.
+// Memory: one DDB per monitor per compositor (~8 MB at 1080p), by design.
+
+// One-shot guard so the wallpaper-source diagnostic prints once, not every
+// render. Re-armed when Explorer restarts.
+static WP_DIAG: AtomicBool = AtomicBool::new(false);
+
+/// Which wallpaper crops are current. Starts at 1 so it never equals the
+/// "nothing published yet" WP_READY_GEN of 0.
+static WALLPAPER_GEN: AtomicU64 = AtomicU64::new(1);
+/// Gen of the crops last published for the glide (0 = none). The manager's
+/// lock-free "can a glide compose at all?" check (`wp_ready`).
+static WP_READY_GEN: AtomicU64 = AtomicU64::new(0);
+/// Cached wallpaper source (WorkerW or Progman); 0 = discover on next use.
+static WP_SOURCE: AtomicIsize = AtomicIsize::new(0);
+/// Negative cache: the last render found no wallpaper source (no Explorer, a
+/// replacement shell). Stops TTL retries; a gen bump or TaskbarCreated retries.
+static WP_NO_SOURCE: AtomicBool = AtomicBool::new(false);
+/// Does any configured animation read the wallpaper? Set by the manager.
+static WP_WANTED: AtomicBool = AtomicBool::new(false);
+/// What to crop for: (hmon, work area) per monitor, published by the manager.
+static WP_TARGETS: Mutex<Vec<(isize, RECT)>> = Mutex::new(Vec::new());
+/// Registered "TaskbarCreated" message (Explorer broadcasts it on (re)start).
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+/// Registered "AsturRestart": Settings posts it to the marker to restart
+/// Astur (its folder move, #26), through the system menu's Restart Astur.
+static RESTART_MSG: AtomicU32 = AtomicU32::new(0);
+
+/// One cropped wallpaper DDB for one monitor's work area.
+struct WpEntry {
+    hmon: isize,
+    rect: RECT,
+    gen: u64,
+    bmp: isize,
+}
+const WP_SLIDE: usize = 0;
+const WP_GLIDE: usize = 1;
+/// Per-compositor hand-off slots: the capture thread puts a fresh set in, the
+/// compositor takes the whole set. Untaken entries still belong to the
+/// capture thread, which frees them when it replaces the set.
+static WP_SLOTS: [Mutex<Vec<WpEntry>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// When the capture thread should next render. `ttl_check` = an animation
+/// finished (or a glide was skipped): render if the last try is older than
+/// WP_TTL.
+struct WpSched {
+    due: Option<Instant>,
+    ttl_check: bool,
+}
+static WP_SCHED: Mutex<WpSched> = Mutex::new(WpSched {
+    due: None,
+    ttl_check: false,
+});
+static WP_SCHED_CV: Condvar = Condvar::new();
+const WP_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1_500);
+const WP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const WP_BUSY_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+// True while the transition worker runs a slide (GLIDE_BUSY's twin), so a
+// render never loads DWM mid-animation.
+static SLIDE_BUSY: AtomicBool = AtomicBool::new(false);
+// The monitor that slide is on, stored before SLIDE_BUSY (see `overlay_up_on`).
+static SLIDE_HMON: AtomicIsize = AtomicIsize::new(0);
+
+// Silent-failure counters: a cache that always misses or is always stale
+// would otherwise just quietly turn every slide flat and every glide instant.
+static WP_HIT: AtomicU64 = AtomicU64::new(0);
+static WP_MISS: AtomicU64 = AtomicU64::new(0);
+static WP_STALE: AtomicU64 = AtomicU64::new(0);
+static WP_NOSRC: AtomicU64 = AtomicU64::new(0);
+static WP_RENDERS: AtomicU64 = AtomicU64::new(0);
+static WP_RENDER_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Does any configured animation composite over the wallpaper? Moving slide
+/// frames do, and so does the glide. Fade crossfades two whole
+/// captures and never reads it. `animations` = animations on AND a non-zero
+/// duration.
+fn wallpaper_needed(animations: bool, ws: WsAnim, window_anim: &str) -> bool {
+    animations && (ws == WsAnim::Slide || window_anim != "off")
+}
+
+/// Does this slide read the wallpaper? Only moving slide frames: a
+/// first visit (no incoming image) holds frame 0, and fade blends captures.
+fn slide_wants_wallpaper(mode: WsAnim, have_incoming: bool) -> bool {
+    have_incoming && mode == WsAnim::Slide
+}
+
+/// May a compositor blit this crop? Only a current-gen crop made for exactly
+/// this monitor and work area.
+fn wp_entry_usable(
+    entry_gen: u64,
+    cur_gen: u64,
+    entry_hmon: isize,
+    entry_rect: RECT,
+    hmon: isize,
+    work_area: RECT,
+) -> bool {
+    entry_gen == cur_gen && entry_hmon == hmon && entry_rect == work_area
+}
+
+/// Can a glide compose right now? Lock-free, for the manager's retile path.
+fn wp_ready() -> bool {
+    WP_READY_GEN.load(Ordering::Acquire) == WALLPAPER_GEN.load(Ordering::Acquire)
+}
+
+/// Ask the capture thread to render `delay` from now. Each request replaces
+/// the due time, so a burst of bumps renders once, after the last. WP_SCHED
+/// is a leaf lock, never held across a render or any call into another
+/// thread, so this is safe even re-entered inside a SetWindowPos (the
+/// WM_DPICHANGED path that deadlocked in e0eea54).
+fn wp_schedule(delay: std::time::Duration) {
+    WP_SCHED.lock().unwrap().due = Some(Instant::now() + delay);
+    WP_SCHED_CV.notify_one();
+}
+
+/// The wallpaper, a monitor or the work areas changed: every crop is stale
+/// from now on. An atomic bump plus a condvar poke (no GDI, no messages), so
+/// it is fine from any thread, the marker wndproc included.
+fn wp_invalidate() {
+    WALLPAPER_GEN.fetch_add(1, Ordering::AcqRel);
+    wp_schedule(WP_DEBOUNCE);
+}
+
+/// An animation finished (or a glide was skipped for want of a crop): let the
+/// capture thread re-render if its last try is older than WP_TTL.
+fn wp_ttl_hint() {
+    WP_SCHED.lock().unwrap().ttl_check = true;
+    WP_SCHED_CV.notify_one();
+}
+
+/// Explorer (re)started: its wallpaper window is a new one. Forget the cached
+/// source and any "no source" verdict, then re-render.
+fn wp_explorer_restarted() {
+    WP_SOURCE.store(0, Ordering::Relaxed);
+    WP_NO_SOURCE.store(false, Ordering::Relaxed);
+    WP_DIAG.store(false, Ordering::Relaxed);
+    wp_invalidate();
+}
+
+/// Manager: publish what to crop for and whether to bother, then mark every
+/// crop stale. Call wherever monitors, work areas or animation settings may
+/// have changed (startup, reload, display change), after `reserve_bar`.
+/// `reload`: the wallpaper itself is unchanged (a change of it is
+/// wp_invalidate's), so with the same targets and need the crops stay
+/// current. Marking them stale anyway made every glide and slide instant for
+/// WP_DEBOUNCE plus a render after each Settings change.
+fn wp_publish(monitors: &[Monitor], cfg: &Config, delay: std::time::Duration, reload: bool) {
+    let wanted = wallpaper_needed(
+        cfg.animations && cfg.animation_ms > 0,
+        WsAnim::from_cfg(cfg),
+        &cfg.window_anim,
+    );
+    let targets: Vec<(isize, RECT)> = monitors.iter().map(|m| (m.hmon, m.work_area)).collect();
+    let was = WP_WANTED.swap(wanted, Ordering::Relaxed);
+    {
+        let mut cur = WP_TARGETS.lock().unwrap();
+        if reload && was == wanted && *cur == targets {
+            return;
+        }
+        *cur = targets;
+    }
+    WALLPAPER_GEN.fetch_add(1, Ordering::AcqRel);
+    wp_schedule(delay);
+}
+
+/// Free crops this thread owns (untaken slot entries, or a compositor's own).
+unsafe fn wp_free(entries: Vec<WpEntry>) {
+    for e in entries {
+        let _ = DeleteObject(HGDIOBJ(e.bmp as *mut c_void));
+    }
+}
+
+/// Wallpaper cache counters, for the counters line and the render log.
+fn wp_counters() -> String {
+    format!(
+        "wp_hit={} wp_miss={} wp_stale={} wp_nosrc={} wp_renders={} wp_render_ms={}",
+        WP_HIT.load(Ordering::Relaxed),
+        WP_MISS.load(Ordering::Relaxed),
+        WP_STALE.load(Ordering::Relaxed),
+        WP_NOSRC.load(Ordering::Relaxed),
+        WP_RENDERS.load(Ordering::Relaxed),
+        WP_RENDER_MS.load(Ordering::Relaxed),
+    )
+}
+
+/// A compositor's own wallpaper crops, taken from its WP_SLOTS slot. Lives on
+/// that compositor thread, which is their only owner and only deleter.
+struct WpCache {
+    slot: usize,
+    own: Vec<WpEntry>,
+}
+
+impl WpCache {
+    fn new(slot: usize) -> WpCache {
+        WpCache {
+            slot,
+            own: Vec::new(),
+        }
+    }
+
+    /// The current crop for (hmon, exact work area), or 0 on a miss. Never
+    /// renders: a miss means a flat slide or an instant glide, not a wait on
+    /// Explorer while the manager is blocked on our overlay signal. The
+    /// returned bitmap stays owned here; the caller only selects it for the
+    /// duration of one animation.
+    unsafe fn get(&mut self, hmon: isize, work_area: RECT) -> isize {
+        // Take whatever the capture thread published since last time; the
+        // swap is the only work under the lock, DeleteObject runs after it.
+        let fresh = std::mem::take(&mut *WP_SLOTS[self.slot].lock().unwrap());
+        if !fresh.is_empty() {
+            wp_free(std::mem::replace(&mut self.own, fresh));
+        }
+        // The gen only grows, so a stale crop can never become usable again:
+        // free it now rather than carry megabytes of dead bitmap around.
+        let cur = WALLPAPER_GEN.load(Ordering::Acquire);
+        let mut stale = false;
+        self.own.retain(|e| {
+            if e.gen == cur {
+                return true;
+            }
+            stale |= e.hmon == hmon && e.rect == work_area;
+            let _ = DeleteObject(HGDIOBJ(e.bmp as *mut c_void));
+            false
+        });
+        let hit = self
+            .own
+            .iter()
+            .find(|e| wp_entry_usable(e.gen, cur, e.hmon, e.rect, hmon, work_area));
+        match hit {
+            Some(e) => {
+                WP_HIT.fetch_add(1, Ordering::Relaxed);
+                e.bmp
+            }
+            None => {
+                let counter = if stale { &WP_STALE } else { &WP_MISS };
+                counter.fetch_add(1, Ordering::Relaxed);
+                log_debug!(
+                    "wallpaper: {} for {:#x} (slot {}, gen {cur})",
+                    if stale { "stale crop" } else { "no crop" },
+                    hmon,
+                    self.slot
+                );
+                0
+            }
+        }
+    }
+}
+
+/// Class check for the cached wallpaper source: after an Explorer restart the
+/// old HWND value can belong to an unrelated window.
+unsafe fn is_wallpaper_class(h: HWND) -> bool {
+    let mut buf = [0u16; 16];
+    let n = (GetClassNameW(h, &mut buf).max(0) as usize).min(buf.len());
+    let class = String::from_utf16_lossy(&buf[..n]);
+    class == "WorkerW" || class == "Progman"
+}
+
+/// The wallpaper source window, cached. Validated on every use (IsWindow +
+/// WorkerW/Progman class); the 0x052C nudge and the EnumWindows walk run only
+/// on a miss. Capture thread only.
+unsafe fn wp_source() -> HWND {
+    let cached = hwnd_from(WP_SOURCE.load(Ordering::Relaxed));
+    if !cached.0.is_null() && IsWindow(cached).as_bool() && is_wallpaper_class(cached) {
+        return cached;
+    }
+    let src = wallpaper_window();
+    WP_SOURCE.store(src.0 as isize, Ordering::Relaxed);
+    src
+}
+
+/// Find the desktop window that paints the wallpaper. On Win10/11 it's usually a
+/// WorkerW spawned behind the icon host (SHELLDLL_DefView); on some configs the
+/// wallpaper is on Progman itself, which is the fallback. Returns null if neither.
+/// Capture thread only (it sends to Explorer; see the cache notes above).
+unsafe fn wallpaper_window() -> HWND {
+    let progman = FindWindowW(w!("Progman"), PCWSTR::null()).unwrap_or(HWND(std::ptr::null_mut()));
+    if !progman.0.is_null() {
+        // Nudge Progman to spawn the wallpaper WorkerW (no-op if already present).
+        let mut res: usize = 0;
+        let _ = SendMessageTimeoutW(
+            progman,
+            0x052C,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            1000,
+            Some(&mut res as *mut usize),
+        );
+    }
+    let mut found: isize = 0;
+    let _ = EnumWindows(Some(wp_enum), LPARAM(&mut found as *mut isize as isize));
+    if found != 0 {
+        return HWND(found as *mut c_void);
+    }
+    // No separate WorkerW — wallpaper is painted directly on Progman.
+    progman
+}
+
+/// EnumWindows callback: the wallpaper WorkerW is the top-level WorkerW that sits
+/// directly behind the WorkerW hosting SHELLDLL_DefView.
+unsafe extern "system" fn wp_enum(top: HWND, lp: LPARAM) -> BOOL {
+    let out = &mut *(lp.0 as *mut isize);
+    let defview = FindWindowExW(top, None, w!("SHELLDLL_DefView"), PCWSTR::null());
+    if matches!(defview, Ok(dv) if !dv.0.is_null()) {
+        if let Ok(worker) = FindWindowExW(None, top, w!("WorkerW"), PCWSTR::null()) {
+            if !worker.0.is_null() {
+                *out = worker.0 as isize;
+                return BOOL(0); // stop
+            }
+        }
+    }
+    BOOL(1)
+}
+
+enum WpOutcome {
+    Published,
+    Skipped,
+    NoSource,
+    Failed,
+}
+
+/// One render on the capture thread: a single PrintWindow of the wallpaper
+/// window, cropped once per (monitor, work area) per compositor and handed to
+/// the WP_SLOTS.
+unsafe fn wp_render() -> WpOutcome {
+    if !WP_WANTED.load(Ordering::Relaxed) {
+        // No animation reads the wallpaper: no Explorer round trip at all (not
+        // even the 0x052C nudge), and drop anything nobody will take.
+        for slot in &WP_SLOTS {
+            let old = std::mem::take(&mut *slot.lock().unwrap());
+            wp_free(old);
+        }
+        return WpOutcome::Skipped;
+    }
+    // Stamp with the gen read BEFORE rendering: a bump during the render makes
+    // these crops stale at once, and that bump already scheduled a re-render.
+    // Read it before the targets too: `wp_publish` stores new targets and only
+    // then bumps, so a gen read here can never be stamped on the old targets.
+    let gen = WALLPAPER_GEN.load(Ordering::Acquire);
+    let targets = WP_TARGETS.lock().unwrap().clone();
+    if targets.is_empty() {
+        return WpOutcome::Skipped;
+    }
+    let t0 = Instant::now();
+    let src = wp_source();
+    if src.0.is_null() {
+        WP_NOSRC.fetch_add(1, Ordering::Relaxed);
+        if !WP_DIAG.swap(true, Ordering::Relaxed) {
+            log_info!("wallpaper: no Progman/WorkerW found -> flat slide, instant glide");
+        }
+        return WpOutcome::NoSource;
+    }
+    let mut wr = RECT::default();
+    if GetWindowRect(src, &mut wr).is_err() {
+        WP_SOURCE.store(0, Ordering::Relaxed);
+        return WpOutcome::Failed;
+    }
+    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+    if ww <= 0 || wh <= 0 {
+        return WpOutcome::Failed;
+    }
+    let screen = GetDC(None);
+    if screen.0.is_null() {
+        return WpOutcome::Failed;
+    }
+    // Render the WHOLE wallpaper window with PrintWindow + PW_RENDERFULLCONTENT
+    // (BitBlt of a DWM-composited desktop window comes back black), then crop
+    // every work area out of that one render.
+    let fulldc = CreateCompatibleDC(screen);
+    let fullbmp = CreateCompatibleBitmap(screen, ww, wh);
+    let ofb = SelectObject(fulldc, HGDIOBJ(fullbmp.0));
+    let printed = !fullbmp.is_invalid()
+        && PrintWindow(src, fulldc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+    let mut fresh: [Vec<WpEntry>; 2] = [Vec::new(), Vec::new()];
+    if printed {
+        let cropdc = CreateCompatibleDC(screen);
+        for &(hmon, rect) in &targets {
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            for set in fresh.iter_mut() {
+                let bmp = CreateCompatibleBitmap(screen, w, h);
+                if bmp.is_invalid() {
+                    continue;
+                }
+                let ocb = SelectObject(cropdc, HGDIOBJ(bmp.0));
+                let ok = BitBlt(
+                    cropdc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    fulldc,
+                    rect.left - wr.left,
+                    rect.top - wr.top,
+                    SRCCOPY,
+                )
+                .is_ok();
+                SelectObject(cropdc, ocb);
+                if ok {
+                    set.push(WpEntry {
+                        hmon,
+                        rect,
+                        gen,
+                        bmp: bmp.0 as isize,
+                    });
+                } else {
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                }
+            }
+        }
+        let _ = DeleteDC(cropdc);
+    }
+    SelectObject(fulldc, ofb);
+    let _ = DeleteObject(HGDIOBJ(fullbmp.0));
+    let _ = DeleteDC(fulldc);
+    let _ = ReleaseDC(None, screen);
+    // The crops are selected on the compositor threads next: flush this
+    // thread's GDI batch before handing them over (GdiFlush docs, GDI objects
+    // shared between threads).
+    let _ = GdiFlush();
+    let ms = t0.elapsed().as_millis() as u32;
+    if !WP_DIAG.swap(true, Ordering::Relaxed) {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(src, &mut buf);
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        log_info!("wallpaper source class '{class}', PrintWindow={printed}, render={ms}ms");
+    }
+    if !printed {
+        // A failed print can mean a dead or wrong source: rediscover next time.
+        WP_SOURCE.store(0, Ordering::Relaxed);
+        return WpOutcome::Failed;
+    }
+    let glide_ready = !fresh[WP_GLIDE].is_empty();
+    for (slot, set) in WP_SLOTS.iter().zip(fresh) {
+        let old = std::mem::replace(&mut *slot.lock().unwrap(), set);
+        wp_free(old); // never taken, so still this thread's to free
+    }
+    if glide_ready {
+        WP_READY_GEN.store(gen, Ordering::Release);
+    }
+    WP_RENDERS.fetch_add(1, Ordering::Relaxed);
+    WP_RENDER_MS.store(ms, Ordering::Relaxed);
+    log_debug!(
+        "wallpaper: rendered gen {gen} for {} monitor(s) in {ms} ms ({})",
+        targets.len(),
+        wp_counters()
+    );
+    WpOutcome::Published
+}
+
+/// The wallpaper capture thread: the only caller of `wallpaper_window` and of
+/// PrintWindow on the wallpaper (app windows: `cold_worker`). Normal
+/// priority; sleeps on WP_SCHED_CV between renders.
+fn wallpaper_capture_worker() {
+    // Last render attempt, successful or not, for the TTL backstop: a failing
+    // render retries at most once per WP_TTL rather than after every animation.
+    let mut last_try: Option<Instant> = None;
+    loop {
+        {
+            let mut s = WP_SCHED.lock().unwrap();
+            loop {
+                if std::mem::take(&mut s.ttl_check)
+                    && s.due.is_none()
+                    && !WP_NO_SOURCE.load(Ordering::Relaxed)
+                    && last_try.is_none_or(|t| t.elapsed() >= WP_TTL)
+                {
+                    s.due = Some(Instant::now() + WP_DEBOUNCE);
+                }
+                match s.due {
+                    Some(due) => {
+                        let now = Instant::now();
+                        if now >= due {
+                            s.due = None;
+                            break;
+                        }
+                        s = WP_SCHED_CV.wait_timeout(s, due - now).unwrap().0;
+                    }
+                    None => s = WP_SCHED_CV.wait(s).unwrap(),
+                }
+            }
+        }
+        // Never load Explorer and DWM with a render mid-animation. Retry soon,
+        // but never earlier than a bump that arrived meanwhile asked for (that
+        // one is still waiting out Explorer's wallpaper fade).
+        if GLIDE_BUSY.load(Ordering::Relaxed) || SLIDE_BUSY.load(Ordering::Relaxed) {
+            let retry = Instant::now() + WP_BUSY_RETRY;
+            let mut s = WP_SCHED.lock().unwrap();
+            s.due = Some(s.due.map_or(retry, |d| d.max(retry)));
+            continue;
+        }
+        let outcome = unsafe { wp_render() };
+        if !matches!(outcome, WpOutcome::Skipped) {
+            last_try = Some(Instant::now());
+        }
+        WP_NO_SOURCE.store(matches!(outcome, WpOutcome::NoSource), Ordering::Relaxed);
+    }
+}
+
+/// A request that will never play: its outgoing capture still goes back to the
+/// manager, which keeps it as that workspace's snapshot if nothing newer
+/// replaced it (freeing it instead would leave a burst's visits with the
+/// cover-hold and no slide). Its incoming snapshot is dropped: that workspace
+/// became active with the switch, and its snapshot is re-created from the
+/// outgoing capture when it is next left. Manager thread, no GDI on the
+/// bitmaps here, so nothing to flush.
+fn slide_rehome(req: SlideReq) {
+    let w = req.rect.right - req.rect.left;
+    let h = req.rect.bottom - req.rect.top;
+    SNAP_RETURNS.lock().unwrap().push(SnapReturn {
+        key: (req.hmon, req.old_ws),
+        gen: req.gen,
+        snap: Snap {
+            bmp: req.out_bmp,
+            rects: req.out_rects,
+            w,
+            h,
+        },
+    });
+    // req.in_bmp drops here, after the lock.
+}
+
+/// Hand a slide to the transition thread, replacing any request it hasn't
+/// picked up yet (`slide_rehome`), so a burst of switches can't leak frozen
+/// bitmaps or lose snapshots.
+fn dispatch_slide(req: SlideReq) {
+    // No handshake reset: the wait is keyed by req.gen, so an earlier
+    // request's signal can never release it.
+    let old = SLIDE_REQ.lock().unwrap().replace(req);
+    SLIDE_CV.notify_one();
+    if let Some(old) = old {
+        slide_rehome(old); // outside SLIDE_REQ: no nested locks
+    }
+}
+
+/// Take back a slide the worker has not picked up yet (left behind by a
+/// handshake timeout). A switch that raises no overlay of its own calls this,
+/// or that older slide would play later over the finished switch. Returns
+/// whether there was one.
+fn slide_cancel_pending() -> bool {
+    let old = SLIDE_REQ.lock().unwrap().take();
+    match old {
+        Some(old) => {
+            slide_rehome(old);
+            true
+        }
+        None => false,
+    }
+}
+
+// =========================================================================
+// Window motion: window move / open / close / re-tile / scroll animation.
+//
+// Reuses the workspace-overlay trick instead of the (removed, jittery)
+// per-frame real-window SetWindowPos. On a layout change the manager lists
+// what shows in the animated area (each window's visible frame now and at
+// the end) and hands it to the glide worker, which raises a topmost overlay:
+// the wallpaper crop plus a drawn shadow per item as its backdrop, and a live
+// DWM thumbnail of every item on top at its start rect (frame 0 == the
+// screen, no flash), then signals back. The manager places the REAL windows
+// at their targets instantly UNDER the overlay; the worker morphs the
+// thumbnails (position and size, at each window's layered dim, which a
+// thumbnail leaves out) to their ends and tears the overlay down to reveal
+// the already correct windows. A retile of the same monitor while it runs re-aims it in
+// place: no second handshake, the windows are placed at once. No screen
+// capture on this path (it was the manager's biggest wait before placement,
+// and frozen pixels cannot show a window scrolling in from off screen). No
+// current wallpaper crop degrades to instant. A cold window (blank DWM
+// surface) is drawn from its snapshot instead, or left out ("Cold-window
+// snapshots" below). plan/animations.md "Motion compositor" has the design
+// and its measurements.
+// =========================================================================
+
+/// How a motion item travels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MotionKind {
+    /// Moved and/or resized: all four edges lerp from -> to (a morph), the
+    /// live thumbnail scaled into the rect between. Exact at both ends.
+    Move,
+    /// Does not move (an unchanged slot, floating windows, tab bars): drawn
+    /// 1:1 at `from`'s top-left at its window's live size, so it does not
+    /// vanish under the overlay.
+    Static,
+}
+
+/// What a motion item is, for its draw order (motion_order) and shadow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MotionRole {
+    Tile,
+    /// The workspace's focused tile: drawn above the tiles it passes.
+    Focus,
+    /// An astur_tabs bar: no drawn shadow (the real bar has none).
+    Bar,
+    Float,
+}
+
+/// One window in a motion: its visible frame (DWMWA_EXTENDED_FRAME_BOUNDS,
+/// what a thumbnail shows) now and at the end, in screen coordinates. Either
+/// may lie outside the overlay: a column scrolling in or out is clipped by
+/// its edge. `a0` / `a1` = visibility at the start / end, 0 for an end that
+/// is hidden although its rect is inside the overlay (an inactive tab, a
+/// column parked for bleeding onto another monitor), so it fades instead of
+/// popping. `d0` / `d1` = its layered dim (unfocused_opacity) at the start /
+/// end: a thumbnail leaves its source's layered alpha out (measured), so the
+/// motion applies it. Kept apart from a0/a1: a dim change alone is no
+/// motion (motion_changes). `slot_same` = a tile whose slot (LAST_SLOT) is
+/// this layout's: a re-aim keeps the end it already morphs to (reaim_keep).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MotionItem {
+    hwnd: isize,
+    from: RECT,
+    to: RECT,
+    kind: MotionKind,
+    a0: u8,
+    a1: u8,
+    d0: u8,
+    d1: u8,
+    role: MotionRole,
+    slot_same: bool,
+}
+
+/// Edge jitter (px) under which a window counts as not moving: DWM shadow and
+/// rounding noise. Shared by the "did the layout change?" tests.
+const GLIDE_STILL_PX: i32 = 2;
+
+/// Is every edge of `new` within GLIDE_STILL_PX of `old`?
+fn glide_still(old: &RECT, new: &RECT) -> bool {
+    (old.left - new.left).abs() <= GLIDE_STILL_PX
+        && (old.top - new.top).abs() <= GLIDE_STILL_PX
+        && (old.right - new.right).abs() <= GLIDE_STILL_PX
+        && (old.bottom - new.bottom).abs() <= GLIDE_STILL_PX
+}
+
+/// Reach (logical px) of the shadow the motion draws past an item's frame.
+/// The damage box grows by this much (cut tighter, a moved window's shadow
+/// would be cut at the overlay's edge).
+const GLIDE_SHADOW_PX: i32 = 32;
+
+/// Opacity of the drawn shadow right at an item's edge; it eases to nothing
+/// at GLIDE_SHADOW_PX. Close to a Windows 11 window shadow, not measured.
+const SHADOW_ALPHA: f64 = 80.0;
+
+/// Damage covering at least this share (percent) of the work area animates
+/// the whole work area: a near-full box saves nothing, and the full path has
+/// fewer edge cases.
+const GLIDE_DAMAGE_FULL_PCT: i64 = 90;
+
+/// The work-area-local rect a motion off a scrolling monitor has to cover
+/// (ANIM-10): the union of the old and new rects of every (from, to) pair
+/// that actually moves (not glide_still), grown by `margin` and clamped to
+/// the `w` x `h` work area; the whole work area when that is
+/// GLIDE_DAMAGE_FULL_PCT or more of it. None = nothing visibly moves.
+/// Everything outside it is a live window that stays put, so the overlay and
+/// every frame shrink to it. Still exact under the morph: every rect drawn
+/// between from and to lies inside their union. Each of `dims` (windows
+/// whose dim changes) the box touches is taken whole: the overlay
+/// crossfades its dim while apply_styles restyles the real window at once,
+/// so a cut one would show a band along the cut.
+fn glide_damage(
+    moves: &[(RECT, RECT)],
+    dims: &[RECT],
+    margin: i32,
+    w: i32,
+    h: i32,
+) -> Option<RECT> {
+    let mut u: Option<RECT> = None;
+    for (old, new) in moves.iter().filter(|(o, n)| !glide_still(o, n)) {
+        for r in [*old, *new] {
+            u = Some(match u {
+                None => r,
+                Some(a) => rect_union(a, r),
+            });
+        }
+    }
+    let mut u = u?;
+    let grow = |u: RECT| RECT {
+        left: (u.left - margin).clamp(0, w),
+        top: (u.top - margin).clamp(0, h),
+        right: (u.right + margin).clamp(0, w),
+        bottom: (u.bottom + margin).clamp(0, h),
+    };
+    let mut d = grow(u);
+    if d.right <= d.left || d.bottom <= d.top {
+        return None; // every move lies outside the work area: nothing to show
+    }
+    // Each taken one is inside `u` from then on: at most dims.len() rounds.
+    while let Some(r) = dims
+        .iter()
+        .find(|r| rects_overlap(r, &d) && !rect_contains(&u, r))
+    {
+        u = rect_union(u, *r);
+        d = grow(u);
+    }
+    let area = (d.right - d.left) as i64 * (d.bottom - d.top) as i64;
+    if area * 100 >= w as i64 * h as i64 * GLIDE_DAMAGE_FULL_PCT {
+        return Some(RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        });
+    }
+    Some(d)
+}
+
+/// What a new motion's overlay must cover (screen), None when nothing
+/// visibly moves: the whole work area `wa` on a scrolling monitor (columns
+/// enter and leave across it), else only what moves (glide_damage), grown by
+/// the shadow reach `margin`, and with `dims` (a new motion) over every
+/// window whose dim changes that it touches. A whole-work-area overlay hides
+/// every window it does not list (other apps' popups, topmost windows,
+/// desktop icons) and costs two full-area blits per frame, so other layouts
+/// keep the box. A re-aim passes `dims` false: its box only has to fit the
+/// running one, and a dim change there is not worth ending the motion.
+fn motion_area(
+    scrolling: bool,
+    items: &[MotionItem],
+    wa: RECT,
+    margin: i32,
+    dims: bool,
+) -> Option<RECT> {
+    if scrolling {
+        return Some(wa);
+    }
+    let local = |r: RECT| rect_offset(r, -wa.left, -wa.top);
+    let moves: Vec<(RECT, RECT)> = items
+        .iter()
+        .filter(|it| motion_changes(it))
+        .map(|it| (local(it.from), local(it.to)))
+        .collect();
+    let dimmed: Vec<RECT> = items
+        .iter()
+        .filter(|it| dims && it.d0 != it.d1)
+        .map(|it| local(it.from))
+        .collect();
+    glide_damage(
+        &moves,
+        &dimmed,
+        margin,
+        wa.right - wa.left,
+        wa.bottom - wa.top,
+    )
+    .map(|d| rect_offset(d, wa.left, wa.top))
+}
+
+/// Do `a` and `b` overlap (non-empty intersection)?
+fn rects_overlap(a: &RECT, b: &RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// Is `inner` entirely inside `outer`?
+fn rect_contains(outer: &RECT, inner: &RECT) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+/// `r`'s top-left at size `w` x `h`.
+fn rect_at_size(r: RECT, w: i32, h: i32) -> RECT {
+    RECT {
+        right: r.left + w,
+        bottom: r.top + h,
+        ..r
+    }
+}
+
+/// The smallest rect holding both.
+fn rect_union(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// `r` moved by (dx, dy).
+fn rect_offset(r: RECT, dx: i32, dy: i32) -> RECT {
+    RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
+/// Move or Static for an item travelling `from` -> `to` (visible frames).
+/// Static when it is already there, or when its slot did not change
+/// (`slot_same`) and its top-left is there: an app that refuses its slot's
+/// size (wider than its column) then raises no overlay on every no-op
+/// retile. Anything else morphs, a resize in place included.
+fn motion_kind(from: RECT, to: RECT, slot_same: bool) -> MotionKind {
+    let near = |a: i32, b: i32| (a - b).abs() <= GLIDE_STILL_PX;
+    let sized = near(from.right - from.left, to.right - to.left)
+        && near(from.bottom - from.top, to.bottom - to.top);
+    if near(from.left, to.left) && near(from.top, to.top) && (slot_same || sized) {
+        MotionKind::Static
+    } else {
+        MotionKind::Move
+    }
+}
+
+/// Where a tile's motion ends: its new slot `raw`, except when its last slot
+/// (`slot`, LAST_SLOT) had the same size: then at raw's top-left at the
+/// window's real size (`frame`). An app refusing its slot's size keeps
+/// refusing the same size, so a scroll ends where the reveal shows it. A
+/// changed slot size ends at raw (what the app will do is unknown).
+fn motion_end(raw: RECT, slot: Option<RECT>, frame: RECT) -> RECT {
+    let near = |a: i32, b: i32| (a - b).abs() <= GLIDE_STILL_PX;
+    match slot {
+        Some(s)
+            if near(s.right - s.left, raw.right - raw.left)
+                && near(s.bottom - s.top, raw.bottom - raw.top) =>
+        {
+            rect_at_size(raw, frame.right - frame.left, frame.bottom - frame.top)
+        }
+        _ => raw,
+    }
+}
+
+/// Does this item change anything on screen? A motion where none does
+/// raises no overlay.
+fn motion_changes(it: &MotionItem) -> bool {
+    it.kind != MotionKind::Static || it.a0 != it.a1
+}
+
+/// Every rect `it` can be drawn at between its ends (the straight line
+/// between them), for "does the overlay show it at all?".
+fn motion_swept(it: &MotionItem) -> RECT {
+    rect_union(it.from, it.to)
+}
+
+/// Where `it` is drawn at eased progress `e` (0..=1). Move lerps all four
+/// edges (position and size together; exactly `from` at 0, which is the
+/// screen, and `to` at 1, where the real window is placed; an edge that does
+/// not move stays put); Static stays at `from` (motion_step draws a Static
+/// thumbnail at its window's live size there).
+fn motion_rect(it: &MotionItem, e: f64) -> RECT {
+    if it.kind == MotionKind::Static {
+        return it.from;
+    }
+    let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * e).round() as i32;
+    RECT {
+        left: lerp(it.from.left, it.to.left),
+        top: lerp(it.from.top, it.to.top),
+        right: lerp(it.from.right, it.to.right),
+        bottom: lerp(it.from.bottom, it.to.bottom),
+    }
+}
+
+/// Opacity at eased progress `e`: exactly `a0` at 0 and `a1` at 1.
+fn motion_alpha(a0: u8, a1: u8, e: f64) -> u8 {
+    (a0 as f64 + (a1 as f64 - a0 as f64) * e.clamp(0.0, 1.0)).round() as u8
+}
+
+/// The opacity a thumbnail or snapshot is drawn at: its visibility `alpha`
+/// times its layered dim `dim`. Exact at the ends: 255 x d = d, 0 stays 0.
+fn drawn_alpha(alpha: u8, dim: u8) -> u8 {
+    (alpha as u32 * dim as u32 / 255) as u8
+}
+
+/// Eased progress of a segment at linear time `t`. A motion's first segment
+/// (`v0` None) eases in and out (no first-frame leap from a standing start).
+/// A re-aimed one carries the speed the items had (`v0`, reaim_slope): a
+/// cubic Hermite from 0 at slope v0 to 1 at rest. v0 in 0..=3 keeps it
+/// monotonic (no overshoot); 3 is exactly ease-out cubic, the old re-aim
+/// curve, which kicked the motion on every key repeat; 0 starts from rest.
+fn motion_ease(t: f64, v0: Option<f64>) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    match v0 {
+        None => ease_in_out_cubic(t),
+        Some(v) => v * t * (1.0 - t) * (1.0 - t) + t * t * (3.0 - 2.0 * t),
+    }
+}
+
+/// d(motion_ease)/dt: the eased speed at `t`, per segment duration; 0 past
+/// the end (a finished segment waiting for its placement stands).
+fn motion_slope(t: f64, v0: Option<f64>) -> f64 {
+    if !(0.0..1.0).contains(&t) {
+        return 0.0;
+    }
+    match v0 {
+        None if t < 0.5 => 12.0 * t * t,
+        None => 12.0 * (1.0 - t) * (1.0 - t),
+        Some(v) => (1.0 - t) * (v * (1.0 - 3.0 * t) + 6.0 * t),
+    }
+}
+
+/// The start slope (motion_ease's v0) of a re-aimed segment, so it goes on
+/// at the speed its items have now. `s` = the running segment's eased slope
+/// (motion_slope), `pairs` = (old segment, new segment) per item in both;
+/// segments last the same duration. One slope serves every item, so it is
+/// fitted (least squares over their edges) to each moving item's current
+/// edge speed as a share of its remaining distance; a Static one stands.
+/// Clamped to 0..=3: never faster than the old ease-out restart, and a
+/// reversal starts from rest.
+fn reaim_slope(s: f64, pairs: &[(MotionItem, MotionItem)]) -> f64 {
+    let edges = |r: RECT| [r.left, r.top, r.right, r.bottom].map(f64::from);
+    let (mut num, mut den) = (0.0, 0.0);
+    for (old, new) in pairs.iter().filter(|p| p.1.kind == MotionKind::Move) {
+        let s = if old.kind == MotionKind::Move { s } else { 0.0 };
+        let speed = edges(old.to).into_iter().zip(edges(old.from));
+        let left = edges(new.to).into_iter().zip(edges(new.from));
+        for ((ot, of), (nt, nf)) in speed.zip(left) {
+            num += (ot - of) * s * (nt - nf);
+            den += (nt - nf) * (nt - nf);
+        }
+    }
+    if den > 0.0 {
+        (num / den).clamp(0.0, 3.0)
+    } else {
+        0.0
+    }
+}
+
+/// Re-aim one item already on the overlay: it continues from where it is
+/// drawn now (`at`, size included; visibility `alpha`, dim `dim`) towards
+/// `next`'s end, so frame 0 of the new segment draws exactly `at` (no jump).
+/// It stands when it is already at its end, or when `next` is Static (its
+/// slot did not change) and it stands where `next` found the window; a
+/// mid-morph item whose slot did not change keeps morphing to it.
+fn retarget_item(at: RECT, alpha: u8, dim: u8, next: &MotionItem) -> MotionItem {
+    let stands = glide_still(&at, &next.to)
+        || (next.kind == MotionKind::Static && glide_still(&at, &next.from));
+    MotionItem {
+        from: at,
+        a0: alpha,
+        d0: dim,
+        kind: if stands {
+            MotionKind::Static
+        } else {
+            MotionKind::Move
+        },
+        ..*next
+    }
+}
+
+/// `n` as a re-aim takes it, given the running motion's items `cur`: a tile
+/// already morphing whose slot did not change (`slot_same`) keeps its end
+/// and morph, only its new opacity and dim apply. Its frame, re-read now,
+/// can predate a move the last retile posted (ASYNC_WINDOW_POS, still in
+/// flight): motion_end would end it at its old size, or motion_kind make it
+/// Static, and it would pop at the reveal instead of morphing.
+fn reaim_keep(cur: &[MotionItem], n: &MotionItem) -> MotionItem {
+    match cur.iter().find(|c| c.hwnd == n.hwnd) {
+        Some(c) if n.slot_same && c.kind == MotionKind::Move => MotionItem {
+            to: c.to,
+            kind: MotionKind::Move,
+            ..*n
+        },
+        _ => *n,
+    }
+}
+
+/// Does a re-aim to `next` change the running motion's items `cur`? An item
+/// left (closed, minimised, moved away), one joined, or an end moved or
+/// changed its opacity or dim (a focus change crossfades instead of popping
+/// at the reveal). False = the same layout again: the motion keeps its
+/// course instead of restarting its segment.
+fn reaim_changes(cur: &[MotionItem], next: &[MotionItem]) -> bool {
+    cur.iter().any(|c| !next.iter().any(|n| n.hwnd == c.hwnd))
+        || next.iter().any(|n| {
+            !cur.iter()
+                .any(|c| c.hwnd == n.hwnd && c.to == n.to && c.a1 == n.a1 && c.d1 == n.d1)
+        })
+}
+
+/// A new motion's draw order (later = on top): bottom-first by real z-order
+/// (`rank` per item, 0 = the top, usize::MAX = not found: at the bottom), so
+/// frame 0 stacks as the screen does. Then the focused tile is lifted to just
+/// above the highest tile, so it passes over the tiles it crosses (the reveal
+/// has it activated, on top), unless that would carry it over something it
+/// overlaps at frame 0 (a drop under the window it landed on). Floats and
+/// bars above every tile stay above it.
+fn motion_order(items: &mut Vec<MotionItem>, rank: &[usize]) {
+    let mut ranked: Vec<(usize, MotionItem)> = rank.iter().copied().zip(items.drain(..)).collect();
+    ranked.sort_by_key(|&(r, _)| std::cmp::Reverse(r));
+    items.extend(ranked.into_iter().map(|(_, it)| it));
+    let tile = |it: &MotionItem| matches!(it.role, MotionRole::Tile | MotionRole::Focus);
+    let (Some(f), Some(top)) = (
+        items.iter().position(|it| it.role == MotionRole::Focus),
+        items.iter().rposition(tile),
+    ) else {
+        return;
+    };
+    if top > f
+        && !items[f + 1..=top]
+            .iter()
+            .any(|o| rects_overlap(&o.from, &items[f].from))
+    {
+        let it = items.remove(f);
+        items.insert(top, it);
+    }
+}
+
+/// Each item's place in the real z-order (0 = the top; usize::MAX = not
+/// found), from one walk of the top-level windows. No messages.
+unsafe fn z_ranks(items: &[MotionItem]) -> Vec<usize> {
+    let mut rank = vec![usize::MAX; items.len()];
+    let mut left = items.len();
+    let mut w = GetTopWindow(None).ok();
+    let mut z = 0;
+    // Bounded: a GetWindow walk can loop while windows re-raise themselves
+    // (MSDN). Far above any real top-level count; unreached = the bottom.
+    while let Some(h) = w.filter(|_| left > 0 && z < 4096) {
+        if let Some(i) = items.iter().position(|it| it.hwnd == h.0 as isize) {
+            rank[i] = z;
+            left -= 1;
+        }
+        z += 1;
+        w = GetWindow(h, GW_HWNDNEXT).ok();
+    }
+    rank
+}
+
+/// Start and end opacity of a tile, or None for one never shown (an inactive
+/// tab before and after). An end is hidden (0) when it is an inactive tab, or
+/// parked although its rect overlaps the work area `wa` (bled onto another
+/// monitor): it fades instead of popping. A column scrolling off or on stays
+/// opaque and is clipped by the overlay's edge. `parked` = the window is at a
+/// park spot now, so `from` is its last slot rather than its real rect.
+fn motion_alphas(
+    parked: bool,
+    from: RECT,
+    parks: bool,
+    tab_hidden: bool,
+    to: RECT,
+    wa: RECT,
+) -> Option<(u8, u8)> {
+    if parked && tab_hidden {
+        return None;
+    }
+    let shows = |r: RECT| rects_overlap(&r, &wa);
+    let a0 = if parked && shows(from) { 0 } else { 255 };
+    let a1 = if tab_hidden || (parks && shows(to)) {
+        0
+    } else {
+        255
+    };
+    (a0 != 0 || a1 != 0).then_some((a0, a1))
+}
+
+/// Shadow opacity `d` px out from an item's edge for reach `r`: SHADOW_ALPHA
+/// at the edge, easing (quadratic) to 0 at `r`.
+fn shadow_alpha(d: f64, r: i32) -> u8 {
+    if r <= 0 || d >= r as f64 {
+        return 0;
+    }
+    let u = 1.0 - d.max(0.0) / r as f64;
+    (SHADOW_ALPHA * u * u).round() as u8
+}
+
+/// The shadow 9-slice for reach `r`: (2r+1)^2 premultiplied ARGB pixels
+/// (black, so only the alpha byte is set), row-major top-down. Each pixel's
+/// alpha falls off with its distance from the centre pixel: the corners come
+/// out round, the 1 px centre row and column are the edges' profile.
+fn shadow_pixels(r: i32) -> Vec<u32> {
+    let n = 2 * r + 1;
+    (0..n * n)
+        .map(|i| {
+            let (x, y) = (i % n - r, i / n - r);
+            let d = ((x * x + y * y) as f64).sqrt();
+            (shadow_alpha(d, r) as u32) << 24
+        })
+        .collect()
+}
+
+/// Where the shadow's eight pieces go around `rc` (overlay coordinates) for
+/// reach `r`, as (destination, source) pairs, the source inside the
+/// (2r+1)-square 9-slice: the corners 1:1, the edges stretched along `rc`
+/// from the 1 px centre row / column. No centre: the item covers it.
+fn shadow_slices(rc: RECT, r: i32) -> [(RECT, RECT); 8] {
+    let at = |x: i32, y: i32, w: i32, h: i32| RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    let far = r + 1; // where the right/bottom pieces start in the source
+    [
+        (at(rc.left - r, rc.top - r, r, r), at(0, 0, r, r)),
+        (at(rc.right, rc.top - r, r, r), at(far, 0, r, r)),
+        (at(rc.left - r, rc.bottom, r, r), at(0, far, r, r)),
+        (at(rc.right, rc.bottom, r, r), at(far, far, r, r)),
+        (at(rc.left, rc.top - r, w, r), at(r, 0, 1, r)),
+        (at(rc.left, rc.bottom, w, r), at(r, far, 1, r)),
+        (at(rc.left - r, rc.top, r, h), at(0, r, r, 1)),
+        (at(rc.right, rc.top, r, h), at(far, r, r, 1)),
+    ]
+}
+
+/// A motion request handed from the manager to the glide worker: a new
+/// motion (`retarget` false: raise the overlay, signal, animate), or a re-aim
+/// of the one running (`retarget` true, the same generation: `items`
+/// replaces its targets; the overlay fields are ignored, the running overlay
+/// keeps its own). No thumbnail: the worker makes its own. The only GDI
+/// objects are cold snapshots in `cold`, handed over whole (Bmp, deselected
+/// and flushed by the cold worker): whoever drops the request frees them.
+struct GlideReq {
+    generation: u64,        // Invalidated by a newer layout or direct interaction.
+    retarget: bool,         // re-aim the running motion instead of starting one
+    hmon: isize,            // monitor, with `rect` the wallpaper-crop key
+    rect: RECT,             // work area (the wallpaper crop's extent)
+    area: RECT,             // overlay rect (screen): the work area, or motion_area's box
+    items: Vec<MotionItem>, // screen coordinates; draw order, later on top
+    // Items with a blank DWM surface (cold, entering the overlay), each with
+    // its snapshot or None. Such an item never gets a thumbnail.
+    cold: Vec<(isize, Option<ColdBmp>)>,
+    dur_ms: u64,
+    dpi: u32,                  // the monitor's, for the shadow reach
+    queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
+    ex_style: WINDOW_EX_STYLE, // overlay_ex_style of the configured animation_ms
+}
+static GLIDE_REQ: Mutex<Option<GlideReq>> = Mutex::new(None);
+static GLIDE_CV: Condvar = Condvar::new();
+static GLIDE_READY: Mutex<bool> = Mutex::new(false);
+static GLIDE_READY_CV: Condvar = Condvar::new();
+// True from dispatch until the overlay tears down with nothing queued. Lets
+// the manager re-aim a running motion on the same monitor, and place
+// instantly rather than stack a second overlay elsewhere. Set by
+// dispatch_glide and cleared by the worker, both under GLIDE_REQ's lock.
+static GLIDE_BUSY: AtomicBool = AtomicBool::new(false);
+static GLIDE_GENERATION: AtomicU64 = AtomicU64::new(0);
+// The generation whose retile has placed its windows (stored after
+// place_tiles): the motion's reveal waits for it, the slide's SLIDE_RELEASED
+// twin. A re-aim shares its motion's generation, so its own placement is
+// best-effort (the earlier store already matches).
+static GLIDE_PLACED: AtomicU64 = AtomicU64::new(0);
+/// How long past its segment's end a motion holds for GLIDE_PLACED.
+const GLIDE_HOLD_MS: u64 = 250;
+/// How long a new motion waits for a cancelled one's teardown (it sees the
+/// cancel on its next frame and flushes once more before the hide: about two
+/// frames at 60 Hz) before it places instantly instead.
+const GLIDE_TEARDOWN_WAIT_MS: u64 = 33;
+
+fn cancel_glide() -> u64 {
+    GLIDE_GF.store(0, Ordering::Relaxed);
+    GLIDE_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
+}
+// The global_focus the running motion's dims were last aimed at (stored by
+// motion_start with each new motion or re-aim), 0 once cancelled: the
+// command tail re-aims only a motion aimed at another focus.
+static GLIDE_GF: AtomicIsize = AtomicIsize::new(0);
+// The monitor that motion is on, stored with GLIDE_BUSY: a motion on one
+// monitor must not count as an overlay over another (see `overlay_up_on`),
+// and only a retile of its own monitor re-aims it.
+static GLIDE_HMON: AtomicIsize = AtomicIsize::new(0);
+// The running motion's overlay rect (screen). Manager thread only (written
+// at dispatch, read to decide whether a re-aim fits under it); a mutex for
+// the static, never contended.
+static GLIDE_AREA: Mutex<RECT> = Mutex::new(RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+});
+
+/// Is a motion running (or tearing down) on `hmon`? Then a retile of that
+/// monitor re-aims it instead of starting another.
+fn motion_on(hmon: isize) -> bool {
+    GLIDE_BUSY.load(Ordering::Acquire) && GLIDE_HMON.load(Ordering::Relaxed) == hmon
+}
+
+/// Could a capture of `hmon` right now include one of Astur's own overlays (a
+/// slide or motion running, or tearing down, on that monitor)? Sampled BEFORE
+/// the capture: overlays are only ever started by the manager, so none can
+/// appear during it. Such a capture is fine as a slide's frame 0 (it is what
+/// is on screen) but is never cached as a workspace snapshot.
+fn overlay_up_on(hmon: isize) -> bool {
+    (SLIDE_BUSY.load(Ordering::SeqCst) && SLIDE_HMON.load(Ordering::SeqCst) == hmon)
+        || (GLIDE_BUSY.load(Ordering::SeqCst) && GLIDE_HMON.load(Ordering::SeqCst) == hmon)
+}
+
+/// Glide twin of `wait_slide_overlay_up`; false on timeout.
+fn wait_glide_overlay_up() -> bool {
+    let guard = GLIDE_READY.lock().unwrap();
+    let (_guard, res) = GLIDE_READY_CV
+        .wait_timeout_while(guard, std::time::Duration::from_millis(250), |up| !*up)
+        .unwrap();
+    !res.timed_out()
+}
+
+fn signal_glide_overlay_up() {
+    *GLIDE_READY.lock().unwrap() = true;
+    GLIDE_READY_CV.notify_one();
+}
+
+/// Hand a new motion to the worker (replacing any request it has not picked
+/// up yet). BUSY and HMON are set under the slot lock with the request: the
+/// worker clears BUSY under that lock only when the slot is empty, so it can
+/// never clear the BUSY of a motion it has not seen.
+fn dispatch_glide(req: GlideReq) {
+    *GLIDE_READY.lock().unwrap() = false;
+    let old = {
+        let mut slot = GLIDE_REQ.lock().unwrap();
+        GLIDE_HMON.store(req.hmon, Ordering::Relaxed);
+        GLIDE_BUSY.store(true, Ordering::Release);
+        slot.replace(req)
+    };
+    GLIDE_CV.notify_one();
+    drop(old); // a stale re-aim's snapshots, freed after the lock is released
+}
+
+/// Re-aim the running motion. No handshake: the overlay is already up. An
+/// earlier re-aim not applied yet is replaced (this one lists every item),
+/// but its cold snapshots carry over (carry_cold): they left the cache with
+/// it, and a column it brought in must not lose its snapshot to the next key
+/// press. One that arrives after the motion ended is dropped by the worker;
+/// its windows were placed instantly, which is all a late re-aim can cost.
+fn retarget_glide(mut req: GlideReq) {
+    let (old, spare) = {
+        let mut slot = GLIDE_REQ.lock().unwrap();
+        let mut old = slot.take();
+        let spare = match old.as_mut() {
+            Some(o) => carry_cold(std::mem::take(&mut o.cold), &mut req.cold),
+            None => Vec::new(),
+        };
+        *slot = Some(req);
+        (old, spare)
+    };
+    GLIDE_CV.notify_one();
+    drop((old, spare)); // snapshots freed after the lock is released
+}
+
+/// Move the snapshots of `old` (a replaced re-aim's cold list) into `into`:
+/// into a None slot of the same window, or as a new entry. A window that is
+/// no longer cold gets one too: placed on screen a moment ago it may not have
+/// painted yet, and the worker draws a snapshot of a cold-listed window
+/// rather than a maybe-blank thumbnail. Returns what is left (`into` had its
+/// own snapshot), for the caller to drop after its lock.
+fn carry_cold(
+    old: Vec<(isize, Option<ColdBmp>)>,
+    into: &mut Vec<(isize, Option<ColdBmp>)>,
+) -> Vec<ColdBmp> {
+    let mut spare = Vec::new();
+    for (h, s) in old {
+        let Some(s) = s else {
+            continue;
+        };
+        match into.iter_mut().find(|c| c.0 == h) {
+            Some(c) if c.1.is_none() => c.1 = Some(s),
+            Some(_) => spare.push(s),
+            None => into.push((h, Some(s))),
+        }
+    }
+    spare
+}
+
+/// keyboard_proc's motion reveal: cancels a running motion when dropped
+/// unless disarmed, so every early return of the hook reveals on a keydown
+/// without a cancel at each one. Disarmed for a keydown that resolves to an
+/// Astur hotkey, whose queued command re-aims the motion instead. An atomic
+/// add on drop: hook-legal.
+struct MotionReveal(bool);
+
+impl Drop for MotionReveal {
+    fn drop(&mut self) {
+        if self.0 {
+            cancel_glide();
+        }
+    }
+}
+
+/// Glide thread: owns its own overlay + message pump, idles on the condvar.
+fn glide_worker() {
+    raise_current_thread(ThreadRole::Compositor);
+    let mut wp = WpCache::new(WP_GLIDE);
+    loop {
+        let req = {
+            let mut slot = GLIDE_REQ.lock().unwrap();
+            loop {
+                if let Some(r) = slot.take() {
+                    break r;
+                }
+                slot = GLIDE_CV.wait(slot).unwrap();
+            }
+        };
+        // A re-aim with no motion running here (it ended or was cancelled
+        // before this thread saw it): its windows are placed already, there
+        // is nothing to show.
+        if !req.retarget {
+            unsafe { run_window_glide(req, &mut wp) };
+        }
+        {
+            let slot = GLIDE_REQ.lock().unwrap();
+            if slot.is_none() {
+                GLIDE_BUSY.store(false, Ordering::Release);
+            }
+        }
+        wp_ttl_hint();
+    }
+}
+
+/// One item on the worker: its thumbnail (or, for a cold window, its
+/// snapshot) and current segment.
+struct LiveItem {
+    seg: MotionItem,       // current segment; `from` = where it was drawn when it began
+    thumb: isize,          // HTHUMBNAIL; 0 = none (cold, source destroyed, or it left)
+    snap: Option<ColdBmp>, // a cold window's snapshot, drawn in the backdrop
+    at: RECT,              // where it was drawn last frame (screen)
+    alpha: u8,             // its visibility then (seg.a0 -> a1)
+    dim: u8,               // and its layered dim (seg.d0 -> d1)
+    sent: Option<(RECT, u8)>, // the last properties DWM got, to skip repeats
+}
+
+impl LiveItem {
+    /// Register `it`'s thumbnail on `overlay`; it shows once its first
+    /// properties are sent. None when DWM refuses (the window went away). A
+    /// window listed in `cold` has a blank surface: it gets its snapshot
+    /// (taken out of `cold`) instead, or None without one.
+    unsafe fn new(
+        overlay: HWND,
+        it: MotionItem,
+        cold: &mut [(isize, Option<ColdBmp>)],
+    ) -> Option<LiveItem> {
+        let (thumb, snap) = match cold.iter_mut().find(|c| c.0 == it.hwnd) {
+            Some(c) => (0, Some(c.1.take()?)),
+            None => (
+                DwmRegisterThumbnail(overlay, hwnd_from(it.hwnd)).ok()?,
+                None,
+            ),
+        };
+        Some(LiveItem {
+            seg: it,
+            thumb,
+            snap,
+            at: it.from,
+            alpha: it.a0,
+            dim: it.d0,
+            sent: None,
+        })
+    }
+
+    /// Still drawn: a thumbnail or a snapshot.
+    fn live(&self) -> bool {
+        self.thumb != 0 || self.snap.is_some()
+    }
+
+    /// How opaque it is drawn now: thumbnail, snapshot and shadow alike (a
+    /// dimmed window's DWM shadow is dimmed with it, measured).
+    fn opacity(&self) -> u8 {
+        drawn_alpha(self.alpha, self.dim)
+    }
+
+    /// Stop drawing it: unregister the thumbnail (it vanishes with the next
+    /// composition), free the snapshot (never selected between frames).
+    unsafe fn retire(&mut self) {
+        if self.thumb != 0 {
+            let _ = DwmUnregisterThumbnail(self.thumb);
+            self.thumb = 0;
+        }
+        self.snap = None;
+    }
+}
+
+/// The soft shadow drawn under every item but a tab bar (which has none):
+/// thumbnails carry no DWM shadow, and without one the reveal would pop
+/// shadows in. One premultiplied ARGB 9-slice per motion (shadow_pixels),
+/// selected into its own DC. Glide worker only; freed with the motion.
+struct Shadow {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    r: i32,
+}
+
+impl Shadow {
+    /// The 9-slice for reach `r` px, from a DIB section (AlphaBlend's
+    /// per-pixel alpha wants 32 bpp). None on a GDI failure: no shadows.
+    unsafe fn new(like: HDC, r: i32) -> Option<Shadow> {
+        if r <= 0 {
+            return None;
+        }
+        let n = 2 * r + 1;
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: n,
+                biHeight: -n, // top-down, as shadow_pixels lays it out
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = core::ptr::null_mut();
+        let bmp =
+            CreateDIBSection(like, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            return None;
+        }
+        // Written before any GDI call touches the bitmap, so no GdiFlush.
+        let px = shadow_pixels(r);
+        core::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+        let dc = CreateCompatibleDC(like);
+        let old = SelectObject(dc, HGDIOBJ(bmp.0));
+        Some(Shadow { dc, bmp, old, r })
+    }
+
+    /// Blend the shadow around `rc` (overlay coordinates) into `dst`, scaled
+    /// by `alpha` (a fading item's shadow fades with it). Pieces outside the
+    /// `w` x `h` buffer are skipped.
+    unsafe fn draw(&self, dst: HDC, rc: RECT, alpha: u8, w: i32, h: i32) {
+        // BlendOp 0 == AC_SRC_OVER; AlphaFormat 1 == AC_SRC_ALPHA (per-pixel,
+        // premultiplied), times SourceConstantAlpha.
+        let blend = BLENDFUNCTION {
+            BlendOp: 0,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: 1,
+        };
+        for (d, s) in shadow_slices(rc, self.r) {
+            let (dw, dh) = (d.right - d.left, d.bottom - d.top);
+            if dw <= 0 || dh <= 0 || d.right <= 0 || d.bottom <= 0 || d.left >= w || d.top >= h {
+                continue;
+            }
+            let _ = AlphaBlend(
+                dst,
+                d.left,
+                d.top,
+                dw,
+                dh,
+                self.dc,
+                s.left,
+                s.top,
+                s.right - s.left,
+                s.bottom - s.top,
+                blend,
+            );
+        }
+    }
+
+    unsafe fn free(self) {
+        SelectObject(self.dc, self.old);
+        let _ = DeleteDC(self.dc);
+        let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+    }
+}
+
+/// Advance every item to eased progress `e`: where it is drawn (the whole
+/// source scaled into that rect by DWM, a snapshot by cold_draw), its
+/// visibility and its dim. A Static thumbnail is drawn at its `from`
+/// top-left at its window's LIVE frame size (read per frame: a window placed
+/// back to its slot, or refusing it, is drawn as it is, never squeezed). An
+/// item whose window is gone (closed mid-motion; a destroyed tab bar, which
+/// no re-aim retires) drops out, so its shadow goes too. True when anything
+/// drawn changed, i.e. the backdrop needs composing again. No messages.
+unsafe fn motion_step(items: &mut [LiveItem], e: f64) -> bool {
+    let mut changed = false;
+    for it in items.iter_mut().filter(|it| it.live()) {
+        let hwnd = hwnd_from(it.seg.hwnd);
+        let live = if !IsWindow(hwnd).as_bool() {
+            None
+        } else if it.thumb != 0 && it.seg.kind == MotionKind::Static {
+            frame_bounds(hwnd)
+                .map(|fr| rect_at_size(it.seg.from, fr.right - fr.left, fr.bottom - fr.top))
+        } else {
+            Some(motion_rect(&it.seg, e))
+        };
+        let Some(at) = live else {
+            it.retire();
+            changed = true;
+            continue;
+        };
+        let alpha = motion_alpha(it.seg.a0, it.seg.a1, e);
+        let dim = motion_alpha(it.seg.d0, it.seg.d1, e);
+        changed |= at != it.at || alpha != it.alpha || dim != it.dim;
+        it.at = at;
+        it.alpha = alpha;
+        it.dim = dim;
+    }
+    changed
+}
+
+/// Hand DWM each thumbnail's rect (overlay coordinates, `origin` = the
+/// overlay's screen top-left) and opacity, only where they changed since the
+/// last frame. No source rect: DWM scales the whole visible frame into the
+/// rect. A failed update (the source was destroyed) hides that item and the
+/// motion goes on. Returns (anything sent, anything retired).
+unsafe fn motion_present(items: &mut [LiveItem], origin: (i32, i32)) -> (bool, bool) {
+    let (mut sent, mut retired) = (false, false);
+    for it in items.iter_mut().filter(|it| it.thumb != 0) {
+        let r = rect_offset(it.at, -origin.0, -origin.1);
+        let opacity = it.opacity();
+        if it.sent == Some((r, opacity)) {
+            continue;
+        }
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+            rcDestination: r,
+            rcSource: RECT::default(),
+            opacity,
+            fVisible: BOOL(1),
+            fSourceClientAreaOnly: BOOL(0),
+        };
+        if DwmUpdateThumbnailProperties(it.thumb, &props).is_ok() {
+            it.sent = Some((r, opacity));
+            sent = true;
+        } else {
+            it.retire();
+            retired = true;
+        }
+    }
+    (sent, retired)
+}
+
+/// A re-aim for the motion `generation` runs, if the manager queued one. A
+/// stale one (another generation, whose motion is over) is taken and
+/// dropped. A new-motion request is left alone (none can arrive while
+/// GLIDE_BUSY is set; the main loop would pick it up after this one).
+fn motion_take_retarget(generation: u64) -> Option<GlideReq> {
+    let req = {
+        let mut slot = GLIDE_REQ.lock().unwrap();
+        if !slot.as_ref().is_some_and(|r| r.retarget) {
+            return None;
+        }
+        slot.take()
+    };
+    // A stale one (and its snapshots) is dropped here, after the lock.
+    req.filter(|r| r.generation == generation)
+}
+
+/// Does re-aim item `n` take part in the running motion? One it already
+/// draws (`known`) always. A new one only if its path enters the overlay
+/// `area` (a re-aim lists every tile) and it can be drawn: a cold window
+/// (listed in `cold`) only with a snapshot, its surface being blank. One left
+/// out neither joins nor counts as a change, or every re-aim of a long strip
+/// would restart the segment.
+fn reaim_admits(
+    n: &MotionItem,
+    known: bool,
+    area: RECT,
+    cold: &[(isize, Option<ColdBmp>)],
+) -> bool {
+    let drawable = cold
+        .iter()
+        .find(|c| c.0 == n.hwnd)
+        .is_none_or(|c| c.1.is_some());
+    known || (drawable && rects_overlap(&motion_swept(n), &area))
+}
+
+/// Apply a re-aim: an item it no longer lists left the layout and drops out,
+/// a new one joins at its `from` (only if its path enters the overlay rect
+/// `area`: a re-aim lists every tile; and a cold one only with a snapshot in
+/// `cold`), and every other continues from where it is drawn now
+/// (retarget_item), off screen or not. Some(the new segment's start slope,
+/// reaim_slope of the running one's `slope`) when the segment restarts;
+/// None for the same layout again, which changes nothing.
+unsafe fn motion_reaim(
+    overlay: HWND,
+    area: RECT,
+    items: &mut Vec<LiveItem>,
+    next: &[MotionItem],
+    cold: &mut [(isize, Option<ColdBmp>)],
+    slope: f64,
+) -> Option<f64> {
+    let cur: Vec<MotionItem> = items
+        .iter()
+        .filter(|it| it.live())
+        .map(|it| it.seg)
+        .collect();
+    let known = |n: &MotionItem| cur.iter().any(|c| c.hwnd == n.hwnd);
+    let next: Vec<MotionItem> = next
+        .iter()
+        .filter(|n| reaim_admits(n, known(n), area, cold))
+        .map(|n| reaim_keep(&cur, n))
+        .collect();
+    if !reaim_changes(&cur, &next) {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    for it in items.iter_mut().filter(|it| it.live()) {
+        match next.iter().find(|n| n.hwnd == it.seg.hwnd) {
+            Some(n) => {
+                let seg = retarget_item(it.at, it.alpha, it.dim, n);
+                pairs.push((it.seg, seg));
+                it.seg = seg;
+            }
+            None => it.retire(), // closed, minimised or moved away
+        }
+    }
+    for n in next.iter().filter(|n| !known(n)) {
+        if let Some(l) = LiveItem::new(overlay, *n, cold) {
+            items.push(l);
+        }
+    }
+    Some(reaim_slope(slope, &pairs))
+}
+
+/// Composite one motion: wallpaper crop + drawn shadows (and cold windows'
+/// snapshots) as the overlay's backdrop, the items' live DWM thumbnails
+/// composited on top, re-aimed by retarget requests until its segment ends, a
+/// cancel or a drag. Owns and frees every thumbnail and GDI object it makes,
+/// and every snapshot handed to it; the wallpaper crop stays in `wpc`.
+unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
+    let mut probe = Probe::start("glide");
+    probe.note(format_args!("items={}", req.items.len()));
+    if let Some(q) = req.queued {
+        probe.note(format_args!("pickup={}us", q.elapsed().as_micros()));
+    }
+    // The overlay covers the work area (scrolling) or the damage box; the
+    // wallpaper crop is the whole work area's, read from the matching rect.
+    let area = req.area;
+    let w = area.right - area.left;
+    let h = area.bottom - area.top;
+    let (wp_x, wp_y) = (area.left - req.rect.left, area.top - req.rect.top);
+    probe.note(format_args!(
+        "area={w}x{h}@{wp_x},{wp_y} of {}x{}",
+        req.rect.right - req.rect.left,
+        req.rect.bottom - req.rect.top
+    ));
+    let generation = req.generation;
+    let cancelled = || {
+        GLIDE_GENERATION.load(Ordering::Acquire) != generation
+            || ANY_DRAG.load(Ordering::Relaxed)
+            || NATIVE_DRAG.load(Ordering::Relaxed) != 0
+    };
+    if w <= 0 || h <= 0 || req.items.is_empty() || cancelled() {
+        signal_glide_overlay_up();
+        return;
+    }
+    // Need the still wallpaper to fill vacated areas. It comes ready-made from
+    // the capture thread (never rendered here: see the wallpaper cache notes).
+    // With no current crop for this exact monitor + work area, degrade to an
+    // instant retile (no overlay): signal and bail, the manager places the
+    // real windows with no animation.
+    let wp = wpc.get(req.hmon, req.rect);
+    probe.mark("wallpaper");
+    if wp == 0 {
+        signal_glide_overlay_up();
+        probe.note(format_args!("no-wallpaper=instant"));
+        return;
+    }
+    let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+    // Click-through for short animations (see overlay_ex_style).
+    let overlay = CreateWindowExW(
+        req.ex_style,
+        SLIDE_CLASS,
+        w!(""),
+        WS_POPUP,
+        area.left,
+        area.top,
+        w,
+        h,
+        None,
+        None,
+        hinst,
+        None,
+    );
+    probe.mark("window");
+    let Ok(overlay) = overlay else {
+        signal_glide_overlay_up();
+        return;
+    };
+    if cancelled() || !overlay_make_visible(overlay, req.ex_style) {
+        let _ = DestroyWindow(overlay);
+        signal_glide_overlay_up();
+        return;
+    }
+
+    let odc = GetDC(overlay);
+    // Frame 0 is composed (wallpaper + shadows + cold snapshots), no longer a
+    // capture, so the
+    // back buffer exists before the signal. ponytail: a fresh w x h bitmap
+    // per motion; keep one across motions if `signal` in the probe shows it.
+    let backdc = CreateCompatibleDC(odc);
+    let back = CreateCompatibleBitmap(odc, w, h);
+    let wpdc = CreateCompatibleDC(odc); // wallpaper backdrop
+    let ob = SelectObject(backdc, HGDIOBJ(back.0));
+    let owp = SelectObject(wpdc, HGDIOBJ(wp as *mut c_void));
+    let shadow = Shadow::new(odc, dpi_px(GLIDE_SHADOW_PX, req.dpi));
+    // Cold snapshots are selected here one at a time, only while drawn.
+    let snapdc = CreateCompatibleDC(odc);
+    // Stacked as the screen is (thumbnails stack in registration order),
+    // read here, before the manager places anything.
+    let rank = z_ranks(&req.items);
+    motion_order(&mut req.items, &rank);
+    // Registered while the overlay is still hidden; frame 0's properties
+    // make them visible, and they appear with it.
+    let mut items: Vec<LiveItem> = req
+        .items
+        .iter()
+        .filter_map(|&it| LiveItem::new(overlay, it, &mut req.cold))
+        .collect();
+    let origin = (area.left, area.top);
+    // The backdrop for the items' current state: the still wallpaper, then
+    // per item in draw order its shadow and, for a cold window, its snapshot
+    // (so a cold window is always under every thumbnail). The thumbnails
+    // composite above it.
+    let compose = |items: &[LiveItem]| {
+        let _ = BitBlt(backdc, 0, 0, w, h, wpdc, wp_x, wp_y, SRCCOPY);
+        for it in items.iter().filter(|it| it.live() && it.opacity() > 0) {
+            let rc = rect_offset(it.at, -origin.0, -origin.1);
+            if let Some(s) = shadow.as_ref().filter(|_| it.seg.role != MotionRole::Bar) {
+                s.draw(backdc, rc, it.opacity(), w, h);
+            }
+            if let Some(c) = &it.snap {
+                cold_draw(backdc, snapdc, c, rc, it.opacity());
+            }
+        }
+    };
+    // No back buffer (GDI quota) would present garbage; no item (thumbnail
+    // or snapshot) means nothing to show. Either way the manager places
+    // instantly. Cancelled is the last check before anything reaches the
+    // screen (as run_transition's): a worker slower than the manager's 250 ms
+    // handshake must not show a stale frame 0 over windows already placed.
+    let shown = !back.is_invalid() && !items.is_empty() && !cancelled();
+    if shown {
+        // Frame 0: every item at its `from`, which is the screen. CRITICAL
+        // ORDER: show the overlay FIRST, THEN present: a blit to a
+        // still-hidden window's DC is clipped away and lost, leaving the
+        // overlay empty so the wallpaper flashes through (see the full note in
+        // run_transition). The thumbnails were set before the show. Show,
+        // present, settle, flush, then signal.
+        motion_step(&mut items, 0.0);
+        motion_present(&mut items, origin);
+        compose(&items);
+        let _ = ShowWindow(overlay, SW_SHOWNA);
+        let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
+        let _ = UpdateWindow(overlay);
+        let _ = DwmFlush();
+    }
+    signal_glide_overlay_up();
+    probe.mark("signal");
+
+    let dur = req.dur_ms.max(1) as f64;
+    // The reveal waits for the manager's placement (GLIDE_PLACED), at most
+    // this long past the segment's end: a slow synchronous placement must not
+    // be uncovered half done, a manager stuck on a hung app must not hold it.
+    let hold = std::time::Duration::from_millis(req.dur_ms.max(1) + GLIDE_HOLD_MS);
+    let mut start = Instant::now();
+    // The running segment's start slope: None = the first (motion_ease).
+    let mut v0: Option<f64> = None;
+    let mut reaims = 0u32;
+    let mut msg = MSG::default();
+    // An item dropped out after the last compose: its shadow must go.
+    let mut stale = false;
+    // compose+present time per composed frame (us), probes only.
+    let mut frame_us: Vec<u32> = Vec::new();
+    loop {
+        if !shown {
+            break; // nothing on screen: straight to the teardown
+        }
+        while PeekMessageW(&mut msg, overlay, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let mut dirty = std::mem::take(&mut stale);
+        // Snapshots the re-aim does not use are freed with `next`, here.
+        if let Some(mut next) = motion_take_retarget(generation) {
+            let t = start.elapsed().as_secs_f64() * 1000.0 / dur;
+            // Position and slope at the same t: step to now first, so the
+            // new segment neither starts a frame back nor repeats a frame.
+            dirty |= motion_step(&mut items, motion_ease(t, v0));
+            let slope = motion_slope(t, v0);
+            if let Some(v) = motion_reaim(
+                overlay,
+                area,
+                &mut items,
+                &next.items,
+                &mut next.cold,
+                slope,
+            ) {
+                start = Instant::now();
+                v0 = Some(v);
+                reaims += 1;
+                dirty = true;
+            }
+        }
+        if cancelled() {
+            // The windows are placed under the overlay already; reveal now.
+            break;
+        }
+        let t = start.elapsed().as_secs_f64() * 1000.0 / dur;
+        let tf = probe.on().then(Instant::now);
+        dirty |= motion_step(&mut items, motion_ease(t, v0));
+        // An unchanged picture (frame 0 again, Static-only items, a settled
+        // tail) is not composed and blitted again.
+        if dirty {
+            compose(&items);
+            let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
+        }
+        let (sent, retired) = motion_present(&mut items, origin);
+        stale = retired;
+        if let Some(tf) = tf.filter(|_| dirty) {
+            if frame_us.is_empty() {
+                probe.mark("first_frame");
+            }
+            frame_us.push(tf.elapsed().as_micros() as u32);
+        }
+        if t >= 1.0
+            && (GLIDE_PLACED.load(Ordering::Acquire) == generation || start.elapsed() >= hold)
+        {
+            break;
+        }
+        // Pace presentation with DWM instead of an unrelated 120 Hz timer;
+        // with nothing new to present, a short sleep (DwmFlush need not wait
+        // when nothing is pending).
+        if !(dirty || sent) || DwmFlush().is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+
+    SelectObject(backdc, ob);
+    SelectObject(wpdc, owp); // deselected: the crop goes back to `wpc` for reuse
+    let _ = GdiFlush(); // Finish bitmap reads before freeing or reusing them.
+    let _ = DeleteObject(HGDIOBJ(back.0));
+    let _ = DeleteDC(backdc);
+    let _ = DeleteDC(wpdc);
+    let _ = DeleteDC(snapdc); // holds no snapshot between draws
+    if let Some(s) = shadow {
+        s.free();
+    }
+    ReleaseDC(overlay, odc);
+    if shown {
+        // Sync teardown to the next DWM frame so the real (already-placed)
+        // windows are composited before the overlay disappears. Hide before
+        // unregistering: the hide takes the backdrop and every thumbnail away
+        // in one composition, where unregistering first could show a frame of
+        // bare wallpaper.
+        let _ = DwmFlush();
+        let _ = ShowWindow(overlay, SW_HIDE);
+    }
+    // Snapshots go here too (after the GdiFlush above); any the motion did
+    // not use are freed with `req.cold` when this returns.
+    for it in &mut items {
+        it.retire();
+    }
+    let _ = DestroyWindow(overlay);
+    probe.mark("teardown");
+    let (p50, max) = p50_max(&mut frame_us);
+    probe.note(format_args!(
+        "frames={} frame_p50={p50}us frame_max={max}us reaims={reaims}",
+        frame_us.len()
+    ));
+}
+
+// =========================================================================
+// Cold-window snapshots: what a motion draws for a window whose DWM surface
+// is blank.
+//
+// A window shown or created at a park spot, or minimised, has a blank DWM
+// surface until it is on screen again (plan/animations.md, measured), so its
+// thumbnail would slide in white. The manager tracks which tiles are warm
+// (WARM). After every command it queues a request here for each cold tile
+// parked near the view of an active scrolling workspace (cold_request), and
+// the cold worker PrintWindows it into a bitmap of its visible frame. A
+// motion TAKES the snapshot out of the cache into its request (single-owner
+// hand-off, the Bmp type); the glide worker draws it in the backdrop instead
+// of registering a thumbnail, then frees it. No snapshot (not shot yet,
+// failed, hung app) = the item is left out and appears at the reveal; a blank
+// thumbnail is never shown.
+//   * Only `cold_worker` PrintWindows an app window (the wallpaper capture
+//     thread prints Explorer's wallpaper window, nothing else). PrintWindow
+//     is synchronous with the target app and a hung one blocks the caller:
+//     never the manager, a compositor or a hook. A print that never returns
+//     stalls only this thread; motions then leave cold windows out.
+//   * COLD is never held across a GDI or window call; bitmaps are dropped
+//     (DeleteObject) after the lock is released. Deselect + GdiFlush on the
+//     worker before a snapshot enters the cache.
+//   * Evicted on untrack (sync_managed), when the window turns warm, is
+//     hidden or minimised (WARM), and on anything that invalidates window
+//     images: display or work-area change, reload, a layout change away from
+//     scrolling (cold_clear).
+// =========================================================================
+
+/// A cold window's snapshot: its visible frame (what a thumbnail would show),
+/// `w` x `h` px, as PrintWindow rendered it.
+struct ColdBmp {
+    bmp: Bmp,
+    w: i32,
+    h: i32,
+}
+
+/// Requests and snapshots. `want` is in request order; the worker shoots its
+/// first and leaves it there until stored, so nothing is queued twice. A
+/// stored None = the shot failed (hung, gone, GDI): not retried until the
+/// entry is evicted. `epoch` counts clears, so a shot taken before one is
+/// never stored after it (even when the window was asked for again).
+#[derive(Default)]
+struct ColdCache {
+    want: Vec<isize>,
+    snaps: Vec<(isize, Option<ColdBmp>)>, // oldest first, at most COLD_MAX
+    epoch: u32,
+}
+
+/// Snapshots kept at most, oldest dropped first. Requests only cover tiles
+/// parked within a view width of the view (cold_wanted), so a strip seldom
+/// needs more; each is a DDB of a visible frame (~16 MB for a half-width
+/// column at 4K).
+const COLD_MAX: usize = 16;
+
+/// While an animation runs the cold worker waits in steps of this: like the
+/// wallpaper render, a print never loads DWM and an app mid-animation.
+const COLD_BUSY_POLL_MS: u64 = 25;
+
+static COLD: Mutex<ColdCache> = Mutex::new(ColdCache {
+    want: Vec::new(),
+    snaps: Vec::new(),
+    epoch: 0,
+});
+static COLD_CV: Condvar = Condvar::new();
+
+impl ColdCache {
+    /// Queue `h` unless it is queued or stored already. True when queued.
+    fn request(&mut self, h: isize) -> bool {
+        if self.want.contains(&h) || self.snaps.iter().any(|s| s.0 == h) {
+            return false;
+        }
+        self.want.push(h);
+        true
+    }
+
+    /// Store the worker's shot of `h`, taken in `epoch`, if it is still
+    /// wanted (an eviction meanwhile cancelled it) and no clear came between
+    /// (a fresh request then stays queued). Returns what leaves the cache,
+    /// for the caller to drop after the lock: an entry replaced or pushed out
+    /// by COLD_MAX, or the unwanted shot itself.
+    fn store(&mut self, h: isize, epoch: u32, shot: Option<ColdBmp>) -> Vec<ColdBmp> {
+        if epoch != self.epoch || !self.want.contains(&h) {
+            return shot.into_iter().collect();
+        }
+        let mut dead = self.forget(h);
+        self.snaps.push((h, shot));
+        while self.snaps.len() > COLD_MAX {
+            dead.extend(self.snaps.remove(0).1);
+        }
+        dead
+    }
+
+    /// Hand `h`'s snapshot over; it leaves the cache. A failed entry stays,
+    /// so the window is not shot again.
+    fn take(&mut self, h: isize) -> Option<ColdBmp> {
+        let i = self.snaps.iter().position(|s| s.0 == h && s.1.is_some())?;
+        self.snaps.remove(i).1
+    }
+
+    /// Make the wanted set `cands` (nearest first; past COLD_MAX ignored):
+    /// requests and entries of anything else go, then each candidate neither
+    /// queued nor stored is queued. The cache so never overflows, and store
+    /// never pushes out a snapshot the next command would ask for again (a
+    /// print per command, forever, with more cold tiles than COLD_MAX).
+    /// Returns (anything queued, the snapshots that left, to drop after the
+    /// lock).
+    fn want_only(&mut self, cands: &[isize]) -> (bool, Vec<ColdBmp>) {
+        let cands = &cands[..cands.len().min(COLD_MAX)];
+        let dead = self.retain(|h| cands.contains(&h));
+        let mut queued = false;
+        for &h in cands {
+            queued |= self.request(h);
+        }
+        (queued, dead)
+    }
+
+    /// Empty the cache into the returned one (to drop after the lock) and
+    /// start a new epoch.
+    fn clear(&mut self) -> ColdCache {
+        let epoch = self.epoch.wrapping_add(1);
+        std::mem::replace(
+            self,
+            ColdCache {
+                epoch,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Drop `h`'s request and entry; returns its snapshot to drop after the
+    /// lock.
+    fn forget(&mut self, h: isize) -> Vec<ColdBmp> {
+        self.retain(|w| w != h)
+    }
+
+    /// Keep only the windows `keep` accepts (requests and entries); returns
+    /// the dropped snapshots, to drop after the lock.
+    fn retain(&mut self, keep: impl Fn(isize) -> bool) -> Vec<ColdBmp> {
+        self.want.retain(|&w| keep(w));
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.snaps)
+            .into_iter()
+            .partition(|s| keep(s.0));
+        self.snaps = kept;
+        gone.into_iter().filter_map(|s| s.1).collect()
+    }
+}
+
+/// Drop `h`'s request and snapshot (it turned warm, was hidden or minimised).
+fn cold_evict(h: isize) {
+    let dead = COLD.lock().unwrap().forget(h);
+    drop(dead); // freed after the lock is released
+}
+
+/// Take the snapshots of the windows in `cold` out of the cache for a motion
+/// request; None for one the cache has no snapshot of.
+fn cold_take(cold: &[isize]) -> Vec<(isize, Option<ColdBmp>)> {
+    let mut c = COLD.lock().unwrap();
+    cold.iter().map(|&h| (h, c.take(h))).collect()
+}
+
+/// Drop every request and snapshot: window images are not valid any more
+/// (display, work-area or layout change, reload). A shot in flight is
+/// discarded when it comes back (ColdCache::epoch), even if the window was
+/// asked for again; the next command's cold_request asks again for whatever
+/// is still cold.
+fn cold_clear() {
+    let old = COLD.lock().unwrap().clear();
+    drop(old); // freed after the lock is released
+}
+
+/// Is a cold tile worth a snapshot? Only when it is parked (`sent`, the rect
+/// last sent to it, lies on none of the monitors `fulls`) with its layout
+/// slot within one view of the work area `wa`, beside it or (a vertical
+/// strip's rows) above or below: the columns a scroll brings in next, and
+/// the inactive tabs of a column in view. A farther one would cost a print
+/// for a jump that seldom comes, and appears at the reveal.
+fn cold_wanted(sent: RECT, slot: RECT, wa: RECT, fulls: &[RECT]) -> bool {
+    let (vw, vh) = (wa.right - wa.left, wa.bottom - wa.top);
+    let near = RECT {
+        left: wa.left - vw,
+        top: wa.top - vh,
+        right: wa.right + vw,
+        bottom: wa.bottom + vh,
+    };
+    !fulls.iter().any(|f| rects_overlap(&sent, f)) && rects_overlap(&slot, &near)
+}
+
+/// After every command: queue a snapshot of each cold tile worth one
+/// (cold_wanted) on the active workspace of every scrolling monitor, so the
+/// next motion that scrolls it in has something to draw. That covers a
+/// switch showing a strip (its windows were hidden, so cold) and a tile that
+/// turns cold while parked, and re-asks for one a motion used up while its
+/// tile stayed parked. The COLD_MAX nearest the view win (want_only), and
+/// whatever is no longer a candidate leaves the cache. One condvar poke
+/// however many are queued.
+unsafe fn cold_request(mgr: &Manager) {
+    if !mgr.tiling || !glide_enabled(&mgr.cfg) {
+        return;
+    }
+    let scrolling: Vec<usize> = (0..mgr.monitors.len())
+        .filter(|&mi| config::is_strip(mgr.active_layout(mi)))
+        .collect();
+    if scrolling.is_empty() {
+        // A switch onto a workspace of another layout (#28) can leave no
+        // strip on screen: drop the left strip's shots, as the prune below
+        // would, or they would come back stale when it is shown again.
+        cold_clear();
+        return;
+    }
+    let fulls: Vec<RECT> = mgr.monitors.iter().map(|m| m.full).collect();
+    // (window, how far its slot lies outside its view: 0 = an inactive tab)
+    let mut cands: Vec<(isize, i32)> = Vec::new();
+    {
+        // Manager-only maps; no Win32 call while they are held.
+        let warm = WARM.lock().unwrap();
+        let slots = LAST_SLOT.lock().unwrap();
+        let sent = LAST_SENT.lock().unwrap();
+        let (Some(slots), Some(sent)) = (slots.as_ref(), sent.as_ref()) else {
+            return;
+        };
+        for m in scrolling.iter().map(|&mi| &mgr.monitors[mi]) {
+            let Some(ws) = m.workspaces.get(m.active) else {
+                continue;
+            };
+            for &h in ws.windows.iter().filter(|h| !ws.floating.contains(h)) {
+                if warm.as_ref().is_some_and(|w| w.contains(&h)) {
+                    continue;
+                }
+                if let (Some(&r), Some(&s)) = (sent.get(&h), slots.get(&h)) {
+                    if cold_wanted(r, s, m.work_area, &fulls) {
+                        let wa = m.work_area;
+                        let d = (wa.left - s.right)
+                            .max(s.left - wa.right)
+                            .max(wa.top - s.bottom)
+                            .max(s.top - wa.bottom);
+                        cands.push((h, d.max(0)));
+                    }
+                }
+            }
+        }
+    }
+    // A minimised tile is out of the strip; it is asked for when it is back.
+    cands.retain(|&(h, _)| {
+        let w = hwnd_from(h);
+        IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool()
+    });
+    cands.sort_by_key(|c| c.1);
+    let cands: Vec<isize> = cands.into_iter().map(|c| c.0).collect();
+    let (queued, dead) = COLD.lock().unwrap().want_only(&cands);
+    drop(dead); // freed after the lock is released
+    if queued {
+        COLD_CV.notify_one();
+    }
+}
+
+/// PrintWindow `h` (PW_RENDERFULLCONTENT renders a parked window's content
+/// although its DWM surface is blank: measured) and crop it to its visible
+/// frame. None for a window that is gone, hidden, minimised or hung, and on
+/// a GDI failure. Cold worker only (see the section notes).
+unsafe fn cold_shoot(h: isize) -> Option<ColdBmp> {
+    let hwnd = hwnd_from(h);
+    if !IsWindow(hwnd).as_bool()
+        || !IsWindowVisible(hwnd).as_bool()
+        || IsIconic(hwnd).as_bool()
+        || IsHungAppWindow(hwnd).as_bool()
+    {
+        return None;
+    }
+    let frame = frame_bounds(hwnd)?;
+    let mut wr = RECT::default();
+    GetWindowRect(hwnd, &mut wr).ok()?;
+    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+    let (fw, fh) = (frame.right - frame.left, frame.bottom - frame.top);
+    if ww <= 0 || wh <= 0 || fw <= 0 || fh <= 0 {
+        return None;
+    }
+    let screen = GetDC(None);
+    if screen.0.is_null() {
+        return None;
+    }
+    // PrintWindow draws the whole window rect (invisible borders included)
+    // at the DC origin; the frame is cut out of that.
+    let full_dc = CreateCompatibleDC(screen);
+    let crop_dc = CreateCompatibleDC(screen);
+    let full = CreateCompatibleBitmap(screen, ww, wh);
+    let crop = CreateCompatibleBitmap(screen, fw, fh);
+    let mut ok = !full.is_invalid() && !crop.is_invalid();
+    if ok {
+        let of = SelectObject(full_dc, HGDIOBJ(full.0));
+        let oc = SelectObject(crop_dc, HGDIOBJ(crop.0));
+        ok = PrintWindow(hwnd, full_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+            && BitBlt(
+                crop_dc,
+                0,
+                0,
+                fw,
+                fh,
+                full_dc,
+                frame.left - wr.left,
+                frame.top - wr.top,
+                SRCCOPY,
+            )
+            .is_ok();
+        SelectObject(crop_dc, oc);
+        SelectObject(full_dc, of);
+    }
+    let _ = DeleteDC(crop_dc);
+    let _ = DeleteDC(full_dc);
+    let _ = ReleaseDC(None, screen);
+    if !full.is_invalid() {
+        let _ = DeleteObject(HGDIOBJ(full.0));
+    }
+    // Deselected above; the glide worker selects the crop next.
+    let _ = GdiFlush();
+    let bmp = Bmp::new(crop.0 as isize)?;
+    // Built either way so a failed crop is freed (dropped) here.
+    let shot = ColdBmp { bmp, w: fw, h: fh };
+    ok.then_some(shot)
+}
+
+/// Draw snapshot `c` scaled into `rc` (overlay coordinates; it morphs with
+/// its item like a thumbnail) into `dst` at opacity `alpha`. `via` is a
+/// scratch DC it is selected into for this draw only.
+unsafe fn cold_draw(dst: HDC, via: HDC, c: &ColdBmp, rc: RECT, alpha: u8) {
+    let old = SelectObject(via, HGDIOBJ(c.bmp.raw() as *mut c_void));
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    if alpha == 255 && (w, h) == (c.w, c.h) {
+        let _ = BitBlt(dst, rc.left, rc.top, w, h, via, 0, 0, SRCCOPY);
+    } else {
+        // Constant alpha only (AlphaFormat 0): a DDB has no per-pixel alpha.
+        // ponytail: AlphaBlend scales COLORONCOLOR (nearest pixel); a cold
+        // item that also resizes looks blocky mid-motion. StretchBlt with
+        // HALFTONE at 255 if that shows.
+        // ponytail: a DIMMED cold item (unfocused_opacity < 1) takes this CPU
+        // blend on every composed frame, about 5x a BitBlt (measured on the
+        // 4K box: 1900x2060 BitBlt 1.7-2.3 ms, AlphaBlend at 204 8.3-12.2 ms,
+        // scaled 15.6 ms), so one dimmed cold column can take a 160 Hz frame
+        // to 11-17 ms. If frame_p50 with cold=k/k shows it at 4K: present the
+        // snapshot through DWM like a warm item (UpdateLayeredWindow it once
+        // into a per-motion proxy popup, thumbnail that; DWM_TNP_OPACITY and
+        // rcDestination then dim and scale it for ~45 us).
+        let blend = BLENDFUNCTION {
+            BlendOp: 0,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: 0,
+        };
+        let _ = AlphaBlend(dst, rc.left, rc.top, w, h, via, 0, 0, c.w, c.h, blend);
+    }
+    SelectObject(via, old);
+}
+
+/// The cold-snapshot thread: the only caller of PrintWindow on app windows
+/// (cold_shoot). Normal priority; idle on COLD_CV until cold_request queues.
+fn cold_worker() {
+    loop {
+        {
+            let mut c = COLD.lock().unwrap();
+            while c.want.is_empty() {
+                c = COLD_CV.wait(c).unwrap();
+            }
+        }
+        while GLIDE_BUSY.load(Ordering::Relaxed) || SLIDE_BUSY.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(COLD_BUSY_POLL_MS));
+        }
+        // Read after the wait: an eviction meanwhile may have cancelled it.
+        let (h, epoch) = {
+            let c = COLD.lock().unwrap();
+            let Some(&h) = c.want.first() else {
+                continue;
+            };
+            (h, c.epoch)
+        };
+        let t = Instant::now();
+        let shot = unsafe { cold_shoot(h) };
+        log_debug!(
+            "cold snapshot {h:#x}: {} in {} ms",
+            shot.as_ref()
+                .map_or("failed".to_string(), |s| format!("{}x{}", s.w, s.h)),
+            t.elapsed().as_millis()
+        );
+        let dead = COLD.lock().unwrap().store(h, epoch, shot);
+        drop(dead); // freed after the lock is released
+    }
+}
+
+/// Transition thread: owns the slide overlay and pumps its own message loop, so
+/// the overlay is a well-behaved window (never the "not responding" ghost a
+/// pump-less window becomes). Blocks on the condvar when idle.
+fn transition_worker() {
+    raise_current_thread(ThreadRole::Compositor);
+    let mut wp = WpCache::new(WP_SLIDE);
+    loop {
+        let req = {
+            let mut slot = SLIDE_REQ.lock().unwrap();
+            loop {
+                if let Some(r) = slot.take() {
+                    break r;
+                }
+                slot = SLIDE_CV.wait(slot).unwrap();
+            }
+        };
+        // Release: the manager reads BUSY then HMON on another thread, so a
+        // BUSY=true it sees must carry this HMON (Relaxed gave no such order).
+        SLIDE_HMON.store(req.hmon, Ordering::Relaxed);
+        SLIDE_BUSY.store(true, Ordering::Release);
+        unsafe { run_transition(req, &mut wp) };
+        SLIDE_BUSY.store(false, Ordering::Release);
+        wp_ttl_hint();
+    }
+}
+
+/// How long the switch overlay holds the outgoing frame on a FIRST visit (no
+/// cached incoming snapshot) before revealing — long enough for the destination's
+/// first paint to land underneath, short enough to read as instant. Without this
+/// hold a freshly-shown window (whose DWM surface was discarded by SW_HIDE) would
+/// flash its background through before it repaints.
+const COVER_HOLD_MS: u64 = 48;
+
+/// Render one push: a FIXED, monitor-bounded topmost overlay whose surface is a
+/// two-image filmstrip — the frozen OUTGOING workspace and the frozen INCOMING
+/// workspace, side by side — scrolled together so the old slides off one edge as
+/// the new slides in from the other. The overlay never moves, so it cannot bleed
+/// onto an adjacent monitor; everything is GDI blits the eye sees as one motion.
+/// Both snapshots are screen BitBlts (gaps/dimming baked in) so the reveal at the
+/// end is pixel-identical to the real windows already placed underneath. The
+/// worker frees the incoming bitmap and hands the outgoing one back to the
+/// manager (SnapHome). When `in_bmp` is None (first visit to the destination,
+/// no cached snapshot) the overlay instead HOLDS the outgoing frame for
+/// `COVER_HOLD_MS` to cover the switch + first paint, then reveals. The
+/// wallpaper crop, when one is used, stays owned by `wpc`.
+unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
+    let mut probe = Probe::start("slide");
+    probe.note(format_args!("first_visit={}", req.in_bmp.is_none()));
+    if let Some(q) = req.queued {
+        probe.note(format_args!("pickup={}us", q.elapsed().as_micros()));
+    }
+    let full = req.rect;
+    let w = full.right - full.left;
+    let h = full.bottom - full.top;
+    let k = req.gen;
+    // From here on, every return hands `out` back; `req.in_bmp` drops with
+    // `req`. Both are deselected on every path before that.
+    let home = SnapHome(Some(SnapReturn {
+        key: (req.hmon, req.old_ws),
+        gen: k,
+        snap: Snap {
+            bmp: req.out_bmp,
+            rects: req.out_rects,
+            w,
+            h,
+        },
+    }));
+    let out_raw = home.raw();
+    let out_rects = home.rects();
+    let in_raw = req.in_bmp.as_ref().map_or(0, Bmp::raw);
+    if w <= 0 || h <= 0 {
+        signal_slide_overlay_up(k, false); // unblock the manager (no overlay this time)
+        return;
+    }
+    // Picked up after the manager gave up on it (handshake timeout): that
+    // switch is long done, uncovered. Nothing to show.
+    if !slide_gen_live(
+        k,
+        SLIDE_GEN.load(Ordering::SeqCst),
+        SLIDE_ABORT.load(Ordering::SeqCst),
+    ) {
+        probe.note(format_args!("stale=dropped"));
+        return;
+    }
+    // No incoming image == first visit to the destination workspace (no cached
+    // snapshot). We still raise the overlay and HOLD the outgoing frame so the real
+    // switch + the destination's first paint happen underneath it, hidden, then
+    // reveal — killing the "background flashes through the windows" pop a
+    // freshly-shown (surface-discarded) window makes before it repaints.
+    let have_incoming = in_raw != 0;
+    // The still wallpaper backdrop, only when a frame will read it: moving
+    // slide frames. A first visit holds frame 0 and fade blends whole
+    // captures, so neither touches it. It comes ready-made from the capture
+    // thread, never rendered here: this used to be a PrintWindow right here,
+    // squarely on the manager's critical path, since the manager waits for our
+    // signal before it switches. Stale or missing = the flat filmstrip (wp == 0).
+    let wants_wp = slide_wants_wallpaper(req.mode, have_incoming);
+    let wp = if wants_wp { wpc.get(req.hmon, full) } else { 0 };
+    probe.mark("wallpaper");
+    if wants_wp && wp == 0 {
+        probe.note(format_args!("no-wallpaper=flat"));
+    }
+    let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+    // Click-through for short animations (see overlay_ex_style).
+    let overlay = CreateWindowExW(
+        req.ex_style,
+        SLIDE_CLASS,
+        w!(""),
+        WS_POPUP,
+        full.left,
+        full.top,
+        w,
+        h,
+        None,
+        None,
+        hinst,
+        None,
+    );
+    probe.mark("window");
+    let Ok(overlay) = overlay else {
+        signal_slide_overlay_up(k, false);
+        return;
+    };
+    if !overlay_make_visible(overlay, req.ex_style) {
+        let _ = DestroyWindow(overlay);
+        signal_slide_overlay_up(k, false);
+        return;
+    }
+
+    // Before the signal, only what frame 0 needs: the window DC and the
+    // outgoing capture (plus the incoming one, selected here so no GDI setup is
+    // left between the signal and the first moving frame's inputs).
+    let odc = GetDC(overlay);
+    let outdc = CreateCompatibleDC(odc);
+    let oo = SelectObject(outdc, HGDIOBJ(out_raw as *mut c_void));
+    let (indc, oi) = if have_incoming {
+        let dc = CreateCompatibleDC(odc);
+        (dc, SelectObject(dc, HGDIOBJ(in_raw as *mut c_void)))
+    } else {
+        (HDC::default(), HGDIOBJ::default())
+    };
+
+    // Frame 0. CRITICAL: it must be pixel-identical to what's already on
+    // screen, or the instant the overlay is raised it pops (the "flash before
+    // the slide"). `compose(0)` rebuilds the frame from the PrintWindow
+    // wallpaper capture + window rects; if that wallpaper differs even slightly
+    // from the live DWM-composited desktop (acrylic/transparency, sub-pixel
+    // crop), the gaps flash on raise. So frame 0 is the EXACT live screen
+    // capture (`out_bmp`, grabbed by `capture_monitor` a moment ago), presented
+    // straight from outdc to the window: a guaranteed match, and one full-frame
+    // blit before the signal instead of two (there is no back-buffer hop; the
+    // back buffer does not exist yet). The wallpaper-composited path only
+    // kicks in once the windows actually start moving (off != 0), where a
+    // sub-pixel gap diff is invisible under motion.
+    //
+    // CRITICAL ORDER — show the overlay FIRST, then present frame 0 to its DC.
+    // Blitting to the window DC while the overlay is still HIDDEN is clipped to its
+    // (empty) visible region and silently lost; the overlay then comes up empty and
+    // DWM shows the wallpaper underneath until the animation loop's first frame
+    // lands a few ms later. That is exactly the "windows flash hidden (wallpaper),
+    // then reappear and slide" the user reported. Showing first makes the present
+    // land on the now-visible window; `UpdateWindow` settles any pending paint onto
+    // our pixels (erase is suppressed in `slide_wndproc`); `DwmFlush` blocks until
+    // frame 0 is genuinely on the glass. Only THEN signal the manager to do the
+    // real switch underneath the (now actually covering) overlay.
+    //
+    // Last check before anything reaches the screen: if the manager gave up
+    // on this request meanwhile, or a newer one exists, the switch it was for
+    // already happened uncovered, and showing frame 0 now would paint the
+    // pre-switch screen over it. Never shown, so no DwmFlush is needed.
+    if !slide_gen_live(
+        k,
+        SLIDE_GEN.load(Ordering::SeqCst),
+        SLIDE_ABORT.load(Ordering::SeqCst),
+    ) {
+        SelectObject(outdc, oo);
+        let _ = DeleteDC(outdc);
+        if have_incoming {
+            SelectObject(indc, oi);
+            let _ = DeleteDC(indc);
+        }
+        ReleaseDC(overlay, odc);
+        let _ = DestroyWindow(overlay);
+        signal_slide_overlay_up(k, false);
+        probe.note(format_args!("stale=never-shown"));
+        return;
+    }
+    let _ = ShowWindow(overlay, SW_SHOWNA);
+    let _ = BitBlt(odc, 0, 0, w, h, outdc, 0, 0, SRCCOPY);
+    let _ = UpdateWindow(overlay);
+    let _ = DwmFlush();
+    signal_slide_overlay_up(k, true);
+    probe.mark("signal");
+    // The handshake lock orders this read after a timeout's abort mark: true
+    // means the manager stopped waiting before our signal and switched
+    // uncovered, so frame 0 is already stale. Take it straight down.
+    let aborted = SLIDE_ABORT.load(Ordering::SeqCst) == k;
+    let _glass = GlassGuard(k);
+    if aborted {
+        probe.note(format_args!("late=torn-down"));
+    } else {
+        let anim_ms = if have_incoming {
+            req.dur_ms
+        } else {
+            COVER_HOLD_MS
+        };
+        glass_on(k, req.hmon, now_ms() + anim_ms);
+    }
+    // The animation clock starts at the signal, before the fade's top overlay
+    // is set up: that setup ends in a DwmFlush (~1 frame, measured 17 ms on
+    // the bench desktop) and would otherwise be added to every fade's end.
+    let start = Instant::now();
+    // Fade: the incoming image on a second, layered overlay above this one,
+    // and DWM does the blend (ANIM-9). None = the GDI AlphaBlend loop below.
+    let fade_top = if req.mode == WsAnim::Fade && have_incoming && !aborted {
+        fade_overlay_up(full, req.ex_style, hinst, indc)
+    } else {
+        None
+    };
+    if fade_top.is_some() {
+        probe.mark("fade_top");
+    }
+
+    // One reused back buffer + wallpaper DC, created only now: nothing before
+    // the signal reads them, and allocating (and first-touching) a fresh w x h
+    // bitmap there was manager wait time. Its initial contents are never shown:
+    // every compose fills it completely (the wallpaper path starts with a full
+    // blit, the flat filmstrip's two blits cover [0, w) for any off in
+    // [target, 0], fade starts with a full blit), and the first-visit hold never
+    // reads it. If a retarget mid-slide is ever added, seed it from outdc here.
+    let backdc = CreateCompatibleDC(odc);
+    let back = CreateCompatibleBitmap(odc, w, h);
+    let wpdc = CreateCompatibleDC(odc);
+    let ob = SelectObject(backdc, HGDIOBJ(back.0));
+    let owp = if wp != 0 {
+        Some(SelectObject(wpdc, HGDIOBJ(wp as *mut c_void)))
+    } else {
+        None
+    };
+
+    // Compose one frame into the back buffer at horizontal offset `off`. With a
+    // wallpaper backdrop, the still wallpaper is laid down first and only the
+    // window rects are blitted on top (sliding), so the gaps stay put. Without
+    // one (capture failed) it falls back to a flat full-frame filmstrip.
+    let compose = |off: i32| {
+        if wp != 0 {
+            let _ = BitBlt(backdc, 0, 0, w, h, wpdc, 0, 0, SRCCOPY);
+            for r in out_rects {
+                let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+                let _ = BitBlt(
+                    backdc,
+                    r.left + off,
+                    r.top,
+                    rw,
+                    rh,
+                    outdc,
+                    r.left,
+                    r.top,
+                    SRCCOPY,
+                );
+            }
+            for r in &req.in_rects {
+                let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+                let _ = BitBlt(
+                    backdc,
+                    r.left + off + req.dir * w,
+                    r.top,
+                    rw,
+                    rh,
+                    indc,
+                    r.left,
+                    r.top,
+                    SRCCOPY,
+                );
+            }
+        } else {
+            let _ = BitBlt(backdc, off, 0, w, h, outdc, 0, 0, SRCCOPY);
+            let _ = BitBlt(backdc, off + req.dir * w, 0, w, h, indc, 0, 0, SRCCOPY);
+        }
+    };
+
+    // The new ws came from the `dir` side, so the outgoing leaves the opposite
+    // way; the incoming sits in the adjacent filmstrip slot (off + dir*w) and is
+    // contiguous with it (no seam).
+    let target = -req.dir * w;
+    let dur = req.dur_ms.max(1) as f64;
+    // Timer pacing for iterations that present nothing (see the loop's end).
+    let frame_dur = std::time::Duration::from_micros(8_333);
+    let mut next = start;
+    let mut msg = MSG::default();
+    // Whole-frame constant-alpha blend descriptor, reused for the fade mode.
+    // BlendOp 0 == AC_SRC_OVER; AlphaFormat 0 == ignore per-pixel alpha (the
+    // captured DDBs have no alpha channel), so SourceConstantAlpha drives it.
+    let mut blend = BLENDFUNCTION {
+        BlendOp: 0,
+        BlendFlags: 0,
+        SourceConstantAlpha: 0,
+        AlphaFormat: 0,
+    };
+    // compose+present time per moving frame (us), probes only.
+    let mut frame_us: Vec<u32> = Vec::new();
+    let cover = std::time::Duration::from_millis(COVER_HOLD_MS);
+    let hold_cap = std::time::Duration::from_millis(HOLD_CAP_MS);
+    // The manager hold being honoured (its GLASS value), when this thread first
+    // saw it, and when the manager released it.
+    let mut hold_seen = 0u64;
+    let mut hold_at = start;
+    let mut released_at: Option<Instant> = None;
+    let mut holds = 0u32;
+    loop {
+        while PeekMessageW(&mut msg, overlay, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // A new frame reached the overlay this iteration.
+        let mut presented = false;
+        let g = if aborted {
+            0
+        } else {
+            GLASS.load(Ordering::SeqCst)
+        };
+        if g >> 16 != k {
+            // Never on the glass (late), or reset as stuck: reveal now.
+            break;
+        }
+        if g & GLASS_HOLDS != 0 {
+            // A switch is running under this overlay. Stop advancing (the frame
+            // on the glass stays), keep pumping, and reveal COVER_HOLD_MS after
+            // the manager releases it, which covers the incoming windows' first
+            // paint exactly like a first visit. A newer hold restarts the wait.
+            if g != hold_seen {
+                hold_seen = g;
+                hold_at = Instant::now();
+                released_at = None;
+                holds += 1;
+            }
+            if released_at.is_none() && glass_released(g, SLIDE_RELEASED.load(Ordering::SeqCst)) {
+                released_at = Some(Instant::now());
+            }
+            match released_at {
+                Some(t) if t.elapsed() >= cover => {
+                    if glass_leave(g) {
+                        break;
+                    }
+                    continue; // held again meanwhile
+                }
+                None if hold_at.elapsed() >= hold_cap => {
+                    log_info!("slide hold not released within {HOLD_CAP_MS} ms; revealing");
+                    break;
+                }
+                _ => {}
+            }
+        } else {
+            let done = if !have_incoming {
+                // First visit: hold frame 0 (already on screen) for the cover
+                // window, then the synced reveal. Deliberately NO recompose —
+                // blitting the (window-less) incoming would slide the outgoing
+                // off to bare wallpaper. We just wait while the switch + first
+                // paint land beneath.
+                start.elapsed() >= cover
+            } else if let Some(top) = fade_top {
+                // The whole frame is one attribute call: DWM blends the two
+                // overlays. The GDI crossfade below (now only the fallback) is
+                // a full-frame BitBlt + AlphaBlend + present per frame (~15 ms
+                // at 1080p, re-measured in review), so a 140 ms fade showed
+                // 7-9 frames and ended late. A hold simply stops calling this:
+                // the alpha freezes.
+                let el = start.elapsed().as_secs_f64() * 1000.0;
+                let tf = probe.on().then(Instant::now);
+                let _ =
+                    SetLayeredWindowAttributes(top, COLORREF(0), fade_alpha(el / dur), LWA_ALPHA);
+                presented = true;
+                if let Some(tf) = tf {
+                    if frame_us.is_empty() {
+                        probe.mark("first_frame");
+                    }
+                    frame_us.push(tf.elapsed().as_micros() as u32);
+                }
+                el >= dur
+            } else if back.is_invalid() {
+                // No back buffer (GDI quota): presenting it would show garbage.
+                // Frame 0 is on screen and the switch is done under it; reveal.
+                true
+            } else {
+                let el = start.elapsed().as_secs_f64() * 1000.0;
+                let t = (el / dur).min(1.0);
+                let tf = probe.on().then(Instant::now);
+                match req.mode {
+                    WsAnim::Fade => {
+                        // Fallback crossfade (no layered top overlay): whole
+                        // frames, outgoing underneath, incoming alpha ramped on
+                        // top. Both DDBs already bake in wallpaper + gaps, so
+                        // the still regions stay rock-steady and only the
+                        // windows fade.
+                        let _ = BitBlt(backdc, 0, 0, w, h, outdc, 0, 0, SRCCOPY);
+                        blend.SourceConstantAlpha = fade_alpha(t);
+                        let _ = AlphaBlend(backdc, 0, 0, w, h, indc, 0, 0, w, h, blend);
+                    }
+                    _ => {
+                        let off = (target as f64 * ease_in_out_cubic(t)).round() as i32;
+                        compose(off);
+                    }
+                }
+                let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
+                presented = true;
+                if let Some(tf) = tf {
+                    if frame_us.is_empty() {
+                        probe.mark("first_frame");
+                    }
+                    frame_us.push(tf.elapsed().as_micros() as u32);
+                }
+                el >= dur
+            };
+            if done {
+                // Off the glass BEFORE the teardown, so a switch arriving now
+                // takes a fresh overlay instead of holding one that is leaving.
+                if glass_leave(g) {
+                    break;
+                }
+                continue; // a hold landed first: honour it
+            }
+        }
+        // After a present, pace on DWM's composition clock, as the glide does.
+        // The fixed 8.333 ms timer this replaces beat against the display's
+        // refresh: presents landed unevenly (two in one vblank, none in the
+        // next), and at 60 Hz half of them never reached the glass. An
+        // iteration that presented nothing (a hold, a first visit's cover)
+        // keeps the timer: a DwmFlush with nothing new to compose may return
+        // at once, and this loop would spin. `next` only paces; the hold, cap
+        // and cover clocks all read Instant.
+        if presented && DwmFlush().is_ok() {
+            next = Instant::now();
+        } else {
+            next += frame_dur;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
+            }
+        }
+    }
+    glass_clear(k); // cap hit or reset: off the glass before the teardown too
+    if holds > 0 {
+        probe.note(format_args!("holds={holds}"));
+    }
+
+    SelectObject(backdc, ob);
+    SelectObject(outdc, oo);
+    if have_incoming {
+        SelectObject(indc, oi);
+        let _ = DeleteDC(indc);
+    }
+    if let Some(owp) = owp {
+        SelectObject(wpdc, owp); // deselected: the crop goes back to `wpc` for reuse
+    }
+    let _ = DeleteObject(HGDIOBJ(back.0));
+    let _ = DeleteDC(backdc);
+    let _ = DeleteDC(outdc);
+    let _ = DeleteDC(wpdc);
+    ReleaseDC(overlay, odc);
+    // Both deselected: `out` back to the manager now rather than after the
+    // DwmFlush, `in` freed (it was the destination's snapshot, re-created
+    // from the outgoing capture when that workspace is next left).
+    drop(home);
+    drop(req.in_bmp);
+    // Sync the reveal to a DWM composition pass. The real windows were placed
+    // (and styled) under the overlay long ago, but tearing the overlay down
+    // off-vblank can expose a frame before DWM has recomposited them — the
+    // "flash" where the snapshot vanishes a beat before the live window paints.
+    // Block until the next composed frame so the overlay's last (target-aligned)
+    // pixels and the live windows hand off on the same vblank: a clean reveal.
+    match fade_top {
+        // Fade: the bottom overlay (outgoing) goes first, under the top one,
+        // which is opaque at the end, so nothing changes on screen; then the
+        // same synced reveal of the top one. The other order would flash the
+        // old workspace for a frame. (After a capped or frozen hold the top
+        // one may be partly transparent: the live windows then show through
+        // it for that one frame, which sits between the frozen frame and
+        // the reveal.)
+        Some(top) => {
+            let _ = DestroyWindow(overlay);
+            let _ = DwmFlush();
+            let _ = DestroyWindow(top);
+        }
+        None => {
+            let _ = DwmFlush();
+            let _ = DestroyWindow(overlay);
+        }
+    }
+    probe.mark("teardown");
+    let (p50, max) = p50_max(&mut frame_us);
+    probe.note(format_args!(
+        "frames={} frame_p50={p50}us frame_max={max}us",
+        frame_us.len()
+    ));
+}
+
+/// Fade's top overlay (ANIM-9): the incoming snapshot on a second, layered
+/// popup at `full`, above the outgoing overlay, shown at alpha 0 (so the screen
+/// is still exactly the outgoing frame) and then painted. The fade then only
+/// sets its alpha each frame. Run after the signal, so the manager's wait does
+/// not grow. None on any failure, with nothing of it ever visible: the caller
+/// falls back to the GDI crossfade.
+unsafe fn fade_overlay_up(
+    full: RECT,
+    ex_style: WINDOW_EX_STYLE,
+    hinst: HINSTANCE,
+    indc: HDC,
+) -> Option<HWND> {
+    let (w, h) = (full.right - full.left, full.bottom - full.top);
+    // Layered whatever the click-through setting (the alpha is SLWA), and
+    // transparent to input exactly when the outgoing overlay is. Created
+    // last, so it sits above that one: the system puts a new window at the
+    // top of the z-order of its kind (both are topmost).
+    let top = CreateWindowExW(
+        ex_style | WS_EX_LAYERED,
+        SLIDE_CLASS,
+        w!(""),
+        WS_POPUP,
+        full.left,
+        full.top,
+        w,
+        h,
+        None,
+        None,
+        hinst,
+        None,
+    )
+    .ok()?;
+    // Alpha 0 BEFORE the first show: a layered window without attributes is
+    // not drawn at all, and any alpha above 0 would show an unpainted surface.
+    if SetLayeredWindowAttributes(top, COLORREF(0), 0, LWA_ALPHA).is_err() {
+        let _ = DestroyWindow(top);
+        return None;
+    }
+    let _ = ShowWindow(top, SW_SHOWNA);
+    // Paint only now that it is shown: a blit to a hidden window's DC is lost
+    // (the frame-0 trap in run_transition). Alpha 0 is still shown.
+    let dc = GetDC(top);
+    let painted = !dc.0.is_null() && BitBlt(dc, 0, 0, w, h, indc, 0, 0, SRCCOPY).is_ok();
+    if !dc.0.is_null() {
+        ReleaseDC(top, dc);
+    }
+    if !painted {
+        let _ = DestroyWindow(top);
+        return None;
+    }
+    let _ = UpdateWindow(top);
+    // Its pixels composed before any alpha above 0 can reveal them.
+    let _ = DwmFlush();
+    Some(top)
+}
+
+/// WndProc for the slide overlay: swallow background erase (the GDI blits own
+/// every pixel; letting DefWindowProc erase with the class brush would flash
+/// black before the first frame).
+unsafe extern "system" fn slide_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_CLOSE {
+        return close_to_marker(); // visible mid-slide; see close_to_marker
+    }
+    DefWindowProcW(h, msg, w, l)
+}
+
+/// The outgoing hide order: list order, except that the real OS foreground,
+/// when it is one of them, goes last. SW_HIDE on the foreground makes Windows
+/// activate a replacement, and in list order that could be another outgoing
+/// window, hidden next, and so on: a chain of cross-process activations and
+/// FOREGROUND events, each of which could bounce the switch back through
+/// Cmd::Focused. Last, every other outgoing window is already hidden, so none
+/// of them can be picked. Keyed on GetForegroundWindow, never ws.focused: the
+/// foreground may be on another monitor or be an owned dialog, and then list
+/// order is kept. No allocation.
+fn hide_order(outgoing: &[isize], fg: isize) -> impl Iterator<Item = isize> + '_ {
+    let last = (fg != 0 && outgoing.contains(&fg)).then_some(fg);
+    outgoing
+        .iter()
+        .copied()
+        .filter(move |&h| Some(h) != last)
+        .chain(last)
+}
+
+/// Instant workspace switch: hide the old set, reveal + tile the new. Used when
+/// the slide compositor is disabled or not applicable.
+unsafe fn switch_plain(mgr: &mut Manager, mi: usize, old: usize, n: usize) {
+    // Exit restore under way or done: the hide would undo it (see EXITING).
+    // The model keeps `old` active, which is what is on screen.
+    if EXITING.load(Ordering::Relaxed) {
+        return;
+    }
+    SUPPRESS.store(true, Ordering::Relaxed);
+    // Iterate by index (no Vec clone per switch): the manager owns `mgr` on this
+    // thread and ShowWindow touches no Astur state, so the borrow is safe to hold.
+    // Every hide is marked in HIDDEN_BY_US BEFORE the ShowWindow so the async
+    // EVENT_OBJECT_HIDE can never race the marker (see the static's comment).
+    {
+        let ws = &mgr.monitors[mi].workspaces[old].windows;
+        let fg = GetForegroundWindow().0 as isize;
+        for h in hide_order(ws, fg) {
+            mark_hidden_by_us(h);
+            let _ = ShowWindow(hwnd_from(h), SW_HIDE);
+        }
+    }
+    mgr.monitors[mi].active = n;
+    {
+        let ws = &mgr.monitors[mi].workspaces[n].windows;
+        for &h in ws.iter() {
+            if scratch_hidden(h) {
+                mark_hidden_by_us(h);
+                continue;
+            }
+            unmark_hidden_by_us(h);
+            // SHOWNA: reveal without activating. SW_SHOW activated every
+            // window it showed (one cross-process activate/deactivate chain
+            // and FOREGROUND event each), only for focus_window(f) to pick the
+            // real target right after (SWITCH-4). Not SetWindowPos with
+            // SWP_SHOWWINDOW: the hide above is ShowWindow, which sends
+            // WM_SHOWWINDOW(FALSE), and only ShowWindow sends the matching
+            // TRUE that frameworks tracking visibility through it wait for.
+            let _ = ShowWindow(hwnd_from(h), SW_SHOWNA);
+        }
+    }
+    SUPPRESS.store(false, Ordering::Relaxed);
+    // Instant placement — these windows were just unhidden; gliding them from a
+    // stale position would jump.
+    place_active_instant(mgr, mi);
+}
+
+/// Capture a monitor's current pixels into a GPU-backed off-screen bitmap (DDB,
+/// not a DIB — so ~no process RAM). Returns the HBITMAP as an isize, or 0 on
+/// failure. The workspace slide is its only user (the window motion shows DWM
+/// thumbnails instead): the transition worker hands it back as the left
+/// workspace's snapshot.
+unsafe fn capture_monitor(full: RECT) -> isize {
+    let w = full.right - full.left;
+    let h = full.bottom - full.top;
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    let screen = GetDC(None);
+    if screen.0.is_null() {
+        return 0;
+    }
+    let mem = CreateCompatibleDC(screen);
+    let bmp = CreateCompatibleBitmap(screen, w, h);
+    if bmp.0.is_null() {
+        let _ = DeleteDC(mem);
+        let _ = ReleaseDC(None, screen);
+        return 0;
+    }
+    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+    let _ = BitBlt(
+        mem,
+        0,
+        0,
+        w,
+        h,
+        screen,
+        full.left,
+        full.top,
+        SRCCOPY | CAPTUREBLT,
+    );
+    SelectObject(mem, old);
+    let _ = DeleteDC(mem);
+    let _ = ReleaseDC(None, screen);
+    bmp.0 as isize
+}
+
+/// Work-area-local rects of every window on (mi, wsi), read from their real
+/// positions — so the slide moves floating windows (and float mode) too, not just
+/// the tiled layout. Clipped to the work area, the slide's capture: a parked
+/// strip tile (off every monitor) or the off-screen part of a peeking one has
+/// no pixels in it, and blitting from there drew garbage into the slide.
+unsafe fn ws_window_rects(mgr: &Manager, mi: usize, wsi: usize, origin: RECT) -> Vec<RECT> {
+    let (w, h) = (origin.right - origin.left, origin.bottom - origin.top);
+    mgr.monitors[mi].workspaces[wsi]
+        .windows
+        .iter()
+        .filter(|&&hwin| !scratch_hidden(hwin))
+        .filter_map(|&hwin| {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd_from(hwin), &mut r).ok()?;
+            clip_local(r, origin, w, h)
+        })
+        .collect()
+}
+
+/// Screen rect `r` in `origin`-local coordinates, clipped to `w` x `h`; None
+/// when nothing of it is inside.
+fn clip_local(r: RECT, origin: RECT, w: i32, h: i32) -> Option<RECT> {
+    let local = RECT {
+        left: (r.left - origin.left).max(0),
+        top: (r.top - origin.top).max(0),
+        right: (r.right - origin.left).min(w),
+        bottom: (r.bottom - origin.top).min(h),
+    };
+    (local.left < local.right && local.top < local.bottom).then_some(local)
+}
+
+/// Switch one monitor to workspace `n`, then focus. Workspaces are never cleared
+/// — only shown/hidden. When the slide compositor is enabled the switch is still
+/// done instantly and correctly here (so window management can never break);
+/// only a cosmetic snapshot is handed to the transition thread to slide over it.
+unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
+    if mi >= mgr.monitors.len() {
+        return;
+    }
+    let old = mgr.monitors[mi].active;
+    if n == old || n >= mgr.monitors[mi].workspaces.len() {
+        return;
+    }
+    let mut probe = Probe::start("switch");
+    probe.note(format_args!("mon={mi} ws={old}->{n}"));
+    // Settle focus-follows-mouse from the START too, not only at the end: with
+    // a click-through overlay the hover poll can see a window of the new
+    // workspace while this switch is still running, and its FocusMouse,
+    // processed after, would override the focus chosen below (the 2026-06-26
+    // "FFM fought keyboard switches" fix). Cmd::FocusMouse re-checks it.
+    bump_follow_settle();
+    // Not gated on tiling: the transition is cosmetic and works in float mode too.
+    let mode = WsAnim::from_cfg(&mgr.cfg);
+    let mut want_slide = slide_enabled(&mgr.cfg);
+    let dir = if n > old { 1 } else { -1 };
+    let hmon = mgr.monitors[mi].hmon;
+    // Slide region = the tiling work area, NOT the full monitor. This excludes the
+    // navbar, so the bar stays pinned above the slide instead of moving with it.
+    let full = mgr.monitors[mi].work_area;
+    let (w, h) = (full.right - full.left, full.bottom - full.top);
+
+    // Empty to empty: nothing but wallpaper would move, so no capture, no
+    // overlay handshake and no 200 ms of click-eating overlay (SWITCH-17).
+    // "Empty" is `windows`, so floating, minimised and scratchpad windows all
+    // count as content. The old workspace's snapshot is from when it last had
+    // windows and would ghost them into its next slide: drop it. A slide left
+    // pending by a handshake timeout would otherwise play later over this
+    // switch.
+    if want_slide
+        && mgr.monitors[mi].workspaces[old].windows.is_empty()
+        && mgr.monitors[mi].workspaces[n].windows.is_empty()
+    {
+        want_slide = false;
+        let dropped = snap_remove(hmon, old);
+        let cancelled = slide_cancel_pending();
+        probe.note(format_args!(
+            "empty=skip snap_removed={dropped} pending_cancelled={cancelled}"
+        ));
+    }
+    // A slide already on this monitor's glass: run this switch under it (see
+    // the overlay state notes). No capture of that half-slid frame, no wait
+    // for the one worker to finish it, no second overlay replaying it.
+    let held = if want_slide { slide_hold(hmon) } else { None };
+    if let Some(v) = held {
+        probe.note(format_args!("held={v:#x}"));
+    }
+    // Not holdable but still up on this monitor: it is on its way out (its
+    // animation done, or its hold released) or past its hold window. Let its
+    // teardown finish before capturing. A capture of it is the frozen frame,
+    // not the windows now under it: the next slide's frame 0 would replay it
+    // after the reveal (a jump back), and it could not be kept as a snapshot.
+    // The one worker has to finish that teardown before it can pick up our
+    // request anyway, so this costs at most the capture time.
+    let slide_here =
+        || SLIDE_BUSY.load(Ordering::SeqCst) && SLIDE_HMON.load(Ordering::SeqCst) == hmon;
+    if want_slide && held.is_none() && slide_here() {
+        let t = Instant::now();
+        while slide_here() && t.elapsed() < std::time::Duration::from_millis(SLIDE_LEAVE_WAIT_MS) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        probe.mark("leave_wait");
+    }
+    // Store the captures the worker has handed back since the last switch.
+    // Here, after the leave wait, so the return of a slide that wait just saw
+    // finish is included: its capture may be `n`'s snapshot.
+    snap_drain();
+    // Sampled before the capture: whether it can include an overlay of ours.
+    let busy = want_slide && held.is_none() && overlay_up_on(hmon);
+
+    // Freeze the outgoing workspace BEFORE the switch, while it's still on screen,
+    // along with the work-area-local rects of its tiled windows (so only the
+    // windows slide and the wallpaper in the gaps stays put).
+    let out = if want_slide && held.is_none() {
+        Bmp::new(capture_monitor(full))
+    } else {
+        None
+    };
+    probe.mark("capture");
+
+    // Push: the worker raises an overlay showing the outgoing image (frame 0 ==
+    // current screen, so no visible change) and signals back once it covers the
+    // monitor. We then do the real switch UNDERNEATH it — that's what stops the
+    // destination workspace flashing before the animation. Both images move by
+    // single-owner hand-off, never shared: the incoming one is the snapshot
+    // from the last time we left `n`, taken out of the cache; the outgoing one
+    // goes over uncopied and comes back through SNAP_RETURNS as `old`'s
+    // snapshot. Always raise the overlay when we have an outgoing capture
+    // — even on the FIRST visit to `n`, where there's no cached snapshot to slide
+    // in. With an incoming image the worker animates (slide/fade); without
+    // one it briefly holds the outgoing frame to cover the switch + first paint,
+    // then reveals. Either way the destination never flashes its background
+    // before it repaints.
+    if let Some(out) = out {
+        let out_rects = ws_window_rects(mgr, mi, old, full);
+        // TAKE, not copy (and `out` goes over uncopied too): each full-frame
+        // dup_ddb (7 ms at 1080p per the ANIM audit) came off the manager's
+        // pre-switch path. `n` becomes active now
+        // and its snapshot is re-created from the outgoing capture when it is
+        // next left, so removing it loses nothing. The same holds if
+        // dispatch_slide supersedes this request and frees it unplayed.
+        let (in_bmp, in_rects) = match snap_take(hmon, n, w, h) {
+            Some((b, r)) => (Some(b), r),
+            None => (None, Vec::new()), // first visit: cover-and-reveal, no slide image
+        };
+        // Both bitmaps are selected on the worker thread next: flush this
+        // thread's GDI batch first (GdiFlush docs, objects shared across threads).
+        let _ = GdiFlush();
+        // The worker takes its still wallpaper backdrop from the capture
+        // thread's cache (flat filmstrip when none is current).
+        let k = SLIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        // Decide `old`'s snapshot before the capture can come back. Never an
+        // image that may hold one of our overlays (a mid-slide or mid-glide
+        // frame): it would slide in as `old` next time, so that drops the
+        // previous one instead of keeping this.
+        if busy {
+            let dropped = snap_remove(hmon, old);
+            probe.note(format_args!("nostore=overlay_busy snap_removed={dropped}"));
+        } else {
+            snap_keep(hmon, old, k);
+        }
+        dispatch_slide(SlideReq {
+            out_bmp: out,
+            in_bmp,
+            out_rects,
+            in_rects,
+            hmon,
+            old_ws: old,
+            rect: full,
+            dir,
+            // Floor the duration so a full-monitor push is never too steppy. Fade
+            // has no positional steppiness, so it can use the raw configured ms.
+            dur_ms: if mode == WsAnim::Fade {
+                mgr.cfg.animation_ms.max(1) as u64
+            } else {
+                mgr.cfg.animation_ms.max(200) as u64
+            },
+            mode,
+            queued: probe_now(),
+            gen: k,
+            ex_style: overlay_ex_style(mgr.cfg.animation_ms),
+        });
+        probe.mark("dispatch");
+        let up = wait_slide_overlay_up(k);
+        probe.mark(if up {
+            "overlay_up"
+        } else if SLIDE_ABORT.load(Ordering::SeqCst) == k {
+            "overlay_TIMEOUT"
+        } else {
+            "overlay_none"
+        });
+    }
+
+    // A scrolling workspace shows its focused column. Idempotent for a
+    // workspace left normally (its focus was in view then); it matters when
+    // the focus was set while hidden (an app activating a window there).
+    ensure_visible(mgr, mi, n);
+    // The real, correct switch — instant placement, on this thread. Cannot fail.
+    // Now hidden under the overlay (if sliding).
+    switch_plain(mgr, mi, old, n);
+    probe.mark("plain");
+    queue_workspace_wallpaper(mgr, mi, n);
+    queue_manager_state(mgr);
+
+    // A captured switch settled `old`'s snapshot before its dispatch (the
+    // capture comes back from the worker and is kept then). First visit to a
+    // ws has no snapshot, so its first entry is a cover-hold, not a slide. A
+    // held switch captured nothing, so `old`'s previous snapshot predates this
+    // visit, which may have changed it: drop it.
+    if held.is_some() {
+        let dropped = snap_remove(hmon, old);
+        probe.note(format_args!("nostore=held snap_removed={dropped}"));
+    }
+
+    // Resolve the new workspace's focus, then style every window to its resting
+    // opacity/border NOW. This is what stops the reveal from popping in at 100%
+    // and dimming a frame later; it happens under the overlay, so it's invisible.
+    let f = {
+        let ws = &mut mgr.monitors[mi].workspaces[n];
+        let f = focus_target(ws);
+        ws.focused = f;
+        f
+    };
+    style_active(mgr, mi);
+    // Swap, not store: a switch on this monitor while focus was on ANOTHER
+    // monitor used to overwrite STYLED_FOCUS without un-focusing that window,
+    // and apply_styles then saw no change, so two windows looked focused. A
+    // hidden previous focus is left alone: style_active restyles its whole
+    // workspace when it is next shown.
+    let prev = STYLED_FOCUS.swap(f, Ordering::Relaxed);
+    if prev != 0
+        && prev != f
+        && IsWindow(hwnd_from(prev)).as_bool()
+        && IsWindowVisible(hwnd_from(prev)).as_bool()
+    {
+        style_window(hwnd_from(prev), false, &mgr.cfg);
+    }
+    probe.mark("style");
+    // Only now, with the switch done and styled underneath: the worker then
+    // holds COVER_HOLD_MS more for the first paint and reveals.
+    if let Some(v) = held {
+        SLIDE_RELEASED.store(v, Ordering::SeqCst);
+    }
+
+    if f != 0 {
+        focus_window(f);
+        probe.mark("focus");
+        check_focus_landed(f);
+        if mgr.cfg.cursor_follows_focus {
+            center_cursor_on(mgr, f);
+        }
+    } else if mgr.cfg.cursor_follows_focus {
+        // Empty workspace: park the cursor on that monitor so focus is there.
+        let wa = mgr.monitors[mi].work_area;
+        let _ = SetCursorPos((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
+    }
+    // Hold focus-follows-mouse off for a beat: the cursor may still be sitting
+    // over a window on another monitor, and the fast hover poll would otherwise
+    // yank focus straight back off the workspace we just switched to.
+    bump_follow_settle();
+}
+
+/// Re-enumerate monitors after a display change. Preserves each surviving
+/// monitor's active workspace and re-homes tracked windows, keeping their
+/// workspace index when the monitor still exists.
+unsafe fn refresh_monitors(mgr: &mut Manager) {
+    // Cached workspace snapshots are tied to the old monitor handles/resolution
+    // and are invalid after a display change — drop them all. Cold window
+    // snapshots too: tiles change size and re-park against the new monitors.
+    snap_clear();
+    cold_clear();
+    // Snapshot tracked windows BEFORE the rebuild. Each window remembers the
+    // GLOBAL workspace number it lived on (computed against the OLD layout), so
+    // when a monitor is unplugged its windows keep their workspace identity and
+    // collate onto a surviving monitor instead of all collapsing onto that
+    // monitor's active workspace.
+    let old_n = mgr.monitors.len().max(1);
+    let old_primary = mgr.primary;
+    let per_monitor = mgr.cfg.per_monitor;
+    // Remember which physical monitor was focused — its index shifts when a
+    // monitor to its left is removed, so a bare range-clamp would leave focus
+    // (and the per-monitor gone-window fallback) pointing at the wrong screen.
+    let old_focused_hmon = mgr
+        .monitors
+        .get(mgr.focused_mon)
+        .map(|m| m.hmon)
+        .unwrap_or(0);
+    // (old hmon, old local wi, old global ws, hwnd, floating?)
+    let mut tracked: Vec<(isize, usize, usize, isize, bool)> = Vec::new();
+    let mut old_active: Vec<(isize, usize)> = Vec::new();
+    for (mi, mon) in mgr.monitors.iter().enumerate() {
+        old_active.push((mon.hmon, mon.active));
+        for (wi, ws) in mon.workspaces.iter().enumerate() {
+            let global = if per_monitor {
+                wi
+            } else {
+                let off = (mi + old_n - old_primary % old_n) % old_n;
+                wi * old_n + off
+            };
+            for &h in &ws.windows {
+                let floating = ws.floating.contains(&h);
+                tracked.push((mon.hmon, wi, global, h, floating));
+            }
+        }
+    }
+    // Scrolling strips go where their windows go: by global workspace number
+    // in shared mode, by (HMONITOR, local workspace) per monitor. Windows
+    // re-home below in their old order, so a surviving workspace keeps its
+    // columns, widths and scroll position; ids of windows that went elsewhere
+    // are pruned when touched, and windows arriving from a gone monitor are
+    // columns of their own at the end. A runtime layout switch goes along with
+    // its strip (#28); every other workspace's layout follows its new
+    // position (#33).
+    let mut strips: Vec<(isize, usize, usize, Strip, Option<&'static str>)> = Vec::new();
+    for (mi, mon) in mgr.monitors.iter_mut().enumerate() {
+        for (wi, ws) in mon.workspaces.iter_mut().enumerate() {
+            let global = wi * old_n + (mi + old_n - old_primary % old_n) % old_n;
+            strips.push((
+                mon.hmon,
+                wi,
+                global,
+                std::mem::take(&mut ws.strip),
+                ws.layout,
+            ));
+        }
+    }
+    let mut fresh = enumerate_monitors();
+    let primary = primary_index(&fresh);
+    distribute_workspaces(&mut fresh, primary, mgr.cfg.workspaces, mgr.cfg.per_monitor);
+    for mon in fresh.iter_mut() {
+        if let Some((_, a)) = old_active.iter().find(|(hm, _)| *hm == mon.hmon) {
+            if *a < mon.workspaces.len() {
+                mon.active = *a;
+            }
+        }
+    }
+    reserve_bar(&mut fresh, &mgr.cfg);
+    mgr.monitors = fresh;
+    mgr.primary = primary;
+    // New monitors / work areas: new crop targets, every old crop stale.
+    wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
+    // Re-resolve focus to the same physical monitor (its index may have moved);
+    // fall back to primary if that screen is gone. Must run before any
+    // global_to_ml below — it reads focused_mon in per_monitor mode.
+    mgr.focused_mon = mgr
+        .mon_by_hmon(old_focused_hmon)
+        .unwrap_or(primary)
+        .min(mgr.monitors.len().saturating_sub(1));
+    for (hmon, wi, global, strip, layout) in strips {
+        let at = if per_monitor {
+            mgr.mon_by_hmon(hmon).map(|mi| (mi, wi))
+        } else {
+            Some(mgr.global_to_ml(global))
+        };
+        if let Some(ws) = at.and_then(|(mi, l)| mgr.monitors.get_mut(mi)?.workspaces.get_mut(l)) {
+            ws.strip = strip;
+            ws.layout = layout;
+        }
+    }
+    for (old_hmon, wi, global, h, floating) in tracked {
+        if !tracked_window_alive(hwnd_from(h)) {
+            continue;
+        }
+        let (mi, target_wi) = if per_monitor {
+            // Per-monitor: workspaces are independent per screen. A surviving
+            // monitor keeps its exact local workspace; a window from a gone
+            // monitor falls to the focused monitor's same-numbered workspace.
+            if let Some(mi) = mgr.mon_by_hmon(old_hmon) {
+                (mi, wi.min(mgr.monitors[mi].workspaces.len() - 1))
+            } else {
+                let (mi, local) = mgr.global_to_ml(global);
+                (mi, local.min(mgr.monitors[mi].workspaces.len() - 1))
+            }
+        } else {
+            // Shared mode: the global workspace number is the invariant, not the
+            // physical monitor. Re-map EVERY window through its saved global —
+            // when primary/monitor-count changes, a surviving monitor's local
+            // index no longer equals the old global number, so keeping `wi`
+            // would misplace windows.
+            let (mi, local) = mgr.global_to_ml(global);
+            (mi, local.min(mgr.monitors[mi].workspaces.len() - 1))
+        };
+        let ws = &mut mgr.monitors[mi].workspaces[target_wi];
+        if !ws.windows.contains(&h) {
+            ws.windows.push(h);
+            if floating && !ws.floating.contains(&h) {
+                ws.floating.push(h);
+            }
+            if ws.focused == 0 && !scratch_hidden(h) {
+                ws.focused = h;
+            }
+        }
+    }
+    normalize_visibility(mgr);
+    log_monitors(mgr);
+    // New view widths, and new full rects: the retile re-parks against the
+    // new monitor set (hidden workspaces re-park when next shown).
+    ensure_visible_all(mgr);
+    retile_all(mgr);
+    // The retile places only tiles, and only while tiling: a floating window
+    // (every window in float mode) re-homed from a removed monitor that still
+    // lies on none comes back onto the nearest. unpark moves nothing else.
+    for m in &mgr.monitors {
+        for ws in &m.workspaces {
+            for &h in &ws.windows {
+                if !mgr.tiling || ws.floating.contains(&h) {
+                    unpark_tracked(h);
+                }
+            }
+        }
+    }
+}
+
+/// Show every window of an active workspace and hide every other one, after
+/// windows were re-homed between workspaces (display change, a reload that
+/// lowers the workspace count): one moved from a hidden workspace onto an
+/// active one must be shown, and vice versa. Without this they stay SW_HIDE'd
+/// and appear to vanish, missing from rescue.lst's hidden list too.
+unsafe fn normalize_visibility(mgr: &Manager) {
+    SUPPRESS.store(true, Ordering::Relaxed);
+    for mon in &mgr.monitors {
+        let active = mon.active;
+        for (wi, ws) in mon.workspaces.iter().enumerate() {
+            let show = wi == active;
+            for &h in &ws.windows {
+                // A scratchpad toggled away stays away, as on a switch: shown
+                // here it popped back while SCRATCHPAD_HIDDEN stayed true, so
+                // the next toggle press only re-hid it.
+                if scratch_hidden(h) {
+                    mark_hidden_by_us(h);
+                    continue;
+                }
+                if show {
+                    unmark_hidden_by_us(h);
+                } else {
+                    mark_hidden_by_us(h);
+                }
+                let _ = ShowWindow(hwnd_from(h), if show { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+    }
+    SUPPRESS.store(false, Ordering::Relaxed);
+}
+
+/// SPI_SETWORKAREA with no display change folded in: re-read the work areas
+/// only. Appbars (YASB, docks), taskbar auto-hide and Explorer broadcast it,
+/// often for a change that moves nothing, and `refresh_monitors` rebuilds
+/// every workspace from scratch. A different monitor set means a display
+/// change is under way: take the full path then.
+unsafe fn refresh_work_areas(mgr: &mut Manager) {
+    let fresh = enumerate_monitors();
+    if fresh.len() != mgr.monitors.len()
+        || fresh
+            .iter()
+            .zip(&mgr.monitors)
+            .any(|(f, m)| f.hmon != m.hmon)
+    {
+        refresh_monitors(mgr);
+        return;
+    }
+    let mut changed = false;
+    for (f, m) in fresh.iter().zip(mgr.monitors.iter_mut()) {
+        if f.base_work != m.base_work || f.full != m.full {
+            m.base_work = f.base_work;
+            m.full = f.full;
+            changed = true;
+        }
+    }
+    if !changed {
+        log_debug!("work-area change broadcast: no monitor's work area moved");
+        return;
+    }
+    // Cached snapshots show the old layout (cold ones the old tile sizes).
+    snap_clear();
+    cold_clear();
+    reserve_bar(&mut mgr.monitors, &mgr.cfg);
+    wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
+    log_monitors(mgr);
+    ensure_visible_all(mgr);
+    retile_all(mgr);
+}
+
+/// Debug (#31): the monitor set placement runs against, one line each, so a
+/// log can be read against `strip bleed-park` / `add` lines. Startup and
+/// after every display or work-area change.
+unsafe fn log_monitors(mgr: &Manager) {
+    if !log_on(LOG_DEBUG) {
+        return;
+    }
+    let mode = if mgr.cfg.per_monitor {
+        "per_monitor"
+    } else {
+        "shared"
+    };
+    for (i, m) in mgr.monitors.iter().enumerate() {
+        log_debug!(
+            "monitor {i}: hmon={:#x} full={:?} work={:?} dpi={} layout={} active={} primary={} workspace_mode={mode}",
+            m.hmon,
+            m.full,
+            m.work_area,
+            monitor_dpi(m.hmon),
+            mgr.active_layout(i),
+            m.active,
+            i == mgr.primary
+        );
+    }
+}
+
+fn focused_index(ws: &Workspace) -> Option<usize> {
+    if ws.windows.is_empty() {
+        return None;
+    }
+    ws.windows.iter().position(|&h| h == ws.focused).or(Some(0))
+}
+
+/// The scratchpad while toggled away. It stays in its workspace's `windows`
+/// (exit restore and rescue find it there), so every focus pick skips it:
+/// focus_window would show it with SCRATCHPAD_HIDDEN still set (#22). Not
+/// once visible: an app that showed itself is an ordinary window again.
+fn scratch_hidden(h: isize) -> bool {
+    h != 0
+        && h == SCRATCHPAD_HWND.load(Ordering::Relaxed)
+        && SCRATCHPAD_HIDDEN.load(Ordering::Relaxed)
+        && !unsafe { IsWindowVisible(hwnd_from(h)) }.as_bool()
+}
+
+/// `windows` minus the toggled-away scratchpad: what the bar's workspace
+/// pills and YASB count as occupied (#22). Exit restore and rescue still
+/// walk `windows`.
+fn shown_windows(ws: &Workspace) -> impl Iterator<Item = isize> + '_ {
+    ws.windows.iter().copied().filter(|&h| !scratch_hidden(h))
+}
+
+/// Never a focus pick: the toggled-away scratchpad, or a minimised window. A
+/// minimised one stays in `windows` (out of the layout only), and
+/// focus_window would make it active still minimised, so keys go nowhere.
+/// Not folded into scratch_hidden: Cmd::Focused would then toggle the
+/// scratchpad for any minimised window.
+fn unfocusable(h: isize) -> bool {
+    scratch_hidden(h) || unsafe { IsIconic(hwnd_from(h)) }.as_bool()
+}
+
+/// Where focus lands on `ws`: `focused`, else its first window, never the
+/// toggled-away scratchpad or a minimised window. 0 when nothing is left.
+fn focus_target(ws: &Workspace) -> isize {
+    if ws.focused != 0 && !unfocusable(ws.focused) {
+        return ws.focused;
+    }
+    ws.windows
+        .iter()
+        .copied()
+        .find(|&w| !unfocusable(w))
+        .unwrap_or(0)
+}
+
+/// Alt+J / Alt+K: the window `d` (+1 / -1) steps from the focused one in
+/// `windows` order, wrapping, past the toggled-away scratchpad and minimised
+/// windows. Can come back to the focused window itself; None only when
+/// nothing else is left.
+fn focus_step(ws: &Workspace, d: i32) -> Option<isize> {
+    let idx = focused_index(ws)? as i32;
+    let len = ws.windows.len() as i32;
+    (1..=len)
+        .map(|k| ws.windows[(idx + d * k).rem_euclid(len) as usize])
+        .find(|&w| !unfocusable(w))
+}
+
+unsafe fn toggle_scratchpad(mgr: &mut Manager) {
+    if !mgr.cfg.scratchpad_enabled {
+        return;
+    }
+    let h = SCRATCHPAD_HWND.load(Ordering::Relaxed);
+    if h == 0 || !IsWindow(hwnd_from(h)).as_bool() {
+        SCRATCHPAD_HWND.store(0, Ordering::Relaxed);
+        SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
+        SCRATCHPAD_PENDING_AT.store(GetTickCount64(), Ordering::Relaxed);
+        mgr.pending_launch_mon = cursor_hmon();
+        launch(&mgr.cfg.scratchpad_command);
+        return;
+    }
+    // Visible means hide, even with SCRATCHPAD_HIDDEN still set: an app that
+    // showed itself took two presses to hide before (#22).
+    if IsWindowVisible(hwnd_from(h)).as_bool() {
+        SCRATCHPAD_HIDDEN.store(true, Ordering::Relaxed);
+        mark_hidden_by_us(h);
+        SUPPRESS.store(true, Ordering::Relaxed);
+        let _ = ShowWindow(hwnd_from(h), SW_HIDE);
+        SUPPRESS.store(false, Ordering::Relaxed);
+        if let Some((mi, wi)) = mgr.locate(h) {
+            let ws = &mut mgr.monitors[mi].workspaces[wi];
+            // A scratchpad tiled by hand left its tile empty while away; the
+            // show path floats it again anyway. Floats are never placed, so a
+            // parked one comes back on screen now (hidden: the move shows
+            // nothing), or an app showing it itself shows it off every monitor.
+            if !ws.floating.contains(&h) {
+                ws.floating.push(h);
+                unpark_tracked(h);
+            }
+            if ws.focused == h {
+                ws.focused = ws.windows.iter().copied().find(|x| *x != h).unwrap_or(0);
+            }
+            if wi == mgr.monitors[mi].active {
+                retile_monitor(mgr, mi);
+            }
+        }
+        return;
+    }
+
+    let to_mi = mgr.focused_mon;
+    let to_wi = mgr.monitors[to_mi].active;
+    if let Some((from_mi, from_wi)) = mgr.locate(h) {
+        if (from_mi, from_wi) != (to_mi, to_wi) {
+            let old = &mut mgr.monitors[from_mi].workspaces[from_wi];
+            old.windows.retain(|x| *x != h);
+            old.floating.retain(|x| *x != h);
+            if old.focused == h {
+                old.focused = old.windows.first().copied().unwrap_or(0);
+            }
+            let target = &mut mgr.monitors[to_mi].workspaces[to_wi];
+            target.windows.push(h);
+            target.floating.push(h);
+            if from_wi == mgr.monitors[from_mi].active {
+                retile_monitor(mgr, from_mi);
+            }
+        }
+    }
+    let target = &mut mgr.monitors[to_mi].workspaces[to_wi];
+    if !target.windows.contains(&h) {
+        target.windows.push(h);
+    }
+    if !target.floating.contains(&h) {
+        target.floating.push(h);
+    }
+    target.focused = h;
+    SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
+    unmark_hidden_by_us(h);
+    // It is a float now and floats are never placed: a hand-tiled scratchpad
+    // hidden while its scrolling column was parked (or left parked on a
+    // workspace switched away from) would show at the park spot, off every
+    // monitor. Moved while still hidden; a no-op when already on screen.
+    unpark_tracked(h);
+    // Then onto the focused monitor, where the model now tracks it: one
+    // hidden on (or unparked onto) another monitor would show there. Posted
+    // like unpark's move, so it lands after it.
+    let hwnd = hwnd_from(h);
+    let r = window_rect_of(h);
+    if MonitorFromRect(&r, MONITOR_DEFAULTTONULL).0 as isize != mgr.monitors[to_mi].hmon
+        && !IsIconic(hwnd).as_bool()
+        && !IsZoomed(hwnd).as_bool()
+    {
+        let to = clamp_into(r, mgr.monitors[to_mi].work_area);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            to.left,
+            to.top,
+            to.right - to.left,
+            to.bottom - to.top,
+            foreign_swp_flags(
+                SWP_NOACTIVATE | SWP_NOZORDER,
+                ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+            ),
+        );
+        last_sent_forget(h);
+    }
+    SUPPRESS.store(true, Ordering::Relaxed);
+    let _ = ShowWindow(hwnd_from(h), SW_SHOWNA);
+    SUPPRESS.store(false, Ordering::Relaxed);
+    focus_window(h);
+    retile_monitor(mgr, to_mi);
+}
+
+// Check the other popup before the swap (as the hook's bind path does): a
+// swap first left this popup's flag set on a refused open, and a stale flag
+// makes the keyboard hook swallow every key into a hidden popup (#23).
+unsafe fn open_launcher_popup() {
+    if !LAUNCHER_ENABLED.load(Ordering::Relaxed)
+        || SYSMENU_OPEN.load(Ordering::Relaxed)
+        || LAUNCHER_OPEN.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let h = LAUNCHER_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        let _ = PostMessageW(hwnd_from(h), WM_LAUNCHER, WPARAM(LA_OPEN), LPARAM(0));
+    } else {
+        LAUNCHER_OPEN.store(false, Ordering::Relaxed);
+    }
+}
+
+unsafe fn open_system_popup() {
+    if !SYSMENU_ENABLED.load(Ordering::Relaxed)
+        || LAUNCHER_OPEN.load(Ordering::Relaxed)
+        || SYSMENU_OPEN.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let h = SYSMENU_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        let _ = PostMessageW(hwnd_from(h), WM_SYSMENU, WPARAM(SM_OPEN), LPARAM(0));
+    } else {
+        SYSMENU_OPEN.store(false, Ordering::Relaxed);
+    }
+}
+
+unsafe fn process_extra(mgr: &mut Manager, index: usize) {
+    let Some(HotkeyDef {
+        action, argument, ..
+    }) = mgr.cfg.extra_hotkeys.get(index).cloned()
+    else {
+        return;
+    };
+    run_action(mgr, &action, &argument);
+}
+
+/// One named action with its argument: the vocabulary extra hotkeys and
+/// bar clicks share (`switch_workspace 3`, `launch wt`, `launcher`...), so
+/// a name means the same wherever it is written. Manager thread.
+unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
+    let core = match action {
+        "focus_next" => Some(Cmd::FocusDir(1)),
+        "focus_prev" => Some(Cmd::FocusDir(-1)),
+        "swap_next" => Some(Cmd::SwapDir(1)),
+        "swap_prev" => Some(Cmd::SwapDir(-1)),
+        "promote_master" => Some(Cmd::PromoteMaster),
+        "shrink_master" => Some(Cmd::ResizeMaster(-0.05)),
+        "grow_master" => Some(Cmd::ResizeMaster(0.05)),
+        "toggle_tiling" => Some(Cmd::ToggleTiling),
+        "toggle_float" => Some(Cmd::ToggleFloat),
+        "close" | "close_window" => Some(Cmd::CloseFocused),
+        "terminal" => Some(Cmd::LaunchTerminal),
+        "browser" => Some(Cmd::LaunchBrowser),
+        "switch_workspace" => argument
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .map(Cmd::Switch),
+        "move_to_workspace" => argument
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .map(Cmd::MoveToWs),
+        "layout" => Some(Cmd::SetLayout(argument.to_string())),
+        // The focused monitor's next / previous workspace, as the bar wheel.
+        "workspace_next" | "workspace_prev" => mgr
+            .monitors
+            .get(mgr.focused_mon)
+            .map(|m| Cmd::BarCycle(m.hmon, if action == "workspace_next" { 1 } else { -1 })),
+        other => scroll_action(other),
+    };
+    if let Some(cmd) = core {
+        process(mgr, cmd);
+        return;
+    }
+    match action {
+        "launch" | "command" => {
+            mgr.pending_launch_mon = cursor_hmon();
+            launch(argument);
+        }
+        "scratchpad" => toggle_scratchpad(mgr),
+        "launcher" => open_launcher_popup(),
+        "system_menu" => open_system_popup(),
+        "reload" => reload_config_now(),
+        _ => {}
+    }
+}
+
+/// A bar click (Cmd::BarAction): widget `wgt`'s action for `button` from
+/// the config (the music buttons' are fixed), run here on the manager. The
+/// shell's own flyouts (calendar, quick settings, keyboard language) and
+/// the media keys are their Windows shortcuts, sent as input; Settings
+/// pages are ms-settings: URIs through `launch`; the rest is `run_action`.
+unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, sub: u8) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_A, VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
+    };
+    let Some(&name) = config::BAR_WIDGETS.get(wgt as usize) else {
+        return;
+    };
+    let (act, arg) = match name {
+        "media_controls" => (
+            MEDIA_ACTIONS.get(sub as usize).copied().unwrap_or("none"),
+            "",
+        ),
+        _ => mgr.cfg.bar_click(name, button as usize),
+    };
+    let (act, arg) = (act.to_string(), arg.to_string());
+    log_debug!("bar {name} button {button}: {act} {arg}");
+    let settings = |page: &str| launch(&format!("ms-settings:{page}"));
+    match act.as_str() {
+        "none" => {}
+        // Windows 11's Win+N is "notification center and calendar"; Windows
+        // 10 has Win+Alt+D for the clock's date / time flyout.
+        "calendar" if windows_11() => send_chord(&[VK_LWIN, VK_N]),
+        "calendar" => send_chord(&[VK_LWIN, VK_MENU, VK_D]),
+        "quick_settings" => send_chord(&[VK_LWIN, VK_A]),
+        "next_input" => send_chord(&[VK_LWIN, VK_SPACE]),
+        "media_play_pause" => send_chord(&[VK_MEDIA_PLAY_PAUSE]),
+        "media_next" => send_chord(&[VK_MEDIA_NEXT_TRACK]),
+        "media_prev" => send_chord(&[VK_MEDIA_PREV_TRACK]),
+        "mute" => {
+            toggle_mute();
+            bars_repaint();
+        }
+        "volume_mixer" => settings("apps-volume"),
+        "sound_settings" => settings("sound"),
+        "network_settings" => settings("network-status"),
+        "bluetooth_settings" => settings("bluetooth"),
+        "power_settings" => settings("powersleep"),
+        "datetime_settings" => settings("dateandtime"),
+        "language_settings" => settings("regionlanguage"),
+        "storage_settings" => settings("storagesense"),
+        "display_settings" => settings("display"),
+        "windows_settings" => settings(""),
+        "astur_settings" => tray_open_settings_async(),
+        // An existing path: launch runs `start "" "C:\"`, which opens it in
+        // File Explorer.
+        "task_manager" | "open_drive" => {
+            mgr.pending_launch_mon = cursor_hmon();
+            launch(match act.as_str() {
+                "task_manager" => "taskmgr",
+                _ => &mgr.cfg.bar_disk_drive,
+            });
+        }
+        "workspace_next" => process(mgr, Cmd::BarCycle(hmon, 1)),
+        "workspace_prev" => process(mgr, Cmd::BarCycle(hmon, -1)),
+        // The clicked bar's monitor, leaving focused_mon alone: the bar is
+        // NOACTIVATE, so the real focus never moved and the next hotkey must
+        // still act on the window the user is typing in.
+        "next_layout" | "previous_layout" => {
+            if let Some(mi) = mgr.mon_by_hmon(hmon) {
+                let step = if act == "next_layout" {
+                    "next"
+                } else {
+                    "previous"
+                };
+                set_workspace_layout(mgr, mi, step);
+            }
+        }
+        other => run_action(mgr, other, &arg),
+    }
+}
+
+/// `set_layout_of` monitor `mi`'s ACTIVE workspace.
+unsafe fn set_workspace_layout(mgr: &mut Manager, mi: usize, layout: &str) {
+    if let Some(a) = mgr.monitors.get(mi).map(|m| m.active) {
+        set_layout_of(mgr, mi, a, layout);
+    }
+}
+
+/// Switch workspace `wi` of monitor `mi` to `layout` (#28): a layout name, or
+/// `next` / `previous` from its current one (config::layout_step). Ignored if
+/// unknown or the workspace is gone. Retiles it if it is shown; a hidden one
+/// takes the layout when next shown. Takes the monitor rather than reading
+/// focused_mon so a bar click can change another screen's layout without
+/// moving the focus there.
+unsafe fn set_layout_of(mgr: &mut Manager, mi: usize, wi: usize, layout: &str) {
+    let Some(active) = mgr
+        .monitors
+        .get(mi)
+        .filter(|m| wi < m.workspaces.len())
+        .map(|m| m.active)
+    else {
+        return;
+    };
+    let cur = mgr.layout(mi, wi);
+    let Some(new) = config::layout_step(&mgr.cfg.layout_cycle, cur, layout) else {
+        return;
+    };
+    // Away from scrolling the new layout's tiles are all on screen, so the
+    // retile brings every parked window back. Nothing is parked there to
+    // need a cold snapshot. To the other strip axis every tile changes size,
+    // so the shots are stale.
+    if config::is_strip(cur) && new != cur {
+        cold_clear();
+    }
+    mgr.monitors[mi].workspaces[wi].layout = Some(new);
+    ensure_visible(mgr, mi, wi);
+    if wi == active {
+        retile_monitor(mgr, mi);
+    } else {
+        // Its cached picture, slid in on the next switch, shows the old layout.
+        snap_clear();
+    }
+}
+
+/// Repaint every bar (a value changed outside a snapshot: the mute state).
+unsafe fn bars_repaint() {
+    for b in BARS.lock().unwrap().iter() {
+        let _ = PostMessageW(hwnd_from(b.hwnd), WM_BAR_REFRESH, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Windows 11 or later (build 22000 on), read once.
+fn windows_11() -> bool {
+    static W11: OnceLock<bool> = OnceLock::new();
+    *W11.get_or_init(|| unsafe { current_build() } >= 22000)
+}
+
+/// The keys of a chord as SendInput sends them: each pressed in order, then
+/// released in reverse (Win down, N down, N up, Win up). Pure.
+fn chord_order(vks: &[u16]) -> Vec<(u16, bool)> {
+    let down = vks.iter().map(|&v| (v, false));
+    down.chain(vks.iter().rev().map(|&v| (v, true))).collect()
+}
+
+/// Press a Windows shortcut (or a media key) for a bar click, as one
+/// SendInput call: Microsoft's SendInput sample sends Win+D this way, and the
+/// events of one call are never interleaved with other input. Our own hooks
+/// pass injected keys through untouched. Skipped while the user holds a
+/// modifier, which would join the chord. UIPI drops it silently while an
+/// elevated app has the foreground (documented); that is only logged.
+unsafe fn send_chord(vks: &[VIRTUAL_KEY]) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        KEYEVENTF_EXTENDEDKEY, VK_LWIN, VK_RWIN, VK_SHIFT,
+    };
+    let held = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .iter()
+        .any(|k| GetAsyncKeyState(k.0 as i32) < 0);
+    if held {
+        log_debug!("bar shortcut skipped: a modifier key is held");
+        return;
+    }
+    if foreground_elevated() {
+        log_debug!("bar shortcut may be dropped: the foreground app is elevated (UIPI)");
+    }
+    let raw: Vec<u16> = vks.iter().map(|v| v.0).collect();
+    let inputs: Vec<INPUT> = chord_order(&raw)
+        .into_iter()
+        .map(|(vk, up)| {
+            // The media keys (VK 0xB0 next .. 0xB3 play/pause) are extended
+            // (E0) keys on a real keyboard.
+            let media = (0xB0..=0xB3).contains(&vk);
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            if media {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }
+        })
+        .collect();
+    let sent = SendInput(&inputs, core::mem::size_of::<INPUT>() as i32);
+    if sent as usize != inputs.len() {
+        log_debug!(
+            "bar shortcut: SendInput sent {sent} of {} events",
+            inputs.len()
+        );
+    }
+}
+
+/// Show local workspace `ws` on monitor `mi` and focus it: the tail of
+/// Cmd::Switch and Cmd::BarCycle, and of a folded burst of them. Already
+/// showing = move focus (and the cursor) to that monitor, which is also what a
+/// burst that ends where it started does: focused_mon never changes without
+/// focus moving with it.
+unsafe fn show_workspace(mgr: &mut Manager, mi: usize, ws: usize) {
+    cancel_glide();
+    mgr.focused_mon = mi;
+    if ws != mgr.monitors[mi].active {
+        // Shows the workspace, retiles, focuses + warps the cursor.
+        switch_monitor_workspace(mgr, mi, ws);
+    } else {
+        // Resolved as a real switch does: never a minimised window.
+        let w = &mut mgr.monitors[mi].workspaces[ws];
+        let f = focus_target(w);
+        w.focused = f;
+        if f != 0 {
+            focus_window(f);
+            if mgr.cfg.cursor_follows_focus {
+                center_cursor_on(mgr, f);
+            }
+        } else if mgr.cfg.cursor_follows_focus {
+            let wa = mgr.monitors[mi].work_area;
+            let _ = SetCursorPos((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
+        }
+    }
+}
+
+/// Drop `h` from whatever workspace holds it and re-tile if that workspace is
+/// on screen. A no-op for an untracked handle.
+unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
+    if SCRATCHPAD_HWND.load(Ordering::Relaxed) == h {
+        SCRATCHPAD_HWND.store(0, Ordering::Relaxed);
+        SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
+    }
+    unmark_hidden_by_us(h); // untracked -> marker would only go stale
+    let was_focus = mgr.focused().2 == h;
+    if let Some((mi, wi, _)) = mgr.detach_window(h) {
+        // Nothing places it from here on, and exit and crash rescue know only
+        // tracked windows: a parked one its app hid (close-to-tray) would be
+        // shown again later at its park spot, off every monitor. Moved
+        // without being shown; a no-op for a destroyed or on-screen window.
+        // LAST_SENT still holds it (pruned at the next sync).
+        unpark_tracked(h);
+        // Out of MANAGED now, not at the sync after this command: the retile
+        // below raises SUPPRESS, and an app re-showing `h` meanwhile would
+        // pass for our own echo (SUPPRESS && is_managed) and be dropped,
+        // leaving a visible window unmanaged with nothing logged.
+        MANAGED.lock().unwrap().retain(|&x| x != h);
+        if wi == mgr.monitors[mi].active {
+            retile_monitor(mgr, mi);
+            // Scrolling: the strip neighbour detach_window picked gets the
+            // real focus too, not whichever window Windows activates next
+            // (plan/scrolling.md "Defaults"). Its stale FOREGROUND event then
+            // fails Cmd::Focused's foreground check.
+            if was_focus && config::is_strip(mgr.layout(mi, wi)) {
+                let f = mgr.monitors[mi].workspaces[wi].focused;
+                if f != 0 {
+                    focus_window(f);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
+    // A key command on a scrolling monitor acts on the strip instead
+    // (plan/scrolling.md "Keys"); every other command and layout falls
+    // through to the arms below untouched.
+    if process_strip(mgr, &cmd) {
+        return;
+    }
+    match cmd {
+        Cmd::Add(h, event) => {
+            ev_count(EVC_ADD);
+            match mgr.locate(h) {
+                Some((mi, wi)) => {
+                    // The app showed its toggled-away scratchpad itself (tray,
+                    // its own hotkey): an ordinary window again, so a switch
+                    // away and back keeps it (#22). Checked now, so a SHOW
+                    // queued behind a later toggle-hide changes nothing.
+                    if h == SCRATCHPAD_HWND.load(Ordering::Relaxed)
+                        && IsWindowVisible(hwnd_from(h)).as_bool()
+                    {
+                        SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
+                    }
+                    // Already tracked. If an app just surfaced it on a HIDDEN
+                    // workspace (link click opening the browser, taskbar
+                    // activation, …), FOLLOW it: switch to its workspace. Never
+                    // pull the window out of its workspace — that half-shows it
+                    // over the active tiling. Foreground check keeps background
+                    // self-shows (toasts, splash refreshes) from yanking the
+                    // workspace.
+                    if wi != mgr.monitors[mi].active
+                        && IsWindowVisible(hwnd_from(h)).as_bool()
+                        && GetForegroundWindow() == hwnd_from(h)
+                    {
+                        mgr.monitors[mi].workspaces[wi].focused = h;
+                        mgr.focused_mon = mi;
+                        switch_monitor_workspace(mgr, mi, wi);
+                    }
+                }
+                None if is_manageable(hwnd_from(h)) => {
+                    let hwnd = hwnd_from(h);
+                    let rule = match_window_rule(hwnd);
+                    let launch_hmon = std::mem::replace(&mut mgr.pending_launch_mon, 0);
+                    let mut mi = mgr
+                        .mon_by_hmon(launch_hmon)
+                        .unwrap_or_else(|| monitor_index_for_window(mgr, hwnd));
+                    let mut wi = mgr.monitors[mi].active;
+                    if let Some(rule) = rule {
+                        if let Some(rule_mon) = rule.monitor {
+                            mi = rule_mon.min(mgr.monitors.len().saturating_sub(1));
+                            wi = mgr.monitors[mi].active;
+                        }
+                        if let Some(rule_ws) = rule.workspace {
+                            if rule.monitor.is_some() || mgr.cfg.per_monitor {
+                                wi = rule_ws
+                                    .min(mgr.monitors[mi].workspaces.len().saturating_sub(1));
+                            } else {
+                                // Clamped like the branch above: a rule naming a
+                                // workspace past `workspaces` used to index past
+                                // this monitor's list below and abort the WM.
+                                let last = mgr.cfg.workspaces.saturating_sub(1);
+                                (mi, wi) = mgr.global_to_ml(rule_ws.min(last));
+                            }
+                        }
+                    }
+                    let pending_at = SCRATCHPAD_PENDING_AT.load(Ordering::Relaxed);
+                    let pending =
+                        pending_at != 0 && GetTickCount64().saturating_sub(pending_at) <= 5_000;
+                    if pending_at != 0 && !pending {
+                        SCRATCHPAD_PENDING_AT.store(0, Ordering::Relaxed);
+                    }
+                    let class_matches = mgr.cfg.scratchpad_class.is_empty()
+                        || rule_field(&mgr.cfg.scratchpad_class, &window_class(hwnd), false);
+                    let scratch = mgr.cfg.scratchpad_enabled
+                        && SCRATCHPAD_HWND.load(Ordering::Relaxed) == 0
+                        && pending
+                        && class_matches;
+                    if scratch {
+                        SCRATCHPAD_PENDING_AT.store(0, Ordering::Relaxed);
+                        mi = mgr.focused_mon;
+                        wi = mgr.monitors[mi].active;
+                        SCRATCHPAD_HWND.store(h, Ordering::Relaxed);
+                    }
+                    let visible = wi == mgr.monitors[mi].active;
+                    // On a scrolling monitor: a new column right of the
+                    // focused one, scrolled into view.
+                    let floating = scratch || should_float(hwnd, rule);
+                    // An uncloak retry (#16a) can adopt a window long after
+                    // the user moved on to another one, which keeps the OS
+                    // foreground and gets no new FOREGROUND event: tile it,
+                    // but leave Astur's focus where the keyboard is, or
+                    // Alt+W would close the newcomer. Its next FOREGROUND
+                    // focuses it as usual.
+                    let quiet = event == EVENT_OBJECT_UNCLOAKED
+                        && !scratch
+                        && GetForegroundWindow() != hwnd;
+                    let prev_focus = mgr.monitors[mi].workspaces[wi].focused;
+                    natural_note(mgr, h);
+                    // Mosaic: where it keeps the biggest windows in the middle
+                    // (layout::mosaic_insert); other layouts append.
+                    let at = (!floating && mgr.layout(mi, wi) == "mosaic").then(|| {
+                        let ws = &mgr.monitors[mi].workspaces[wi];
+                        let tiled = tiled_windows(ws);
+                        let (area, outer) = mgr.monitors[mi].tile_area();
+                        let i = mosaic_insert(
+                            area,
+                            &mosaic_sizes(mgr, mi, &tiled),
+                            natural_px(mgr, mi, h),
+                            outer,
+                            mgr.cfg.inner_gap,
+                        );
+                        let idx = tiled
+                            .get(i)
+                            .and_then(|t| ws.windows.iter().position(|w| w == t))
+                            .unwrap_or(ws.windows.len());
+                        DropAt::Index(idx)
+                    });
+                    mgr.insert_window(h, mi, wi, at, floating);
+                    // Debug (#31): where a new window went, and why.
+                    log_debug!(
+                        "add {h:#x} class='{}' rect={:?} -> mon {mi} ws {wi} launch_mon={launch_hmon:#x} rule={} scratch={scratch} floating={floating}",
+                        window_class(hwnd),
+                        window_rect_of(h),
+                        rule.is_some()
+                    );
+                    if quiet && prev_focus != 0 {
+                        mgr.monitors[mi].workspaces[wi].focused = prev_focus;
+                        if !floating && config::is_strip(mgr.layout(mi, wi)) {
+                            ensure_visible(mgr, mi, wi);
+                        }
+                    }
+                    // Into MANAGED now, not at the sync after this command
+                    // (the mirror of untrack_window): EVENT_OBJECT_HIDE queues
+                    // RemoveHidden only for managed windows, so an app hiding
+                    // `h` before that sync would leave it holding a tile.
+                    MANAGED.lock().unwrap().push(h);
+                    // A hide that landed between is_manageable above and that
+                    // push was filtered out: catch it here. Later ones queue.
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        untrack_window(mgr, h);
+                        return;
+                    }
+                    if visible {
+                        if !quiet {
+                            mgr.focused_mon = mi;
+                        }
+                        // A quiet adoption is not the focus apply_styles
+                        // restyles: dim and border it as unfocused now,
+                        // before the retile, so its open motion ends on the
+                        // styled alpha instead of popping at the reveal.
+                        if global_focus(mgr) != h {
+                            style_window(hwnd, false, &mgr.cfg);
+                        }
+                        retile_monitor(mgr, mi);
+                    } else {
+                        mark_hidden_by_us(h);
+                        SUPPRESS.store(true, Ordering::Relaxed);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        SUPPRESS.store(false, Ordering::Relaxed);
+                    }
+                }
+                None => {
+                    // An app Astur launched that came up elevated is refused
+                    // (manage_reject's "elevated"), so the launch monitor it
+                    // was meant to claim would wait for the next, unrelated
+                    // window and put that on the wrong monitor. Only a window
+                    // appearing (SHOW, the uncloak retry): focusing an admin
+                    // window that was already open is no launch.
+                    if mgr.pending_launch_mon != 0
+                        && event != EVENT_SYSTEM_FOREGROUND
+                        && integrity_above_own(hwnd_from(h))
+                    {
+                        mgr.pending_launch_mon = 0;
+                    }
+                    // Rejection probe: which check refused the window and which
+                    // event asked, so the Add rate can be attributed. Re-walks
+                    // the checks (debug only); the window may have changed since
+                    // the guard ran, hence "now-passes".
+                    if log_on(LOG_DEBUG) {
+                        let hwnd = hwnd_from(h);
+                        let trigger = match event {
+                            EVENT_OBJECT_SHOW => "show",
+                            EVENT_SYSTEM_FOREGROUND => "foreground",
+                            EVENT_OBJECT_UNCLOAKED => "uncloaked",
+                            _ => "other",
+                        };
+                        log_debug!(
+                            "add rejected {h:#x} reason={} class='{}' event={trigger}",
+                            manage_reject(hwnd).unwrap_or("now-passes"),
+                            window_class(hwnd)
+                        );
+                    }
+                }
+            }
+        }
+        Cmd::Remove(h) => {
+            untrack_window(mgr, h);
+            // Destroyed: a recycled HWND must not inherit its mosaic size.
+            // Only here, not in untrack_window: a close-to-tray hide keeps
+            // it, or the re-show would note the shrunk slot as natural.
+            mgr.natural.remove(&h);
+        }
+        Cmd::RemoveHidden(h) => {
+            // An app-driven hide (close-to-tray etc.), queued at event time. The
+            // app may have shown the window again before this runs, and that
+            // SHOW's Add is skipped as our own echo when SUPPRESS is set and
+            // MANAGED still lists the window (it is only synced after the
+            // batch). Untracking it then left a VISIBLE window unmanaged for
+            // good (bench: 7 of 8 managed, once). Visible now = keep its slot.
+            // The other order, a re-show landing during this untrack's own
+            // retile, is covered in untrack_window.
+            if !IsWindowVisible(hwnd_from(h)).as_bool() {
+                untrack_window(mgr, h);
+            }
+        }
+        Cmd::Focused(h) => {
+            if let Some((mi, wi)) = mgr.locate(h) {
+                // Act only if `h` still owns the foreground now, at processing
+                // time. A queued FOREGROUND event can be stale by the time it
+                // is processed: an echo of a switch's own focus_window that
+                // queued behind the next Switch, or a click on an outgoing
+                // window mid-switch. Following one of those bounced the user
+                // back to a workspace they had just left, and two could keep a
+                // monitor flipping. The whole command is a no-op then (no MRU
+                // touch, no focused_mon), or a stale event would still point
+                // focused_mon at the wrong monitor for MoveToWs / FocusDir.
+                //
+                // This NARROWS the 2026-07-13 decision (5477d14) to leave this
+                // follow unguarded; it does not reverse it. The check is
+                // deliberately neither IsWindowVisible nor was_hidden_by_us:
+                // a Notepad++ second instance calls SetForegroundWindow on its
+                // still-hidden window without showing it, and must still pull
+                // the user to its workspace, which only this branch does
+                // (Cmd::Add's follow needs a visible window). Root owner, so a
+                // dialog the app raised right after still counts. Residual:
+                // after a refused focus_window or focus-sink claim, or a pick
+                // processed before its window's Remove, a stale event still
+                // passes.
+                let fg_root = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER).0 as isize;
+                if !focused_follow_allowed(fg_root, h) {
+                    // Forget it (Windows' pick the sink took over from, a
+                    // switch echo), or the next real click on h repeats
+                    // LAST_FG and is dropped.
+                    let _ = LAST_FG.compare_exchange(h, 0, Ordering::Relaxed, Ordering::Relaxed);
+                    return;
+                }
+                // The app foregrounded its toggled-away scratchpad before (or
+                // without) showing it: a summon, so it shows and `focused`
+                // never holds a hidden window (#22).
+                if scratch_hidden(h) {
+                    toggle_scratchpad(mgr);
+                    return;
+                }
+                touch_window_mru(h);
+                mgr.focused_mon = mi;
+                if wi == mgr.monitors[mi].active {
+                    mgr.monitors[mi].workspaces[wi].focused = h;
+                    // A clicked peeking tile, a parked one picked from the
+                    // taskbar or Alt+Tab: scroll it into view. Our own
+                    // focus_window echoes find it Full and do nothing.
+                    strip_reveal(mgr, h);
+                } else {
+                    // The OS foregrounded a window on a hidden workspace (an app
+                    // activated it — link opened in the browser, taskbar click).
+                    // Follow it there; pulling it out would break both layouts.
+                    mgr.monitors[mi].workspaces[wi].focused = h;
+                    switch_monitor_workspace(mgr, mi, wi);
+                }
+            } else {
+                // An untracked owned popup ("Save changes?", a login prompt)
+                // of a tile on an active workspace. One the app centres on a
+                // PARKED owner opens off screen, and the taskbar or Alt+Tab
+                // then activates the popup, never the disabled owner: scroll
+                // the owner in and bring the popup onto a monitor
+                // (unpark_window moves only a window that lies on none).
+                let fg = GetForegroundWindow();
+                let root = GetAncestor(fg, GA_ROOTOWNER).0 as isize;
+                if fg == hwnd_from(h) && root != h {
+                    if let Some((mi, wi)) = mgr
+                        .locate(root)
+                        .filter(|&(mi, wi)| wi == mgr.monitors[mi].active)
+                    {
+                        mgr.focused_mon = mi;
+                        mgr.monitors[mi].workspaces[wi].focused = root;
+                        strip_reveal(mgr, root);
+                        unpark_window(h, None, false);
+                    }
+                }
+            }
+        }
+        Cmd::ActivateWindow(h) => {
+            // A launcher list opened before the scratchpad went away.
+            if scratch_hidden(h) {
+                toggle_scratchpad(mgr);
+                return;
+            }
+            if let Some((mi, wi)) = mgr.locate(h) {
+                mgr.focused_mon = mi;
+                mgr.monitors[mi].workspaces[wi].focused = h;
+                if wi != mgr.monitors[mi].active {
+                    switch_monitor_workspace(mgr, mi, wi);
+                } else {
+                    strip_reveal(mgr, h);
+                }
+                // focus_window's SW_SHOW leaves a minimised window minimised.
+                // Restored here, after the switch: on a hidden workspace a
+                // restore from the caller's thread would show it on this one.
+                let hwnd = hwnd_from(h);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                touch_window_mru(h);
+                focus_window(h);
+            }
+        }
+        Cmd::PeekClick(h) => {
+            if peek_click_live(mgr, h) {
+                process(mgr, Cmd::ActivateWindow(h));
+            }
+        }
+        Cmd::FocusMouse(h) => {
+            // Queued before a programmatic focus change (a switch, keyboard
+            // focus) but processed after it: the poll's own settle check ran
+            // too early to see it. Drop it rather than yank focus back.
+            if !focus_mouse_allowed(now_ms(), FOLLOW_SETTLE_MS.load(Ordering::Relaxed)) {
+                return;
+            }
+            // Focus-follows-mouse: only act on a tracked window on a visible
+            // workspace that isn't already the focused one.
+            if let Some((mi, wi)) = mgr.locate(h) {
+                // Never scrolls (plan/scrolling.md "Focus"): hovering a
+                // peeking tile does not focus it. Off scrolling every tile
+                // is Full, and the layout check keeps that free.
+                if config::is_strip(mgr.layout(mi, wi))
+                    && tile_slot(mgr, h).is_some_and(|(_, v)| v != Vis::Full)
+                {
+                    return;
+                }
+                if wi == mgr.monitors[mi].active
+                    && !(mgr.focused_mon == mi && mgr.monitors[mi].workspaces[wi].focused == h)
+                {
+                    mgr.focused_mon = mi;
+                    mgr.monitors[mi].workspaces[wi].focused = h;
+                    focus_window(h);
+                }
+            }
+        }
+        Cmd::BarClick(hmon, local) => {
+            if let Some(mi) = mgr.mon_by_hmon(hmon) {
+                if local < mgr.monitors[mi].workspaces.len() {
+                    mgr.focused_mon = mi;
+                    if local != mgr.monitors[mi].active {
+                        switch_monitor_workspace(mgr, mi, local);
+                    } else {
+                        let w = &mut mgr.monitors[mi].workspaces[local];
+                        let f = focus_target(w);
+                        w.focused = f;
+                        if f != 0 {
+                            focus_window(f);
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::BarFocus(h) => {
+            // App button clicked: focus that window (same effect as clicking
+            // it, so a parked strip tile scrolls into view first).
+            if IsWindow(hwnd_from(h)).as_bool() {
+                strip_reveal(mgr, h);
+                focus_window(h);
+            }
+        }
+        Cmd::Extra(index) => process_extra(mgr, index),
+        Cmd::BarAction {
+            hmon,
+            wgt,
+            button,
+            sub,
+        } => run_bar_action(mgr, hmon, wgt, button, sub),
+        // The focused monitor's active workspace only (#28). The extra
+        // hotkey `layout` and the IPC verb both arrive here.
+        Cmd::SetLayout(layout) => set_workspace_layout(mgr, mgr.focused_mon, &layout),
+        Cmd::CycleLayout(d) => {
+            let step = if d > 0 { "next" } else { "previous" };
+            set_workspace_layout(mgr, mgr.focused_mon, step);
+        }
+        Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
+        Cmd::BarCycle(hmon, dir) => {
+            // Wheel over the bar: previous/next workspace on that monitor (wraps).
+            if let Some(mi) = mgr.mon_by_hmon(hmon) {
+                let count = mgr.monitors[mi].workspaces.len();
+                if count > 1 {
+                    let cur = mgr.monitors[mi].active as i32;
+                    let next = (cur + dir).rem_euclid(count as i32) as usize;
+                    show_workspace(mgr, mi, next);
+                }
+            }
+        }
+        Cmd::Reload(cfg, full) => {
+            // Redo only what the new values change: a colour-only save used to
+            // unstyle, re-tile and restyle every window (a visible flash and a
+            // full layout pass). Diffed here against mgr.cfg, not
+            // in the watcher: apply_theme has already replaced UI_CFG, and
+            // mgr.cfg also holds runtime changes the file resets (Alt+H/L
+            // master_ratio, layout switches), which must still re-tile.
+            let mut g = if full {
+                config::ReloadGroups::full()
+            } else {
+                config::reload_groups(&mgr.cfg, &cfg)
+            };
+            // Scratchpad turned off, or switched to another app, while toggled
+            // away: show it now, while the old cfg still allows the toggle.
+            // Off, nothing could show it again until Quit (#22). From here it
+            // is a plain floating window.
+            let new_app = cfg.scratchpad_command != mgr.cfg.scratchpad_command
+                || cfg.scratchpad_class != mgr.cfg.scratchpad_class;
+            if mgr.cfg.scratchpad_enabled
+                && (!cfg.scratchpad_enabled || new_app)
+                && scratch_hidden(SCRATCHPAD_HWND.load(Ordering::Relaxed))
+            {
+                toggle_scratchpad(mgr);
+            }
+            // Another app: let the old window go, so the next toggle starts
+            // the new one instead of toggling the old.
+            if new_app {
+                SCRATCHPAD_HWND.store(0, Ordering::Relaxed);
+                SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
+                SCRATCHPAD_PENDING_AT.store(0, Ordering::Relaxed);
+            }
+            // Which animations were on: their caches are current (below).
+            let (slid, glided) = (slide_enabled(&mgr.cfg), glide_enabled(&mgr.cfg));
+            mgr.cfg = *cfg;
+            // The file wins over runtime layout switches on EVERY reload, as
+            // it did while the layout was global (the diff above saw the
+            // switch in mgr.cfg). Now the switch lives on the workspace
+            // (#28), so the diff cannot see it: drop every switch, and
+            // re-tile if a workspace's layout moved.
+            for mi in 0..mgr.monitors.len() {
+                for wi in 0..mgr.monitors[mi].workspaces.len() {
+                    if let Some(l) = mgr.monitors[mi].workspaces[wi].layout.take() {
+                        g.wm |= l != mgr.layout(mi, wi);
+                    }
+                }
+            }
+            // Gaps/opacity may have changed — cached snapshots are now stale.
+            // Each cache too after an off spell of its own animation: a switch
+            // with the slide off neither captures nor drops the workspace it
+            // leaves, so a snapshot from before it would slide in its old
+            // layout; with the glide off nothing re-shoots cold tiles. A
+            // change while its animation was on keeps it: clearing made the
+            // next switch to each workspace a cover with no slide.
+            if g.wm || g.style || (g.anim && !slid) {
+                snap_clear();
+            }
+            if g.wm || g.style || (g.anim && !glided) {
+                cold_clear(); // window sizes and styles too
+            }
+            if g.wm {
+                // Apply new workspace counts / mode, then recompute work areas
+                // for the (possibly changed) bar height. Bars themselves are
+                // recreated on the main thread (WM_RELOAD -> ensure_bars).
+                distribute_workspaces(
+                    &mut mgr.monitors,
+                    mgr.primary,
+                    mgr.cfg.workspaces,
+                    mgr.cfg.per_monitor,
+                );
+                // A lower count folds removed workspaces into workspace 0,
+                // and can make it the active one: their visibility flips.
+                normalize_visibility(mgr);
+                reserve_bar(&mut mgr.monitors, &mgr.cfg);
+            }
+            if g.wm || g.anim {
+                // Bar height and the animation settings may have changed: new
+                // crop targets (and whether to render at all); old crops stay
+                // only for unchanged ones (see wp_publish). An explicit Reload
+                // (full) re-renders anyway: it is the recovery for a wallpaper
+                // change Astur missed or a failed render.
+                wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, !full);
+            }
+            if g.style {
+                // Reset every window's styling so disabling opacity/borders
+                // takes effect, then re-apply from scratch.
+                SUPPRESS.store(true, Ordering::Relaxed);
+                for m in &mgr.monitors {
+                    for ws in &m.workspaces {
+                        for &h in &ws.windows {
+                            unstyle_window(hwnd_from(h));
+                        }
+                    }
+                }
+                SUPPRESS.store(false, Ordering::Relaxed);
+                STYLED_FOCUS.store(0, Ordering::Relaxed);
+            }
+            if g.wm {
+                ensure_visible_all(mgr);
+                retile_all(mgr);
+            }
+            if g.wm || g.style {
+                style_all(mgr);
+            }
+        }
+        Cmd::FocusDir(d) => {
+            if !mgr.tiling {
+                return;
+            }
+            let mi = mgr.focused_mon;
+            let a = mgr.monitors[mi].active;
+            if let Some(target) = focus_step(&mgr.monitors[mi].workspaces[a], d) {
+                mgr.monitors[mi].workspaces[a].focused = target;
+                focus_window(target);
+                bump_follow_settle();
+            }
+        }
+        Cmd::SwapDir(d) => {
+            if !mgr.tiling {
+                return;
+            }
+            let mi = mgr.focused_mon;
+            let a = mgr.monitors[mi].active;
+            let len = mgr.monitors[mi].workspaces[a].windows.len();
+            if let Some(idx) = focused_index(&mgr.monitors[mi].workspaces[a]) {
+                if len > 1 {
+                    let ni = (idx as i32 + d).rem_euclid(len as i32) as usize;
+                    mgr.monitors[mi].workspaces[a].windows.swap(idx, ni);
+                    retile_monitor(mgr, mi);
+                }
+            }
+        }
+        Cmd::PromoteMaster => {
+            if !mgr.tiling {
+                return;
+            }
+            let mi = mgr.focused_mon;
+            let a = mgr.monitors[mi].active;
+            if mgr.layout(mi, a) == "mosaic" {
+                // Mosaic has no master: the window goes to the slot nearest
+                // the middle (#27).
+                // Repeated until it stays (each step gains more than
+                // MOSAIC_MARGIN, so it ends): one press reaches the middle,
+                // a second does nothing.
+                let h = mgr.monitors[mi].workspaces[a].focused;
+                let (r, _) = mgr.monitors[mi].tile_area();
+                let mid = (r.left + r.right, r.top + r.bottom);
+                let mut moved = false;
+                for _ in 0..mgr.monitors[mi].workspaces[a].windows.len() {
+                    let Some(t) = mosaic_target(mgr, mi, h, mid) else {
+                        break;
+                    };
+                    swap_windows(&mut mgr.monitors[mi].workspaces[a].windows, h, t);
+                    moved = true;
+                }
+                if moved {
+                    retile_monitor(mgr, mi);
+                }
+                return;
+            }
+            if let Some(idx) = focused_index(&mgr.monitors[mi].workspaces[a]) {
+                if idx != 0 {
+                    mgr.monitors[mi].workspaces[a].windows.swap(0, idx);
+                    retile_monitor(mgr, mi);
+                }
+            }
+        }
+        Cmd::ResizeMaster(delta) => {
+            if !mgr.tiling {
+                return;
+            }
+            let mi = mgr.focused_mon;
+            if mgr.active_layout(mi) == "master" {
+                // Master layout: one master width shared by every master monitor.
+                mgr.cfg.master_ratio = (mgr.cfg.master_ratio + delta).clamp(0.15, 0.85);
+            } else if mgr.active_layout(mi) == "mosaic" {
+                // Mosaic: the focused window's own natural size, x1.1 or /1.1.
+                let ws = &mgr.monitors[mi].workspaces[mgr.monitors[mi].active];
+                let f = ws.focused;
+                if f != 0 && !ws.floating.contains(&f) {
+                    let k = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                    let (w, h) = natural_px(mgr, mi, f);
+                    let s = |v: i32| ((v as f64 * k).round() as i32).max(32);
+                    natural_store(mgr, mi, f, (s(w), s(h)));
+                }
+            } else {
+                // Dwindle: grow/shrink the focused window's own split so H/L do
+                // something useful here too (master_ratio is unused by dwindle).
+                let a = mgr.monitors[mi].active;
+                let ws = &mgr.monitors[mi].workspaces[a];
+                let tiled: Vec<isize> = ws
+                    .windows
+                    .iter()
+                    .copied()
+                    .filter(|h| !ws.floating.contains(h) && !IsIconic(hwnd_from(*h)).as_bool())
+                    .collect();
+                let n = tiled.len();
+                if n >= 2 {
+                    if let Some(idx) = tiled.iter().position(|&h| h == ws.focused) {
+                        // The window at idx owns split level idx (first part); the
+                        // last window is the remainder of level n-2 (gets 1-ratio).
+                        let (level, remainder) = if idx < n - 1 {
+                            (idx, false)
+                        } else {
+                            (n - 2, true)
+                        };
+                        let splits = &mut mgr.monitors[mi].workspaces[a].splits;
+                        if splits.len() < n - 1 {
+                            splits.resize(n - 1, 0.5);
+                        }
+                        let cur = split_ratio(splits, level);
+                        // Positive delta always grows the focused window.
+                        let nr = if remainder { cur - delta } else { cur + delta };
+                        splits[level] = nr.clamp(0.05, 0.95);
+                    }
+                }
+            }
+            retile_monitor(mgr, mi);
+        }
+        Cmd::Switch(i) => {
+            if i >= mgr.cfg.workspaces || mgr.monitors.is_empty() {
+                return;
+            }
+            let (mi, local) = mgr.global_to_ml(i);
+            if mi >= mgr.monitors.len() || local >= mgr.monitors[mi].workspaces.len() {
+                return;
+            }
+            show_workspace(mgr, mi, local);
+        }
+        Cmd::YasbFocus(focus) => yasb::focus_workspace(mgr, focus),
+        Cmd::MoveToWs(i) => {
+            if i >= mgr.cfg.workspaces || !mgr.tiling || mgr.monitors.is_empty() {
+                return;
+            }
+            let from_mi = mgr.focused_mon;
+            let from_a = mgr.monitors[from_mi].active;
+            let h = mgr.monitors[from_mi].workspaces[from_a].focused;
+            if h == 0 {
+                return;
+            }
+            let (to_mi, to_local) = mgr.global_to_ml(i);
+            if to_mi >= mgr.monitors.len() || to_local >= mgr.monitors[to_mi].workspaces.len() {
+                return;
+            }
+            if to_mi == from_mi && to_local == from_a {
+                return;
+            }
+            // Carries the floating flag: sending a floated window to another
+            // workspace used to silently re-tile it (review B-07).
+            if !mgr.move_window(h, to_mi, to_local, None) {
+                return;
+            }
+            // On the same monitor the source workspace is about to be hidden by
+            // the switch below (the early return above rules out staying).
+            // Reflowing it first only ran a motion handshake (overlay, DwmFlush,
+            // up to 250 ms) that the slide then covered and cut back
+            // from, before the switch could even start (SWITCH-3). Its windows
+            // are placed while hidden instead, after the switch. Another monitor
+            // keeps the source workspace on screen, so it retiles as before.
+            let reflow_now = move_needs_source_retile(to_mi, from_mi);
+            // Follow the window: show its destination workspace, focus it,
+            // warp. The focus moves first: the source motion ends each
+            // window's dim at global_focus.
+            mgr.focused_mon = to_mi;
+            let to_shown = to_local == mgr.monitors[to_mi].active;
+            if reflow_now {
+                // Instant when the destination retiles below: one motion at a
+                // time, and that one shows the moved window arriving.
+                retile_monitor_opts(mgr, from_mi, to_shown);
+            }
+            if !to_shown {
+                switch_monitor_workspace(mgr, to_mi, to_local);
+                if !reflow_now {
+                    // The capture the switch just took of from_a (its snapshot
+                    // once the worker hands it back) still shows h in its old
+                    // slot: never slide that in. Then lay out what is left.
+                    snap_remove(mgr.monitors[from_mi].hmon, from_a);
+                    place_hidden_workspace(mgr, from_mi, from_a);
+                }
+            } else {
+                retile_monitor(mgr, to_mi);
+                focus_window(h);
+                if mgr.cfg.cursor_follows_focus {
+                    center_cursor_on(mgr, h);
+                }
+                // The retile is posted: for a moment the cursor can sit over
+                // the tile's old occupant, and the hover poll would focus it.
+                bump_follow_settle();
+            }
+        }
+        Cmd::ToggleTiling => {
+            // Flip tiling only. Workspaces stay intact so Alt+1..9 keeps working
+            // whether tiling is on or off; turning it back on re-applies layout.
+            mgr.tiling = !mgr.tiling;
+            if mgr.tiling {
+                // Focus moved freely in float mode (strip_reveal does nothing
+                // while !tiling): show each strip's focused column again.
+                ensure_visible_all(mgr);
+                retile_all(mgr);
+                let mi = mgr.focused_mon;
+                let a = mgr.monitors[mi].active;
+                let w = &mut mgr.monitors[mi].workspaces[a];
+                let f = focus_target(w);
+                w.focused = f;
+                if f != 0 {
+                    focus_window(f);
+                }
+            } else {
+                // Nothing places windows in float mode, so a parked one would
+                // stay off screen for good (hidden ones too, once shown).
+                unpark_all(mgr);
+            }
+        }
+        Cmd::ToggleFloat => {
+            if !mgr.tiling {
+                return;
+            }
+            let (mi, a, h) = mgr.focused();
+            if h == 0 {
+                return;
+            }
+            let ws = &mut mgr.monitors[mi].workspaces[a];
+            if let Some(p) = ws.floating.iter().position(|&x| x == h) {
+                ws.floating.remove(p);
+                // The size given while floating becomes its mosaic size.
+                if let Some(s) = natural_dips(h) {
+                    mgr.natural.insert(h, s);
+                }
+            } else {
+                ws.floating.push(h);
+                // Floating windows are never placed: a parked tile would float
+                // off screen.
+                unpark_tracked(h);
+                // A float resized in place and unfloated back into the same
+                // slot morphs to it.
+                slot_forget(h);
+            }
+            // Un-floated, it re-enters the strip at its old slot, which can
+            // lie off the view: scroll to it, or it parks while focused.
+            ensure_visible(mgr, mi, a);
+            retile_monitor(mgr, mi);
+        }
+        Cmd::CloseFocused => {
+            let (_, _, h) = mgr.focused();
+            if h != 0 {
+                let _ = PostMessageW(hwnd_from(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        // The loop's update_bar does the work (and clears the flag again at
+        // its top). Cleared here too, before any title is read, so a rename
+        // from now on queues exactly one more refresh.
+        Cmd::BarRefresh => bar_refresh_clear(&BAR_REFRESH_QUEUED),
+        Cmd::RetileFor(h) => {
+            // A minimise (this command's MINIMIZESTART) drops the window's
+            // DWM surface: cold until it is placed on screen again.
+            if IsIconic(hwnd_from(h)).as_bool() {
+                warm_forget(h);
+            }
+            // Resolved now, not when the event fired: commands queued ahead
+            // of this one (MoveToWs, Remove, a switch) can move h.
+            let target = retile_for_target(
+                mgr.locate(h),
+                |mi| mgr.monitors[mi].active,
+                |mi, wi| mgr.monitors[mi].workspaces[wi].floating.contains(&h),
+            );
+            if let Some(mi) = target {
+                // The strip shrank or grew under the offset: keep the focused
+                // column in view, as every membership change does.
+                let a = mgr.monitors[mi].active;
+                ensure_visible(mgr, mi, a);
+                retile_monitor(mgr, mi);
+            }
+        }
+        Cmd::RefreshMonitors => refresh_monitors(mgr),
+        Cmd::RefreshWorkAreas => refresh_work_areas(mgr),
+        Cmd::DragUnmaximize(h, r) => {
+            // The hook predicted this rect; do the parts that can block here.
+            let hwnd = hwnd_from(h);
+            if IsWindow(hwnd).as_bool() {
+                // Straight to the predicted rect in one restore (INPUT-9): an
+                // SW_RESTORE went to the old normal rect first, a full app
+                // relayout, and commit_rect then resized it again. Should the
+                // placement not take, SW_RESTORE as before: commit_rect on a
+                // window still WS_MAXIMIZE would corrupt its restore state.
+                let direct = unmaximize_to(hwnd, r);
+                if !direct {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                // Exact-position fixup, and the whole move when the placement
+                // fell back. After a direct restore the size already matches,
+                // so this is at most a move.
+                commit_rect(h, r.left, r.top, r.right - r.left, r.bottom - r.top);
+                log_debug!(
+                    "DragUnmaximize {h:#x} -> {},{} {}x{} direct={direct}",
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top
+                );
+            }
+        }
+        Cmd::DragStarted(h, _) => {
+            // Alt-resize can also start on a maximized window. Restoring may
+            // invoke its relayout, so it belongs here, never on the hook.
+            if IsZoomed(hwnd_from(h)).as_bool() {
+                let r = window_rect_of(h);
+                if !unmaximize_to(hwnd_from(h), r) {
+                    let _ = ShowWindow(hwnd_from(h), SW_RESTORE);
+                }
+            }
+            // Raised (not activated: the click stays swallowed) so it passes
+            // over its neighbours instead of under them. Z-order only, so
+            // LAST_SENT is untouched.
+            if !IsHungAppWindow(hwnd_from(h)).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd_from(h),
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    foreign_swp_flags(
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                        ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+                    ),
+                );
+            }
+        }
+        Cmd::DragMoved(h, x, y, r) => {
+            // Preserve a DPI-driven size change while landing the release point.
+            // This is ordered after live samples by the manager's own queue.
+            place_drag(DragFrame {
+                hwnd: h,
+                rect: r,
+                resize: false,
+            });
+            if !mgr.tiling {
+                return;
+            }
+            let Some((from_mi, from_wi)) = mgr.locate(h) else {
+                return;
+            };
+            // Floating windows keep the rect the user dropped them at — but if
+            // that was on ANOTHER monitor they must change owner, or switching
+            // workspaces on the old monitor SW_HIDEs a window the user is
+            // looking at on the new one (review B-06).
+            if mgr.monitors[from_mi].workspaces[from_wi]
+                .floating
+                .contains(&h)
+            {
+                // Grabbed while its workspace was being switched away (the
+                // overlay lets input through, so the drag can start in the gap
+                // before the hide) and now SW_HIDE'd there. Re-homing it would
+                // put a hidden window into a visible workspace, where nothing
+                // shows it again: tracked but invisible, lost to the user.
+                if from_wi != mgr.monitors[from_mi].active {
+                    return;
+                }
+                let to_mi = monitor_index_for_point(mgr, POINT { x, y });
+                if to_mi != from_mi {
+                    let to_a = mgr.monitors[to_mi].active;
+                    if mgr.move_window(h, to_mi, to_a, None) {
+                        mgr.focused_mon = to_mi;
+                        log_debug!("floating window {h:#x} re-homed {from_mi} -> {to_mi}");
+                    }
+                }
+                return;
+            }
+            let from_a = mgr.monitors[from_mi].active;
+            if from_wi != from_a {
+                return;
+            }
+            let pt = POINT { x, y };
+            let to_mi = monitor_index_for_point(mgr, pt);
+            let target = window_under_point(mgr, to_mi, pt, h);
+            // Dropped on a scrolling monitor: a drop zone (plan/scrolling.md
+            // "Keys"), which part of a window it landed on or which end of
+            // the strip; None when it landed back in its own slot.
+            let scrolling = config::is_strip(mgr.active_layout(to_mi));
+            let zone = if scrolling {
+                // A vertical strip runs the same zones transposed: the
+                // top / bottom quarter is a new row above / below, the
+                // middle joins the row.
+                let v = config::strip_vertical(mgr.active_layout(to_mi));
+                let tr = |r: RECT| if v { transpose(r) } else { r };
+                let own = (to_mi == from_mi)
+                    .then(|| tile_slot(mgr, h))
+                    .flatten()
+                    .map(|(slot, _)| tr(slot));
+                let on = target.map(|t| (t, tr(window_rect_of(t))));
+                let tiles: Vec<(isize, RECT)> =
+                    workspace_layout(mgr, to_mi, mgr.monitors[to_mi].active)
+                        .into_iter()
+                        .filter(|&(w, _)| w != h)
+                        .map(|(w, r)| (w, tr(r)))
+                        .collect();
+                let p = if v { POINT { x: y, y: x } } else { pt };
+                // The work area, not strip_tile: peek slivers count as on
+                // screen, so the gap beside one is a gap (R9).
+                let hidden = PlaceMap::new(mgr, to_mi, mgr.monitors[to_mi].active).hidden;
+                let view = tr(mgr.monitors[to_mi].work_area);
+                drop_zone(p, on, own, view, &tiles, &hidden)
+            } else {
+                None
+            };
+            if to_mi == from_mi && scrolling {
+                if let Some(zone) = zone {
+                    // A column of one keeps its settings (width, full-width
+                    // toggle) through the move. A tile leaving a shared
+                    // column starts at the default width, like an expel.
+                    let ws = &mgr.monitors[from_mi].workspaces[from_a];
+                    let cols = ws.strip.columns(&tiled_windows(ws));
+                    let keep = locate_tile(&cols, h)
+                        .filter(|&(ci, _)| cols[ci].len() == 1)
+                        .and_then(|_| ws.strip.col_meta(&[h]).copied());
+                    if mgr.move_window(h, from_mi, from_a, Some(zone))
+                        && !matches!(zone, DropAt::Below(_))
+                    {
+                        if let Some(meta) = keep {
+                            let default = mgr.cfg.scroll_default_width;
+                            let ws = &mut mgr.monitors[from_mi].workspaces[from_a];
+                            *ws.strip.col_mut(h, default) = ColMeta { active: h, ..meta };
+                            ensure_visible(mgr, from_mi, from_a);
+                        }
+                    }
+                }
+                mgr.monitors[from_mi].workspaces[from_a].focused = h;
+                // h is the focus the motion's dims end at (global_focus).
+                mgr.focused_mon = from_mi;
+                retile_drop(mgr, from_mi);
+            } else if to_mi == from_mi {
+                // Reorder within the same monitor: swap with the window dropped
+                // onto. Mosaic leaves wallpaper between windows, so there a drop
+                // anywhere swaps into the slot nearest the dropped window's
+                // centre (mosaic_target); the drop glide then moves everyone.
+                let target = if mgr.layout(from_mi, from_a) == "mosaic" {
+                    mosaic_target(mgr, from_mi, h, (r.left + r.right, r.top + r.bottom))
+                } else {
+                    target
+                };
+                if let Some(t) = target {
+                    swap_windows(&mut mgr.monitors[to_mi].workspaces[from_a].windows, h, t);
+                }
+                mgr.monitors[from_mi].workspaces[from_a].focused = h;
+                mgr.focused_mon = from_mi;
+                retile_drop(mgr, from_mi);
+            } else {
+                // Move the window to the monitor it was dropped on, landing it
+                // where it was dropped in the tiled order (or its drop zone).
+                let to_a = mgr.monitors[to_mi].active;
+                let at = if scrolling {
+                    zone
+                } else {
+                    target
+                        .and_then(|t| {
+                            mgr.monitors[to_mi].workspaces[to_a]
+                                .windows
+                                .iter()
+                                .position(|&w| w == t)
+                        })
+                        .map(DropAt::Index)
+                };
+                if !mgr.move_window(h, to_mi, to_a, at) {
+                    return;
+                }
+                mgr.focused_mon = to_mi;
+                // The source closes its gap instantly; the destination's
+                // motion shows the window settling in from the drop.
+                retile_monitor_opts(mgr, from_mi, true);
+                retile_drop(mgr, to_mi);
+            }
+            focus_window(h);
+        }
+        Cmd::DragResized(h, rect) => {
+            // The user (or this drag) just placed it: the rect Astur last
+            // sent no longer describes it, so Quit's sliver restore must not
+            // pull it back there (tiled windows are re-placed below anyway).
+            // Not when an Aero-snap maximise ended the drag maximised: its
+            // entry is what app_keeps reads to keep a tile the user
+            // maximised (#32), and unpark_window never reads `sent` for a
+            // zoomed window.
+            if !IsZoomed(hwnd_from(h)).as_bool() {
+                last_sent_forget(h);
+            }
+            // Tiled resize: apply its final slot once. Floating/unmanaged
+            // windows keep the exact release rect; native drags already landed.
+            if let Some(r) = rect {
+                if tile_slot(mgr, h).is_none() {
+                    commit_rect(h, r.left, r.top, r.right - r.left, r.bottom - r.top);
+                }
+            }
+            if !mgr.tiling {
+                return;
+            }
+            let Some((mi, wi)) = mgr.locate(h) else {
+                return;
+            };
+            // Hidden mid-switch: re-homing it would put a hidden window into
+            // a visible workspace (DragMoved's rule).
+            if wi != mgr.monitors[mi].active {
+                return;
+            }
+            let float = mgr.monitors[mi].workspaces[wi].floating.contains(&h);
+            // A native move of a float, or off a floating workspace, onto
+            // another monitor re-homes it there (B-06's rule, as Alt-drag),
+            // or the old monitor's next switch hides it and a floating
+            // workspace's retile centres it back (unpark_floating).
+            if rect.is_none() && (float || mgr.layout(mi, wi) == "floating") {
+                let to_mi = monitor_index_for_window(mgr, hwnd_from(h));
+                let to_a = mgr.monitors[to_mi].active;
+                if to_mi != mi && mgr.move_window(h, to_mi, to_a, None) {
+                    mgr.focused_mon = to_mi;
+                    retile_monitor_opts(mgr, mi, true);
+                    retile_drop(mgr, to_mi);
+                    return;
+                }
+            }
+            if float {
+                return;
+            }
+            // Ended maximised (an Aero-snap maximise by the title bar): not a
+            // resize. Its maximised rect would rewrite the master ratio, a
+            // dwindle split or a column width behind the kept maximise
+            // (app_keeps), lost on restore; the rest just retile.
+            if IsZoomed(hwnd_from(h)).as_bool() {
+                retile_drop(mgr, mi);
+                return;
+            }
+            // Dragged to another size: a slot it keeps (a stack tile, a grid
+            // cell) morphs back.
+            slot_forget(h);
+            let r = match rect {
+                Some(r) => r,
+                None => {
+                    let mut r = RECT::default();
+                    if GetWindowRect(hwnd_from(h), &mut r).is_err() {
+                        retile_drop(mgr, mi);
+                        return;
+                    }
+                    r
+                }
+            };
+            let (wa, outer) = mgr.monitors[mi].tile_area();
+            if config::is_strip(mgr.layout(mi, wi)) {
+                // A horizontal edge sets the column width, a vertical one the
+                // tile's share of its column (plan/scrolling.md "Keys"). A
+                // vertical strip runs it transposed: the bottom edge sets
+                // the row height, a side edge the tile's share of its row.
+                if let Some((mut slot, _)) = tile_slot(mgr, h) {
+                    let (tile, v) = mgr.strip_tile(mi, wi);
+                    let tr = |r: RECT| if v { transpose(r) } else { r };
+                    let placed = tr(adjust_for_border(hwnd_from(h), slot));
+                    let tiled = tiled_windows(&mgr.monitors[mi].workspaces[wi]);
+                    if v {
+                        // strip_layout_v cuts a tabbed row's bar off the
+                        // tile, but col_width reads the whole row: measure
+                        // the row from the bar's top.
+                        let ws = &mgr.monitors[mi].workspaces[wi];
+                        let dpi = monitor_dpi(mgr.monitors[mi].hmon);
+                        let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
+                        let out =
+                            strip_out(&ws.strip, &tiled, ws.focused, tile, &mgr.cfg, tab_h, v);
+                        let cols = ws.strip.columns(&tiled);
+                        if let Some(bar) = locate_tile(&cols, h)
+                            .and_then(|(ci, _)| out.tab_bars.get(ci).copied().flatten())
+                        {
+                            slot.top = bar.top;
+                        }
+                    }
+                    let (slot, view) = (tr(slot), tr(tile.0));
+                    let (new_w, new_h) = strip_resize(tr(r), placed, slot);
+                    let inner = mgr.cfg.inner_gap;
+                    let default = mgr.cfg.scroll_default_width;
+                    let ws = &mut mgr.monitors[mi].workspaces[wi];
+                    if let Some(px) = new_w {
+                        let cols = ws.strip.columns(&tiled);
+                        let widths: Vec<f32> = ws
+                            .strip
+                            .strip_cols(&cols, ws.focused, default)
+                            .iter()
+                            .map(|c| c.width)
+                            .collect();
+                        let ci = locate_tile(&cols, h).map_or(usize::MAX, |(ci, _)| ci);
+                        let len = view.right - view.left;
+                        let width = drag_width(len, &widths, ci, px, outer, inner, tile.2);
+                        ws.strip.set_width(h, width, default);
+                    }
+                    if let (Some(px), Some((_, share))) = (new_h, ws.strip.tile_share(&tiled, h)) {
+                        // Tile heights are weight shares of one column total.
+                        let total = (slot.bottom - slot.top).max(1) as f32 / share;
+                        ws.strip
+                            .adjust_tile_height(&tiled, h, px as f32 / total - share);
+                    }
+                    ensure_visible(mgr, mi, wi);
+                }
+                retile_drop(mgr, mi);
+                return;
+            }
+            if mgr.layout(mi, wi) == "mosaic" {
+                // The natural size scales by dropped over slot size
+                // (layout::mosaic_resized), both visible frames. Not after an
+                // Aero-snap maximise or a native move onto another monitor
+                // (rescaled by its DPI): neither is a resize, it just retiles.
+                let hwnd = hwnd_from(h);
+                let resized = !IsZoomed(hwnd).as_bool()
+                    && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize
+                        == mgr.monitors[mi].hmon;
+                if let Some((slot, _)) = resized.then(|| tile_slot(mgr, h)).flatten() {
+                    let got = match rect {
+                        // The hook's rect has the invisible borders: take
+                        // off the insets the slot was placed with.
+                        Some(r) => {
+                            let a = adjust_for_border(hwnd_from(h), slot);
+                            RECT {
+                                left: r.left + slot.left - a.left,
+                                top: r.top + slot.top - a.top,
+                                right: r.right - (a.right - slot.right),
+                                bottom: r.bottom - (a.bottom - slot.bottom),
+                            }
+                        }
+                        // A native drag already landed.
+                        None => frame_bounds(hwnd_from(h)).unwrap_or(r),
+                    };
+                    // A plain move (title-bar drag) keeps the size: storing
+                    // the shown, capped size would lose the window's own.
+                    // A native drag goes by its own start size: an app that
+                    // refuses its slot keeps another size through a move.
+                    let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+                    let start = if rect.is_none() {
+                        native_drag_start_size(h)
+                    } else {
+                        None
+                    };
+                    if mosaic_drop_resized(start, size(r), size(slot), size(got)) {
+                        let nat = mosaic_resized(natural_px(mgr, mi, h), slot, got);
+                        natural_store(mgr, mi, h, nat);
+                    } else if rect.is_none() {
+                        // A title-bar move: the same nearest-slot drop as Win+drag.
+                        let c = (got.left + got.right, got.top + got.bottom);
+                        if let Some(t) = mosaic_target(mgr, mi, h, c) {
+                            swap_windows(&mut mgr.monitors[mi].workspaces[wi].windows, h, t);
+                        }
+                    }
+                }
+                retile_drop(mgr, mi);
+                return;
+            }
+            // Tiled order must match what retile_monitor / dwindle_layout use.
+            let tiled: Vec<isize> = mgr.monitors[mi].workspaces[wi]
+                .windows
+                .iter()
+                .copied()
+                .filter(|w| {
+                    !mgr.monitors[mi].workspaces[wi].floating.contains(w)
+                        && !IsIconic(hwnd_from(*w)).as_bool()
+                })
+                .collect();
+            let n = tiled.len();
+            if mgr.layout(mi, wi) == "master" {
+                // Master width sets the ratio; stack windows snap back.
+                if tiled.first() == Some(&h) {
+                    let total = (wa.right - wa.left - 2 * outer - mgr.cfg.inner_gap).max(1);
+                    let mw = (r.right - r.left).max(1);
+                    mgr.cfg.master_ratio = (mw as f32 / total as f32).clamp(0.15, 0.85);
+                }
+            } else if let Some(idx) = (mgr.layout(mi, wi) == "dwindle")
+                .then(|| tiled.iter().position(|&w| w == h))
+                .flatten()
+            {
+                // Dwindle: edit the split ratio so neighbours reflow to fill.
+                // Dwindle only: grid, columns, monocle and floating keep
+                // their tiles, so a drag there snaps back.
+                resize_dwindle(
+                    &mut mgr.monitors[mi].workspaces[wi].splits,
+                    wa,
+                    n,
+                    outer,
+                    mgr.cfg.inner_gap,
+                    idx,
+                    r,
+                );
+            }
+            retile_drop(mgr, mi);
+        }
+        Cmd::LaunchTerminal => {
+            // Land the new window on the workspace the cursor is on, not wherever
+            // the OS opens it (usually the primary monitor).
+            mgr.pending_launch_mon = cursor_hmon();
+            launch(&mgr.cfg.terminal);
+        }
+        Cmd::LaunchBrowser => {
+            mgr.pending_launch_mon = cursor_hmon();
+            // Empty browser config = open the system default browser via http.
+            if mgr.cfg.browser.trim().is_empty() {
+                launch("http://");
+            } else {
+                launch(&mgr.cfg.browser);
+            }
+        }
+        Cmd::FocusGeo(dir) => {
+            if !mgr.tiling || mgr.monitors.is_empty() {
+                return;
+            }
+            let mi = mgr.focused_mon;
+            let a = mgr.monitors[mi].active;
+            let cur = mgr.monitors[mi].workspaces[a].focused;
+            let items = active_window_rects(mgr, mi);
+            let from = items.iter().position(|(h, _)| *h == cur).unwrap_or(0);
+            let picked = if items.is_empty() {
+                None
+            } else {
+                pick_directional(&items, from, dir)
+            };
+            if let Some(ti) = picked {
+                let target = items[ti].0;
+                mgr.monitors[mi].workspaces[a].focused = target;
+                focus_window(target);
+                if mgr.cfg.cursor_follows_focus {
+                    center_cursor_on(mgr, target);
+                }
+            } else {
+                // No neighbour this way: jump focus to the adjacent monitor.
+                focus_adjacent_monitor(mgr, mi, dir);
+            }
+            bump_follow_settle();
+        }
+        Cmd::MoveGeo(dir) => {
+            if !mgr.tiling || mgr.monitors.is_empty() {
+                return;
+            }
+            let (mi, a, h) = mgr.focused();
+            if h == 0 {
+                return;
+            }
+            let items = active_window_rects(mgr, mi);
+            let from = items.iter().position(|(w, _)| *w == h).unwrap_or(0);
+            let picked = if items.is_empty() {
+                None
+            } else {
+                pick_directional(&items, from, dir)
+            };
+            if let Some(ti) = picked {
+                // Swap order with the neighbour in that direction.
+                let target = items[ti].0;
+                let ws = &mut mgr.monitors[mi].workspaces[a];
+                let ia = ws.windows.iter().position(|&w| w == h);
+                let ib = ws.windows.iter().position(|&w| w == target);
+                if let (Some(ia), Some(ib)) = (ia, ib) {
+                    ws.windows.swap(ia, ib);
+                }
+                retile_monitor(mgr, mi);
+                if mgr.cfg.cursor_follows_focus {
+                    center_cursor_on(mgr, h);
+                }
+                // Posted retile: the neighbour may still be under the cursor.
+                bump_follow_settle();
+            } else {
+                move_to_adjacent_monitor(mgr, mi, h, dir);
+            }
+        }
+        // Scrolling only (process_strip ran them); nothing on other layouts,
+        // except Alt+Shift+H/L keeping their old meaning there.
+        Cmd::ResizeTile(d) => process(mgr, Cmd::ResizeMaster(0.05 * d.signum())),
+        Cmd::ScrollWheel { steps, carry, x, y } => {
+            // The strip the hook gated on, under the cursor, which need not
+            // be the focused monitor's. Gone since (a layout switch): dropped.
+            let Some(mi) = mgr.scroll_mon_at(x, y) else {
+                return;
+            };
+            let other = mi != mgr.focused_mon;
+            mgr.focused_mon = mi;
+            let before = mgr.focused().2;
+            // A mouse gesture leaves the pointer where the hand put it: no
+            // cursor_follows_focus warp for this one (keys and IPC still do).
+            // Except with focus_follows_mouse: the next nudge would focus the
+            // column left under the still pointer and undo the wheel's pick.
+            let warp = mgr.cfg.cursor_follows_focus;
+            mgr.cfg.cursor_follows_focus &= mgr.cfg.focus_follows_mouse;
+            process(
+                mgr,
+                if carry {
+                    Cmd::ScrollMove(steps)
+                } else {
+                    Cmd::ScrollFocus(steps)
+                },
+            );
+            mgr.cfg.cursor_follows_focus = warp;
+            // A ScrollFocus that moved focused a window there. From a focus on
+            // another monitor, a move, or a focus step stopped at the strip
+            // end, would leave the real focus behind while focused_mon (what
+            // the next key, close included, acts on) points here: focus here.
+            // Never a minimised `focused` (a carry there moved nothing).
+            let h = mgr.focused().2;
+            if other && h != 0 && !unfocusable(h) && (carry || h == before) {
+                focus_window(h);
+            }
+        }
+        Cmd::ScrollFocus(_)
+        | Cmd::ScrollMove(_)
+        | Cmd::CycleWidth
+        | Cmd::CycleHeight
+        | Cmd::CenterColumn
+        | Cmd::ConsumeOrExpel(_)
+        | Cmd::ToggleTabbed
+        | Cmd::MaximizeColumn
+        | Cmd::ColumnEdge { .. } => {}
+        Cmd::TabClick(w, i) => {
+            // Focus tab `i` of `w`'s column. The bar may be a frame behind
+            // (a tab closed meanwhile): anything that no longer resolves is
+            // dropped.
+            let Some((mi, wi)) = mgr.locate(w).filter(|&(mi, wi)| {
+                mgr.tiling && config::is_strip(mgr.layout(mi, wi)) && wi == mgr.monitors[mi].active
+            }) else {
+                return;
+            };
+            let ws = &mgr.monitors[mi].workspaces[wi];
+            let cols = ws.strip.columns(&tiled_windows(ws));
+            if let Some(t) = locate_tile(&cols, w).and_then(|(ci, _)| cols[ci].get(i).copied()) {
+                mgr.focused_mon = mi;
+                // Like a bar app button (BarFocus): the clicked tab becomes
+                // the focus (so the shown tab), the strip scrolls a peeking
+                // column in, and the cursor stays on the tab bar for the
+                // next click instead of warping to the window.
+                strip_reveal(mgr, t);
+                focus_window(t);
+            }
+        }
+    }
+}
+
+/// Alt+Left/Right with no neighbour that way: focus the adjacent monitor's
+/// focused window (or its first), scrolled into view there.
+unsafe fn focus_adjacent_monitor(mgr: &mut Manager, mi: usize, dir: Dir) {
+    let Some(to_mi) = adjacent_monitor(mgr, mi, dir) else {
+        return;
+    };
+    mgr.focused_mon = to_mi;
+    let ta = mgr.monitors[to_mi].active;
+    let f = focus_target(&mgr.monitors[to_mi].workspaces[ta]);
+    if f != 0 {
+        mgr.monitors[to_mi].workspaces[ta].focused = f;
+        // Before the warp, which skips a parked tile.
+        strip_reveal(mgr, f);
+        focus_window(f);
+        if mgr.cfg.cursor_follows_focus {
+            center_cursor_on(mgr, f);
+        }
+    }
+}
+
+/// Alt+Shift+Left/Right with no neighbour that way: move `h` to the adjacent
+/// monitor's active workspace (a new column there on scrolling).
+unsafe fn move_to_adjacent_monitor(mgr: &mut Manager, mi: usize, h: isize, dir: Dir) {
+    let Some(to_mi) = adjacent_monitor(mgr, mi, dir) else {
+        return;
+    };
+    let ta = mgr.monitors[to_mi].active;
+    if !mgr.move_window(h, to_mi, ta, None) {
+        return;
+    }
+    mgr.focused_mon = to_mi;
+    // The source closes its gap instantly: one motion at a time, and the
+    // destination's shows the window arriving (it would cancel this one).
+    retile_monitor_opts(mgr, mi, true);
+    retile_monitor(mgr, to_mi);
+    focus_window(h);
+    if mgr.cfg.cursor_follows_focus {
+        center_cursor_on(mgr, h);
+    }
+    bump_follow_settle();
+}
+
+/// The scrolling branch of a key command (plan/scrolling.md "Keys"): runs
+/// when the focused monitor is scrolling and tiling is on, and returns true
+/// when it handled `cmd`. False sends `cmd` to its usual arm in `process`:
+/// any other command or layout, and Alt+arrows from a focus outside the
+/// strip (a floating window), which keep the geometric pick. A strip end on
+/// Alt+(Shift+)Left/Right goes to the adjacent monitor, as on other layouts.
+/// A vertical strip turns the arrows (plan/scrolling.md "Vertical"):
+/// Up/Down pick and move rows (nothing at the strip ends), Left/Right walk
+/// inside the row and at its end go to the adjacent monitor.
+unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
+    use Cmd::*;
+    if !matches!(
+        cmd,
+        FocusGeo(_)
+            | MoveGeo(_)
+            | FocusDir(_)
+            | SwapDir(_)
+            | ResizeMaster(_)
+            | PromoteMaster
+            | ScrollFocus(_)
+            | ScrollMove(_)
+            | CycleWidth
+            | CycleHeight
+            | CenterColumn
+            | ConsumeOrExpel(_)
+            | ToggleTabbed
+            | MaximizeColumn
+            | ColumnEdge { .. }
+            | ResizeTile(_)
+    ) || !mgr.tiling
+        || mgr.monitors.is_empty()
+    {
+        return false;
+    }
+    let (mi, a, h) = mgr.focused();
+    if !config::is_strip(mgr.layout(mi, a)) {
+        return false;
+    }
+    let vertical = config::strip_vertical(mgr.layout(mi, a));
+    // The arrow in strip terms: Left/Right along the strip, Up/Down across.
+    let turn = |d: Dir| match (vertical, d) {
+        (false, d) => d,
+        (true, Dir::Up) => Dir::Left,
+        (true, Dir::Down) => Dir::Right,
+        (true, Dir::Left) => Dir::Up,
+        (true, Dir::Right) => Dir::Down,
+    };
+    // At an end, the key's own Left/Right goes on to the adjacent monitor
+    // (monitors are ordered left to right): the strip's end on a horizontal
+    // strip, the row's on a vertical one.
+    let crosses = |d: Dir| matches!(d, Dir::Left | Dir::Right);
+    let default = mgr.cfg.scroll_default_width;
+    let stack = mgr.cfg.scroll_move == "stack";
+    let ws = &mut mgr.monitors[mi].workspaces[a];
+    let mut tiled = tiled_windows(ws);
+    let cols = ws.strip.columns(&tiled);
+    let at = locate_tile(&cols, h);
+    // Which column to focus, for the focus keys that pick one.
+    let focus_col = |c: usize| column_entry(&ws.strip, &cols[c]);
+    let changed = match *cmd {
+        FocusGeo(key) => {
+            let Some((ci, ti)) = at else {
+                return false;
+            };
+            let target = match turn(key) {
+                Dir::Left => column_target(Some(ci), -1, cols.len()).map(focus_col),
+                Dir::Right => column_target(Some(ci), 1, cols.len()).map(focus_col),
+                // A tabbed column steps through its tabs the same way.
+                Dir::Up => step(ti, -1, cols[ci].len()).map(|t| cols[ci][t]),
+                Dir::Down => step(ti, 1, cols[ci].len()).map(|t| cols[ci][t]),
+            };
+            match target {
+                Some(t) => strip_focus(mgr, mi, a, t),
+                None if crosses(key) => {
+                    focus_adjacent_monitor(mgr, mi, key);
+                    bump_follow_settle();
+                }
+                None => {}
+            }
+            return true;
+        }
+        FocusDir(d) => {
+            // Flat next/prev over `windows`, as on every layout (columns are
+            // runs of it, so this is column-major), plus the scroll.
+            if let Some(target) = focus_step(ws, d) {
+                strip_focus(mgr, mi, a, target);
+            }
+            return true;
+        }
+        ScrollFocus(n) => {
+            if let Some(c) = column_target(at.map(|p| p.0), n, cols.len()) {
+                let t = focus_col(c);
+                strip_focus(mgr, mi, a, t);
+            }
+            return true;
+        }
+        ColumnEdge { last, carry: false } => {
+            let edge = if last {
+                cols.len().checked_sub(1)
+            } else {
+                (!cols.is_empty()).then_some(0)
+            };
+            if let Some(c) = edge.filter(|&c| Some(c) != at.map(|p| p.0)) {
+                let t = focus_col(c);
+                strip_focus(mgr, mi, a, t);
+            }
+            return true;
+        }
+        _ if at.is_none() => return !matches!(cmd, MoveGeo(_)),
+        MoveGeo(key) => {
+            let moved = match turn(key) {
+                Dir::Left => ws.move_step(&tiled, h, -1, stack),
+                Dir::Right => ws.move_step(&tiled, h, 1, stack),
+                Dir::Up => ws.move_tile(&tiled, h, -1),
+                Dir::Down => ws.move_tile(&tiled, h, 1),
+            };
+            if !moved && crosses(key) {
+                move_to_adjacent_monitor(mgr, mi, h, key);
+                return true;
+            }
+            moved
+        }
+        SwapDir(d) => ws.move_step(&tiled, h, d, stack),
+        ScrollMove(n) => {
+            // One step each; the order changes under each, so the tiled
+            // list is re-read.
+            let mut moved = false;
+            for _ in 0..n.unsigned_abs() {
+                if !ws.move_step(&tiled, h, n.signum(), stack) {
+                    break;
+                }
+                moved = true;
+                tiled = tiled_windows(ws);
+            }
+            moved
+        }
+        ColumnEdge { last, carry: true } => ws.move_column_to_edge(&tiled, h, last),
+        ResizeMaster(delta) => {
+            ws.strip.adjust_width(h, 0.1 * delta.signum(), default);
+            true
+        }
+        PromoteMaster | MaximizeColumn => {
+            ws.strip.toggle_maximize(h, default);
+            true
+        }
+        CycleWidth => {
+            ws.strip
+                .cycle_width(h, &mgr.cfg.scroll_width_presets, default);
+            true
+        }
+        CycleHeight => ws
+            .strip
+            .cycle_tile_height(&tiled, h, &mgr.cfg.scroll_height_presets),
+        ResizeTile(d) => ws.strip.adjust_tile_height(&tiled, h, d),
+        ConsumeOrExpel(d) => ws.consume_or_expel(&tiled, h, d),
+        ToggleTabbed => {
+            ws.strip.toggle_tabbed(h, default);
+            true
+        }
+        CenterColumn => {
+            let (tile, v) = mgr.strip_tile(mi, a);
+            let ws = &mut mgr.monitors[mi].workspaces[a];
+            match strip_show_offset(
+                &ws.strip,
+                &tiled,
+                h,
+                tile,
+                &mgr.cfg,
+                Center::Always,
+                v,
+                false,
+            ) {
+                Some(off) if off != ws.strip.offset => {
+                    ws.strip.offset = off;
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => return false,
+    };
+    if changed {
+        strip_settle(mgr, mi, a, false);
+    }
+    true
+}
+
+// =========================================================================
+// Status bar (waybar-style): workspace pills + focused title + clock.
+// =========================================================================
+
+/// Read a window's title into a String.
+unsafe fn window_title(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = GetWindowTextW(h, &mut buf);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// EnumDisplayMonitors callback collecting (HMONITOR, full monitor rect).
+unsafe extern "system" fn bar_mon_enum(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let v = &mut *(lparam.0 as *mut Vec<(isize, RECT)>);
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        v.push((hmon.0 as isize, mi.rcMonitor));
+    }
+    BOOL(1)
+}
+
+/// Bar fonts, one per distinct monitor DPI. A single shared HFONT cannot serve
+/// a mixed-DPI desk: the same `bar_font_size` has to become more physical
+/// pixels on the 150% screen than on the 100% one, and GDI does not rescale a
+/// font for us.
+static BAR_FONTS: Mutex<Option<HashMap<u32, isize>>> = Mutex::new(None);
+
+/// Drop every cached bar font. Main thread only (the bars' paint thread), so
+/// deleting cannot race a paint. Call whenever the font config changes.
+unsafe fn bar_fonts_clear() {
+    if let Some(map) = BAR_FONTS.lock().unwrap().take() {
+        for (_, f) in map {
+            let _ = DeleteObject(HGDIOBJ(f as *mut c_void));
+        }
+    }
+}
+
+/// The bar font for one monitor DPI, built on first use. Main thread only.
+unsafe fn bar_font_for(dpi: u32) -> isize {
+    cached_font(
+        dpi,
+        BAR_HEIGHT.load(Ordering::Relaxed) as i32,
+        BAR_FONT_SIZE.load(Ordering::Relaxed) as i32,
+        dpi,
+    )
+}
+
+/// The tab-bar font for one DPI and `tab_bar_height` (logical): the bar's
+/// face and `bar_font_size`, capped to fit the shorter strip, else half the
+/// tab height as the bar does. Cached beside the bar fonts under a key above
+/// every DPI value, so bar_fonts_clear frees both. Main thread only.
+unsafe fn tab_font_for(dpi: u32, tab_h: i32) -> isize {
+    let size = BAR_FONT_SIZE.load(Ordering::Relaxed) as i32;
+    let size = if size > 0 { size.min(tab_h * 3 / 5) } else { 0 };
+    cached_font(((tab_h.max(1) as u32) << 16) | dpi, tab_h, size, dpi)
+}
+
+/// The `icon_mode = glyph` icon font for one DPI: the icon face at the bar
+/// text's size, cached beside the bar fonts under a key with the top bit set
+/// (above every DPI and tab-font key), so bar_fonts_clear frees it too.
+/// Main thread only.
+unsafe fn bar_icon_font_for(dpi: u32) -> isize {
+    cached_font(
+        0x8000_0000 | dpi,
+        BAR_HEIGHT.load(Ordering::Relaxed) as i32,
+        BAR_FONT_SIZE.load(Ordering::Relaxed) as i32,
+        dpi,
+    )
+}
+
+/// The bold `title_bold` font for one DPI: the bar face at weight 700 or the
+/// bar's own if heavier, cached under bit 30 (below the icon key's bit 31,
+/// above every DPI and tab key), so bar_fonts_clear frees it. Main thread.
+unsafe fn bar_bold_font_for(dpi: u32) -> isize {
+    cached_font(
+        0x4000_0000 | dpi,
+        BAR_HEIGHT.load(Ordering::Relaxed) as i32,
+        BAR_FONT_SIZE.load(Ordering::Relaxed) as i32,
+        dpi,
+    )
+}
+
+/// Whether the icon face is Segoe Fluent Icons (Windows 11, or installed on
+/// 10); else it is Segoe MDL2 Assets, which Windows 10 and 11 both ship.
+/// Checked once: GDI silently substitutes a text font for a missing face,
+/// and every glyph would then draw as a box.
+fn icon_face_is_fluent() -> bool {
+    static FLUENT: OnceLock<bool> = OnceLock::new();
+    *FLUENT.get_or_init(|| unsafe { font_installed("Segoe Fluent Icons") })
+}
+
+/// Whether a font family named `face` is installed (EnumFontFamiliesExW).
+unsafe fn font_installed(face: &str) -> bool {
+    use windows::Win32::Graphics::Gdi::{EnumFontFamiliesExW, LOGFONTW, TEXTMETRICW};
+    unsafe extern "system" fn found(
+        _lf: *const LOGFONTW,
+        _tm: *const TEXTMETRICW,
+        _kind: u32,
+        hit: LPARAM,
+    ) -> i32 {
+        *(hit.0 as *mut bool) = true;
+        0 // one match is enough: stop
+    }
+    let mut lf = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    for (d, s) in lf.lfFaceName.iter_mut().zip(face.encode_utf16().take(31)) {
+        *d = s;
+    }
+    let mut hit = false;
+    let screen = GetDC(None);
+    EnumFontFamiliesExW(
+        screen,
+        &lf,
+        Some(found),
+        LPARAM(&mut hit as *mut bool as isize),
+        0,
+    );
+    ReleaseDC(None, screen);
+    hit
+}
+
+/// BAR_FONTS[key], made with make_bar_font on a miss (the icon face for a
+/// key with the top bit set, bold with bit 30). Main thread only.
+unsafe fn cached_font(key: u32, height: i32, font_size: i32, dpi: u32) -> isize {
+    if let Some(f) = BAR_FONTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&key).copied())
+    {
+        return f;
+    }
+    let f = make_bar_font(
+        height,
+        font_size,
+        dpi,
+        key & 0x8000_0000 != 0,
+        key & 0x4000_0000 != 0,
+    );
+    BAR_FONTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, f);
+    f
+}
+
+/// Build one bar font at `dpi`, the icon face when `icon` (regular weight:
+/// the icon fonts have one), at least weight 700 when `bold`.
+/// `height`/`font_size` are logical (100%) px.
+unsafe fn make_bar_font(height: i32, font_size: i32, dpi: u32, icon: bool, bold: bool) -> isize {
+    let size = dpi_px(
+        if font_size > 0 {
+            font_size
+        } else {
+            ((height as f32) * 0.5) as i32
+        },
+        dpi,
+    )
+    .max(8);
+    // An icon fills less of its em than a capital does: a fifth more lines
+    // the icons up with the text (judged on offscreen renders).
+    let size = if icon { size * 6 / 5 } else { size };
+    // Null-terminated face name; kept alive for the duration of the call.
+    let name = match BAR_FONT_NAME.lock().unwrap().clone() {
+        _ if icon && icon_face_is_fluent() => "Segoe Fluent Icons".to_string(),
+        _ if icon => "Segoe MDL2 Assets".to_string(),
+        n if n.trim().is_empty() => "Segoe UI".to_string(),
+        n => n,
+    };
+    let weight = match (icon, BAR_FONT_WEIGHT.load(Ordering::Relaxed) as i32) {
+        (true, _) => 400,
+        (false, w) if bold => w.max(700),
+        (false, w) => w, // 600 (semi-bold) by default
+    };
+    let mut wname: Vec<u16> = name.encode_utf16().collect();
+    wname.push(0);
+    let f = CreateFontW(
+        -size, // negative = character height (matches point-style sizing)
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        0, // DEFAULT_PITCH | FF_DONTCARE
+        PCWSTR(wname.as_ptr()),
+    );
+    // NOTE: this used to also store BAR_CELL = height * 1.25, which ran after
+    // apply_bar_statics on every startup and reload and therefore silently
+    // discarded the documented `workspace_width` setting. BAR_CELL is config,
+    // not a font metric — leave it alone.
+    f.0 as isize
+}
+
+/// Create or reposition one bar window per monitor. Safe to call repeatedly
+/// (startup and on display changes); runs only on the main thread because the
+/// bars' message loop is the main thread.
+/// One AH_TIMER tick (~30ms): decide shown/hidden from the cursor and ease the
+/// bar's y toward the target (slide-in/out). Runs on the bar's own thread and
+/// only ever moves the bar window itself — never a managed window.
+unsafe fn bar_autohide_tick(h: HWND) {
+    let key = h.0 as isize;
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let mut g = AH_BARS.lock().unwrap();
+    let Some(ab) = g.as_mut().and_then(|m| m.get_mut(&key)) else {
+        return;
+    };
+    let want = bar_cursor_over(pt, ab.x, ab.w, ab.y_cur as i32, ab.h, ab.tol, ab.strip);
+    if want != ab.shown {
+        ab.shown = want;
+        // Wheel routing only while the bar is on screen.
+        if want {
+            barhit_publish(
+                key,
+                Some(RECT {
+                    left: ab.x,
+                    top: ab.y_shown,
+                    right: ab.x + ab.w,
+                    bottom: ab.y_shown + ab.h,
+                }),
+            );
+        } else {
+            barhit_publish(key, None);
+        }
+    }
+    let target = if ab.shown { ab.y_shown } else { ab.y_hidden } as f64;
+    if (ab.y_cur - target).abs() > 0.5 {
+        ab.y_cur += (target - ab.y_cur) * 0.35;
+        if (ab.y_cur - target).abs() <= 0.5 {
+            ab.y_cur = target;
+        }
+        let x = ab.x;
+        let y = ab.y_cur.round() as i32;
+        drop(g); // release before the (same-process) window move
+        let _ = SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+    }
+}
+
+/// Is `pt` on the bar at (x, y, w, h), with `tol` grab slack (physical px on
+/// its monitor) above and below, or in its reveal `strip`? The auto-hide
+/// timer's test, shared with ensure_bars' snap decision.
+fn bar_cursor_over(pt: POINT, x: i32, w: i32, y: i32, h: i32, tol: i32, strip: RECT) -> bool {
+    let over_bar = pt.x >= x && pt.x < x + w && pt.y >= y - tol && pt.y < y + h + tol;
+    let in_strip =
+        pt.x >= strip.left && pt.x < strip.right && pt.y >= strip.top && pt.y < strip.bottom;
+    over_bar || in_strip
+}
+
+/// May a bar that is going auto-hide jump straight to hidden (BAR-19)? Only
+/// when a fullscreen app is the cause: it used to slide off over the app's
+/// content for ~180-210 ms. Configured auto-hide keeps its slide, and a bar
+/// the pointer is on (or reaching for, in the strip) is left to the timer.
+fn bar_snap_hide(fullscreen: bool, autohide_cfg: bool, cursor_over: bool) -> bool {
+    fullscreen && !autohide_cfg && !cursor_over
+}
+
+/// Fit bar `key`'s auto-hide state to new geometry `geo`, creating it (shown)
+/// if new, and return (the y the bar sits at now, whether it is shown).
+/// `snap` = straight to hidden. Otherwise slide progress is preserved, so
+/// another monitor changing mode or a config/display rebuild never makes a
+/// hidden or mid-slide bar jump.
+fn ah_bar_update(key: isize, geo: &AhBar, snap: bool) -> (i32, bool) {
+    let mut guard = AH_BARS.lock().unwrap();
+    let state = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert(*geo);
+    if snap {
+        state.shown = false;
+        state.y_cur = state.y_hidden as f64; // progress 1 below
+    }
+    let old_span = state.y_hidden - state.y_shown;
+    let progress = if old_span == 0 {
+        0.0
+    } else {
+        ((state.y_cur - state.y_shown as f64) / old_span as f64).clamp(0.0, 1.0)
+    };
+    *state = AhBar {
+        y_cur: geo.y_shown as f64 + progress * (geo.y_hidden - geo.y_shown) as f64,
+        shown: state.shown,
+        ..*geo
+    };
+    (state.y_cur.round() as i32, state.shown)
+}
+
+/// True while `ensure_bars` is running; set again if something asks for another
+/// pass while one is in flight. Plain atomics rather than a Mutex on purpose:
+/// this guards RE-ENTRANCY on one thread, not access from several. Every caller
+/// is on the main thread.
+static ENSURE_BARS_BUSY: AtomicBool = AtomicBool::new(false);
+static ENSURE_BARS_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// Ask for a bar rebuild without doing it here.
+///
+/// This exists because `ensure_bars` calls `SetWindowPos` on the bars, and
+/// Windows delivers `WM_DPICHANGED` **synchronously** to a window whose DPI
+/// changes as a result. Calling `ensure_bars` straight out of a `WM_DPICHANGED`
+/// handler therefore re-enters it, from inside its own `SetWindowPos`, once per
+/// bar, per monitor — which wedged the main thread solid on a scale change.
+/// A wedged main thread is not a cosmetic bug: the low-level hooks are
+/// dispatched on it, so Windows drops them past `LowLevelHooksTimeout` and the
+/// whole WM goes deaf. (2026-08-26; the watchdog reported it and could not fix
+/// it, because the thread it needed to re-arm on was the wedged one.)
+///
+/// So: coalesce into one posted message and let the pump deliver it after the
+/// DPI change has finished unwinding.
+///
+/// `display`: a display or DPI change (full bar rebuild + RefreshMonitors).
+/// false = SPI_SETWORKAREA alone, which appbars and taskbar auto-hide
+/// broadcast often, usually moving nothing: RefreshWorkAreas re-reads only the
+/// work areas, where RefreshMonitors rebuilds every workspace (dwindle splits,
+/// focus, snapshots, a ShowWindow per managed window). Either kind folded into
+/// a pending request upgrades it to a display one if either asked.
+unsafe fn request_bar_rebuild(display: bool) {
+    if display {
+        REBUILD_DISPLAY.store(true, Ordering::Relaxed);
+    }
+    if BARS_REBUILD_PENDING.swap(true, Ordering::Relaxed) {
+        return; // one is already queued; N windows x N monitors collapse to one
+    }
+    let marker = MARKER_HWND.load(Ordering::Relaxed);
+    if marker == 0 {
+        BARS_REBUILD_PENDING.store(false, Ordering::Relaxed);
+        return;
+    }
+    if PostMessageW(hwnd_from(marker), WM_REBUILD_BARS, WPARAM(0), LPARAM(0)).is_err() {
+        BARS_REBUILD_PENDING.store(false, Ordering::Relaxed);
+        // This post is the only way a display change reaches the manager (the
+        // bars no longer queue RefreshMonitors themselves, TILE-11), so a
+        // lost one would leave every tile on the old geometry, silently.
+        log_error!("display change dropped: could not post the bar rebuild / monitor refresh");
+    }
+}
+static BARS_REBUILD_PENDING: AtomicBool = AtomicBool::new(false);
+/// The pending rebuild includes a display/DPI change. Main thread only, like
+/// BARS_REBUILD_PENDING (every requester and WM_REBUILD_BARS run there).
+static REBUILD_DISPLAY: AtomicBool = AtomicBool::new(false);
+
+/// Re-entrancy-safe wrapper. Never called recursively: an inner request is
+/// folded into one more pass by the outer call instead.
+unsafe fn ensure_bars() {
+    if ENSURE_BARS_BUSY.swap(true, Ordering::Relaxed) {
+        ENSURE_BARS_AGAIN.store(true, Ordering::Relaxed);
+        return;
+    }
+    // Bounded: geometry converges in one pass normally, two if a bar crossed a
+    // DPI boundary while being placed. The cap makes a livelock impossible.
+    for _ in 0..4 {
+        ENSURE_BARS_AGAIN.store(false, Ordering::Relaxed);
+        ensure_bars_inner();
+        if !ENSURE_BARS_AGAIN.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    ENSURE_BARS_BUSY.store(false, Ordering::Relaxed);
+}
+
+/// DANGER, and the reason `ensure_bars` has a re-entrancy guard: this function
+/// holds `BARS.lock()` across `SetWindowPos` and `CreateWindowExW`, both of
+/// which dispatch messages to our own wndprocs SYNCHRONOUSLY. If one of those
+/// handlers calls back in here, `BARS.lock()` deadlocks against itself — a
+/// std Mutex is not reentrant — and the main thread stops pumping forever. That
+/// is not a cosmetic failure: the low-level hooks are dispatched on this thread,
+/// so Windows drops them and the whole WM goes deaf with no way back.
+///
+/// It happened, on 2026-08-26, the first time a user changed display scale.
+/// Never call this directly from a wndproc; use `request_bar_rebuild`.
+unsafe fn ensure_bars_inner() {
+    // Logical (100%) values straight from the config; each monitor scales them
+    // by its own DPI below, so a mixed-DPI desk gets a correctly sized bar on
+    // both screens.
+    let height_logical = BAR_HEIGHT.load(Ordering::Relaxed) as i32;
+    if height_logical <= 0 {
+        // Bar disabled: silence the hook's wheel routing.
+        for slot in BARHIT_HWND.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+        BARS_HOT.store(false, Ordering::Relaxed);
+        return;
+    }
+    let bottom = BAR_BOTTOM.load(Ordering::Relaxed);
+    let floating = BAR_FLOATING.load(Ordering::Relaxed);
+    let margin_logical = if floating {
+        BAR_MARGIN.load(Ordering::Relaxed) as i32
+    } else {
+        0
+    };
+    let radius_logical = BAR_RADIUS.load(Ordering::Relaxed) as i32;
+    let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+
+    let mut raw: Vec<(isize, RECT)> = Vec::new();
+    let _ = EnumDisplayMonitors(
+        None,
+        None,
+        Some(bar_mon_enum),
+        LPARAM(&mut raw as *mut _ as isize),
+    );
+    // Numbered left to right as enumerate_monitors (and so reserve_bar and
+    // monitor_layouts) number them, for `monitors`.
+    raw.sort_by_key(|m| m.1.left);
+    let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST).0 as isize;
+    let mask = BAR_MON_MASK.load(Ordering::Relaxed);
+
+    let mut bars = BARS.lock().unwrap();
+    for (index, &(hmon, rcm)) in raw.iter().enumerate() {
+        let existing = bars.iter().find(|b| b.hmon == hmon).map(|b| b.hwnd);
+        if !config::bar_on(mask, index, hmon == primary) {
+            // `monitors` leaves this screen out: as for a removed monitor,
+            // hide its bar and stop routing the wheel to it; make none.
+            // reserve_bar asks the same bar_on, so no space is kept for it.
+            if let Some(key) = existing {
+                let _ = ShowWindow(hwnd_from(key), SW_HIDE);
+                barhit_publish(key, None);
+                let _ = KillTimer(hwnd_from(key), AH_TIMER_ID);
+                if let Some(m) = AH_BARS.lock().unwrap().as_mut() {
+                    m.remove(&key);
+                }
+            }
+            continue;
+        }
+        // Configured auto-hide stays global. Fullscreen override is per monitor.
+        let autohide_cfg = BAR_AUTOHIDE.load(Ordering::Relaxed);
+        let fullscreen = monitor_has_fullscreen(hmon);
+        let autohide = autohide_cfg || fullscreen;
+        // Physical px for THIS monitor. reserve_bar computes the same number
+        // from the same inputs; if these two ever diverge, every tile on a
+        // scaled screen is offset by the difference.
+        let dpi = monitor_dpi(hmon);
+        let height = dpi_px(height_logical, dpi);
+        let margin = dpi_px(margin_logical, dpi);
+        let radius = dpi_px(radius_logical, dpi);
+        let edge = dpi_px(2, dpi).max(1); // auto-hide reveal band / hidden overshoot
+        let x = rcm.left + margin;
+        let w = (rcm.right - rcm.left) - margin * 2;
+        let y = if bottom {
+            rcm.bottom - height - margin
+        } else {
+            rcm.top + margin
+        };
+        // Auto-hide geometry: the reveal band on the docked screen edge, and
+        // where the bar parks while hidden.
+        let strip = if bottom {
+            RECT {
+                left: rcm.left,
+                top: rcm.bottom - edge,
+                right: rcm.right,
+                bottom: rcm.bottom,
+            }
+        } else {
+            RECT {
+                left: rcm.left,
+                top: rcm.top,
+                right: rcm.right,
+                bottom: rcm.top + edge,
+            }
+        };
+        let y_hidden = if bottom {
+            rcm.bottom + edge
+        } else {
+            rcm.top - height - edge
+        };
+        let tol = dpi_px(8, dpi);
+        let snap = autohide && {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            bar_snap_hide(
+                fullscreen,
+                autohide_cfg,
+                bar_cursor_over(pt, x, w, y, height, tol, strip),
+            )
+        };
+        let geo = AhBar {
+            x,
+            w,
+            h: height,
+            y_shown: y,
+            y_hidden,
+            y_cur: y as f64,
+            shown: true,
+            strip,
+            tol,
+        };
+        // Auto-hide state BEFORE the first placement, so the bar lands at its
+        // final y in one move. It used to be placed shown (SWP_SHOWWINDOW) and
+        // then moved to its hidden/mid-slide y: one frame of bar over a
+        // fullscreen app, and over content on any rebuild while hidden.
+        let mut ah = match existing {
+            Some(key) if autohide => Some(ah_bar_update(key, &geo, snap)),
+            _ => None,
+        };
+        let y_now = match ah {
+            Some((y_cur, _)) => y_cur,
+            // A new bar has no state yet: it starts shown unless it snaps.
+            None if snap => y_hidden,
+            None => y,
+        };
+        let hb = if let Some(key) = existing {
+            let hb = hwnd_from(key);
+            let _ = SetWindowPos(
+                hb,
+                HWND_TOPMOST,
+                x,
+                y_now,
+                w,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            // Back to a plain 1 s clock tick: a seconds clock re-aims its
+            // own each tick, and one that lost its seconds must not keep a
+            // short period from its last re-aim.
+            SetTimer(hb, BAR_TIMER_ID, 1000, None);
+            hb
+        } else {
+            let hb = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("astur_bar"),
+                w!(""),
+                WS_POPUP,
+                x,
+                y_now,
+                w,
+                height,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("bar window failed");
+            SetWindowLongPtrW(hb, GWLP_USERDATA, hmon);
+            let _ = ShowWindow(hb, SW_SHOW);
+            SetTimer(hb, BAR_TIMER_ID, 1000, None);
+            bars.push(BarWin {
+                hwnd: hb.0 as isize,
+                hmon,
+            });
+            hb
+        };
+        if autohide && ah.is_none() {
+            // The same answer as y_now: a new key starts from `geo`.
+            ah = Some(ah_bar_update(hb.0 as isize, &geo, snap));
+        }
+        // Floating bars get rounded corners via a window region (works on
+        // Windows 10 and 11 alike). Classic bars clear any leftover region.
+        if floating && radius > 0 {
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, height + 1, radius * 2, radius * 2);
+            let _ = SetWindowRgn(hb, rgn, true); // system owns the region now
+        } else {
+            let _ = SetWindowRgn(hb, None, true);
+        }
+        // Publish the wheel hit rect for the LL mouse hook, only while the bar
+        // is on screen (the auto-hide timer republishes as it shows / hides).
+        let shown = ah.is_none_or(|(_, shown)| shown);
+        barhit_publish(
+            hb.0 as isize,
+            shown.then_some(RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + height,
+            }),
+        );
+        if autohide {
+            SetTimer(hb, AH_TIMER_ID, 30, None);
+        } else {
+            if let Some(m) = AH_BARS.lock().unwrap().as_mut() {
+                m.remove(&(hb.0 as isize));
+            }
+            let _ = KillTimer(hb, AH_TIMER_ID);
+        }
+    }
+    // Hide bars whose monitor disappeared (and stop routing wheel to them).
+    let present: Vec<isize> = raw.iter().map(|(h, _)| *h).collect();
+    for b in bars.iter() {
+        if !present.contains(&b.hmon) {
+            let _ = ShowWindow(hwnd_from(b.hwnd), SW_HIDE);
+            barhit_publish(b.hwnd, None);
+        }
+    }
+    BARS_HOT.store(!bars.is_empty(), Ordering::Relaxed);
+}
+
+/// The date widget's text at `st` (config::format_date: one formatter for
+/// the bar and Settings' samples).
+fn format_date(fmt: &str, st: &SYSTEMTIME) -> String {
+    config::format_date(
+        fmt,
+        st.wYear as u32,
+        st.wMonth as u32,
+        st.wDay as u32,
+        st.wDayOfWeek as u32,
+    )
+}
+
+// ---- bar app-button icons ----------------------------------------------------
+// Cached per exe path (loaded once via the launcher's HQ shell-icon pipeline at
+// exactly the drawn size, then reused for every window of that app).
+const DEFAULT_BAR_ICON_PX: i32 = 20;
+static BAR_ICON_PX_CFG: AtomicI32 = AtomicI32::new(DEFAULT_BAR_ICON_PX);
+static BAR_WIDGET_GAP_CFG: AtomicI32 = AtomicI32::new(16);
+// Bar icons live in BAR_ICON_CACHE, keyed on (exe path, pixel size). Keying on
+// the path alone meant a size change in the settings GUI kept the old icons
+// until restart, and — once per-monitor DPI arrived — that a 100% and a 150%
+// monitor would share one bitmap (see review B-09). A size change resolves new
+// keys; the old size is retired and freed only after the manager has published
+// a snapshot without it (bar_icons_retire / bar_icons_sweep), so no paint can
+// draw a destroyed handle and no size tried in the settings GUI stays behind.
+
+/// Bumped by `update_bar` before it looks up any bar icon; BAR_SHOWN_GEN is
+/// the value the snapshot now in BAR was built under. A handle retired at gen
+/// g is in no snapshot once BAR_SHOWN_GEN > g: that build started after it
+/// left the cache, so its lookups could not return it.
+static BAR_ICON_GEN: AtomicU64 = AtomicU64::new(0);
+static BAR_SHOWN_GEN: AtomicU64 = AtomicU64::new(0);
+/// Bar icons dropped from BAR_ICON_CACHE, with the BAR_ICON_GEN they were
+/// dropped at. Main thread only.
+static BAR_ICON_RETIRED: Mutex<Vec<(u64, isize)>> = Mutex::new(Vec::new());
+
+/// Retire every bar icon at a size no connected monitor's bar uses now
+/// (bar_icon_size changed, a monitor left or changed scale). Main thread.
+unsafe fn bar_icons_retire() {
+    let mut sizes = icon_sizes(BAR_ICON_PX_CFG.load(Ordering::Relaxed));
+    // The workspace marks' icons (`workspace_apps`) share the cache.
+    sizes.extend(icon_sizes(WS_ICON_PX));
+    if sizes.is_empty() {
+        return; // no monitor enumerated: keep everything rather than guess
+    }
+    let mut out = Vec::new();
+    {
+        let mut cache = BAR_ICON_CACHE.lock().unwrap();
+        // Read under the cache lock, after the drops: see BAR_ICON_GEN.
+        let gen = BAR_ICON_GEN.load(Ordering::SeqCst);
+        cache.retain_live(
+            |_, px, _| sizes.contains(&px),
+            |icon| {
+                if icon > 1 {
+                    out.push((gen, icon));
+                }
+            },
+        );
+    }
+    BAR_ICON_RETIRED.lock().unwrap().extend(out);
+}
+
+/// Free the retired bar icons no snapshot can hold any more. Main thread,
+/// never inside a paint: `paint_bar` draws a clone of BAR, and only this
+/// thread paints bars, so between paints no clone is in use.
+unsafe fn bar_icons_sweep() {
+    let shown = BAR_SHOWN_GEN.load(Ordering::SeqCst);
+    BAR_ICON_RETIRED.lock().unwrap().retain(|&(gen, icon)| {
+        if gen < shown {
+            release_launcher_icon(icon);
+        }
+        gen >= shown
+    });
+}
+
+/// Icon box for the bar currently being painted, in physical px.
+#[inline]
+fn bar_icon_px() -> i32 {
+    dpi_px(BAR_ICON_PX_CFG.load(Ordering::Relaxed), bar_dpi())
+}
+#[inline]
+fn bar_widget_gap() -> i32 {
+    dpi_px(BAR_WIDGET_GAP_CFG.load(Ordering::Relaxed), bar_dpi())
+}
+
+/// Full exe path of a window's process (for the app-buttons icon cache key).
+unsafe fn window_exe(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        proc,
+        PROCESS_NAME_WIN32,
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    );
+    let _ = CloseHandle(proc);
+    ok.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// window_exe of each tracked window, for the bar's app buttons and the tab
+/// bars: every command's tail asked twice per app button and once per tab,
+/// a process open each. A window's exe never changes; sync_managed prunes
+/// untracked windows (so a recycled HWND starts fresh). Manager thread only.
+static EXE_CACHE: Mutex<Option<HashMap<isize, Option<String>>>> = Mutex::new(None);
+
+/// window_exe through EXE_CACHE (manager thread, tracked windows).
+unsafe fn tracked_exe(hwnd: HWND) -> Option<String> {
+    let h = hwnd.0 as isize;
+    if let Some(exe) = EXE_CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&h)) {
+        return exe.clone();
+    }
+    let exe = window_exe(hwnd);
+    EXE_CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(h, exe.clone());
+    exe
+}
+
+/// Return cached app icon without shell work on manager thread. Cache misses are
+/// queued to icon workers and temporarily render a placeholder.
+/// `px` is the physical size the caller will draw at — icons are resolved at
+/// exactly that size and never rescaled in DrawIconEx (see
+/// plan/known-issues.md 2026-07-10), so it is part of the cache key.
+/// Stamp 0: this runs per window on every bar update, too hot for a metadata
+/// read, so an app updated mid-session keeps its old bar icon until restart.
+unsafe fn bar_app_icon(hwnd: HWND, px: i32) -> isize {
+    tracked_exe(hwnd).map_or(-1, |path| bar_exe_icon(&path, px))
+}
+
+/// bar_app_icon for an exe path already in hand (the tab bars keep the path
+/// to look the icon up again at paint time).
+fn bar_exe_icon(path: &str, px: i32) -> isize {
+    {
+        let mut cache = BAR_ICON_CACHE.lock().unwrap();
+        if let Some(icon) = cache.get(path, px, 0) {
+            return icon;
+        }
+        // 0 = queued: later lookups wait for the worker instead of re-queueing.
+        cache.insert(path, px, 0, 0, 0);
+    }
+    let job = IconJob::Bar(path.to_string(), px);
+    let mut q = ICON_QUEUE.lock().unwrap();
+    if !q.contains(&job) {
+        q.push_back(job);
+        ICON_CV.notify_one();
+    }
+    0
+}
+
+/// The title widget's text for window `h` under `title_format`. The default
+/// `{title}` reads only the title, as before the key existed. Manager thread.
+unsafe fn bar_title(fmt: &str, h: HWND) -> String {
+    if fmt == "{title}" {
+        return window_title(h);
+    }
+    let app = match fmt.contains("{app}") {
+        true => tracked_exe(h).map(|p| app_name(&p)).unwrap_or_default(),
+        false => String::new(),
+    };
+    let title = match fmt.contains("{title}") {
+        true => window_title(h),
+        false => String::new(),
+    };
+    widget_format(fmt, &[("title", title), ("app", app)])
+}
+
+/// Exe path -> its FileDescription ("Microsoft Edge"), "" while queued or
+/// when the exe has none. Filled by the icon worker (`IconJob::Name`): a
+/// version-resource read is file I/O, never for the manager thread.
+static APP_NAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// `{app}` for an exe path: its description once read, else the file name
+/// without `.exe`, first letter capitalised ("msedge" -> "Msedge"). A first
+/// sighting queues the read, which refreshes the bar when it lands.
+fn app_name(path: &str) -> String {
+    {
+        let mut names = APP_NAMES.lock().unwrap();
+        let names = names.get_or_insert_with(HashMap::new);
+        match names.get(path) {
+            Some(n) if !n.is_empty() => return n.clone(),
+            Some(_) => {}
+            None => {
+                names.insert(path.to_string(), String::new());
+                ICON_QUEUE
+                    .lock()
+                    .unwrap()
+                    .push_back(IconJob::Name(path.to_string()));
+                ICON_CV.notify_one();
+            }
+        }
+    }
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mut c = stem.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// An exe's FileDescription from its version resource (first translation),
+/// or None. Icon worker only: it reads the file.
+unsafe fn file_description(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wpath: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let size = GetFileVersionInfoSizeW(PCWSTR(wpath.as_ptr()), None);
+    if size == 0 {
+        return None;
+    }
+    let mut block = vec![0u8; size as usize];
+    GetFileVersionInfoW(
+        PCWSTR(wpath.as_ptr()),
+        0,
+        size,
+        block.as_mut_ptr() as *mut c_void,
+    )
+    .ok()?;
+    let query = |sub: &str| -> Option<(*const u16, usize)> {
+        let sub: Vec<u16> = sub.encode_utf16().chain([0]).collect();
+        let mut p: *mut c_void = core::ptr::null_mut();
+        let mut len = 0u32;
+        let ok = VerQueryValueW(
+            block.as_ptr() as *const c_void,
+            PCWSTR(sub.as_ptr()),
+            &mut p,
+            &mut len,
+        );
+        (ok.as_bool() && !p.is_null() && len > 0).then_some((p as *const u16, len as usize))
+    };
+    // SAFETY: VerQueryValueW points into `block`, alive for this function;
+    // Translation is at least one (language, code page) pair of WORDs.
+    let (t, n) = query("\\VarFileInfo\\Translation")?;
+    if n < 4 {
+        return None;
+    }
+    let (lang, cp) = (t.read_unaligned(), t.add(1).read_unaligned());
+    let (s, len) = query(&format!(
+        "\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"
+    ))?;
+    // A string value's length is in characters, its terminator included.
+    let text: Vec<u16> = (0..len).map(|i| s.add(i).read_unaligned()).collect();
+    let text = String::from_utf16_lossy(&text);
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Compact bytes/s for the net widget: 0K / 340K / 1.2M.
+fn fmt_rate(bps: isize) -> String {
+    if bps < 0 {
+        return String::new();
+    }
+    let k = bps as f64 / 1024.0;
+    if k < 1000.0 {
+        format!("{:.0}K", k)
+    } else {
+        format!("{:.1}M", k / 1024.0)
+    }
+}
+
+// ---- speaker volume (bar widget) ----------------------------------------------
+
+/// Default render endpoint's volume interface. Created per call — cheap COM
+/// activation, and it always tracks the CURRENT default device.
+unsafe fn endpoint_volume() -> Option<IAudioEndpointVolume> {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+}
+
+unsafe fn volume_poll() {
+    match endpoint_volume() {
+        Some(v) => {
+            if let Ok(s) = v.GetMasterVolumeLevelScalar() {
+                STAT_VOL.store((s * 100.0).round() as isize, Ordering::Relaxed);
+            }
+            if let Ok(m) = v.GetMute() {
+                STAT_MUTE.store(m.as_bool(), Ordering::Relaxed);
+            }
+        }
+        None => STAT_VOL.store(-1, Ordering::Relaxed),
+    }
+}
+
+// Bar wheel / click -> stats worker. The bar's window procedure runs on the
+// main thread, which pumps the LL hooks, and each notch used to run COM
+// activation plus audio-service RPCs there (an estimated 0.3-3 ms, more while
+// MMDevAPI first loads; not measured). The bar now only adds to these, shows
+// the change optimistically and wakes the worker, which applies it.
+static VOL_DELTA: AtomicIsize = AtomicIsize::new(0); // pending change, whole percent
+static MUTE_TOGGLES: AtomicU32 = AtomicU32::new(0); // pending mute clicks
+static STATS_WAKE: LazyLock<(Mutex<bool>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(false), Condvar::new()));
+
+fn stats_wake() {
+    *STATS_WAKE.0.lock().unwrap() = true;
+    STATS_WAKE.1.notify_one();
+}
+
+/// Sleep up to `timeout`, or until the bar queues a volume change.
+fn stats_wait(timeout: std::time::Duration) {
+    let guard = STATS_WAKE.0.lock().unwrap();
+    let (mut pending, _) = STATS_WAKE
+        .1
+        .wait_timeout_while(guard, timeout, |p| !*p)
+        .unwrap();
+    *pending = false;
+}
+
+/// Mute or unmute: queued for the stats worker (no audio COM on the main
+/// or manager thread), shown at once, corrected by the worker's next read.
+/// The caller repaints.
+fn toggle_mute() {
+    MUTE_TOGGLES.fetch_add(1, Ordering::Relaxed);
+    STAT_MUTE.fetch_xor(true, Ordering::Relaxed);
+    stats_wake();
+}
+
+/// Queued wheel steps (whole percent) and mute clicks as (level change,
+/// toggle once). An even number of clicks cancels out.
+fn volume_drain(delta_pct: isize, toggles: u32) -> (f32, bool) {
+    (delta_pct as f32 / 100.0, toggles % 2 == 1)
+}
+
+/// Stats worker: apply what the bar queued. The endpoint is resolved fresh,
+/// as the poll does, rather than cached: a cached one would keep adjusting
+/// the previous device after the default output changes. A failed call just
+/// leaves the optimistic value for the next poll to correct.
+unsafe fn volume_apply_pending() {
+    let (step, toggle) = volume_drain(
+        VOL_DELTA.swap(0, Ordering::Relaxed),
+        MUTE_TOGGLES.swap(0, Ordering::Relaxed),
+    );
+    if step == 0.0 && !toggle {
+        return;
+    }
+    let Some(v) = endpoint_volume() else {
+        return;
+    };
+    if step != 0.0 {
+        if let Ok(s) = v.GetMasterVolumeLevelScalar() {
+            let ns = (s + step).clamp(0.0, 1.0);
+            let _ = v.SetMasterVolumeLevelScalar(ns, std::ptr::null());
+            STAT_VOL.store((ns * 100.0).round() as isize, Ordering::Relaxed);
+        }
+    }
+    if toggle {
+        if let Ok(m) = v.GetMute() {
+            let nm = !m.as_bool();
+            let _ = v.SetMute(nm, std::ptr::null());
+            STAT_MUTE.store(nm, Ordering::Relaxed);
+        }
+    }
+}
+
+unsafe fn media_poll() {
+    const PLAYERS: &[&str] = &[
+        "spotify.exe",
+        "vlc.exe",
+        "music.ui.exe",
+        "wmplayer.exe",
+        "foobar2000.exe",
+        "musicbee.exe",
+    ];
+    let handles = MANAGED.lock().unwrap().clone();
+    let mut found = String::new();
+    for h in handles {
+        let hwnd = hwnd_from(h);
+        let Some(exe) = window_exe(hwnd) else {
+            continue;
+        };
+        let name = std::path::Path::new(&exe)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !PLAYERS
+            .iter()
+            .any(|player| player.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let mut title = window_title(hwnd);
+        for suffix in [" - VLC media player", " - Windows Media Player"] {
+            if let Some(value) = title.strip_suffix(suffix) {
+                title = value.to_string();
+            }
+        }
+        if !title.is_empty()
+            && !title.eq_ignore_ascii_case("spotify")
+            && !title.eq_ignore_ascii_case("spotify premium")
+        {
+            found = title;
+            break;
+        }
+    }
+    *MEDIA_TEXT.lock().unwrap() = found;
+}
+
+/// Poll CPU / RAM / battery into the STAT_* atomics every ~2s for the bar's
+/// stats widgets. Idles cheaply while no stat widget is enabled (STATS_ON). Runs
+/// off the input/manager threads so it can never add latency to either.
+fn stats_worker() {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::Threading::GetSystemTimes;
+    let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    let mut prev_idle = 0u64;
+    let mut prev_total = 0u64;
+    let mut prev_net: Option<(u64, u64, Instant)> = None;
+    let mut next_poll = Instant::now();
+    loop {
+        // Before the STATS_ON gate: a notch over a painted volume widget must
+        // apply even while a reload is flipping the gate.
+        unsafe { volume_apply_pending() };
+        let now = Instant::now();
+        if now < next_poll {
+            // Woken early by the bar: back to sleep for the rest of the
+            // interval, without re-running the polls.
+            stats_wait(next_poll - now);
+            continue;
+        }
+        if !STATS_ON.load(Ordering::Relaxed) {
+            prev_net = None;
+            next_poll = now + std::time::Duration::from_millis(500);
+            continue;
+        }
+        unsafe {
+            // CPU: kernel time already includes idle, so total = kernel + user
+            // and busy = total - idle. Percentage is over the interval delta.
+            let mut idle = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+                let idle_t = ticks(idle);
+                let total_t = ticks(kernel) + ticks(user);
+                let didle = idle_t.saturating_sub(prev_idle);
+                let dtotal = total_t.saturating_sub(prev_total);
+                if prev_total != 0 && dtotal > 0 {
+                    let used = dtotal.saturating_sub(didle);
+                    let pct = (used as f64 / dtotal as f64 * 100.0).round() as isize;
+                    STAT_CPU.store(pct.clamp(0, 100), Ordering::Relaxed);
+                }
+                prev_idle = idle_t;
+                prev_total = total_t;
+            }
+            // RAM: dwMemoryLoad is already a 0..100 percentage.
+            let mut ms = MEMORYSTATUSEX {
+                dwLength: core::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            if GlobalMemoryStatusEx(&mut ms).is_ok() {
+                STAT_MEM.store(ms.dwMemoryLoad as isize, Ordering::Relaxed);
+            }
+            // Battery: 0..100, or 255 = unknown / no battery present.
+            let mut ps = SYSTEM_POWER_STATUS::default();
+            if GetSystemPowerStatus(&mut ps).is_ok() && ps.BatteryLifePercent <= 100 {
+                STAT_BAT.store(ps.BatteryLifePercent as isize, Ordering::Relaxed);
+                STAT_BAT_AC.store(ps.ACLineStatus == 1, Ordering::Relaxed);
+            } else {
+                STAT_BAT.store(-1, Ordering::Relaxed);
+            }
+            // Network: total octets across up ethernet/wifi interfaces; the rate
+            // is the delta over the poll interval.
+            if NET_ON.load(Ordering::Relaxed) {
+                let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+                if GetIfTable2(&mut table).is_ok() && !table.is_null() {
+                    let t = &*table;
+                    let rows = std::slice::from_raw_parts(t.Table.as_ptr(), t.NumEntries as usize);
+                    let mut tin: u64 = 0;
+                    let mut tout: u64 = 0;
+                    let mut wifi = false;
+                    for r in rows {
+                        // 6 = ethernet, 71 = 802.11; OperStatus 1 = up.
+                        if r.OperStatus.0 == 1 && (r.Type == 6 || r.Type == 71) {
+                            tin = tin.saturating_add(r.InOctets);
+                            tout = tout.saturating_add(r.OutOctets);
+                            wifi |= r.Type == 71;
+                        }
+                    }
+                    STAT_NET_WIFI.store(wifi, Ordering::Relaxed);
+                    FreeMibTable(table as *const c_void);
+                    let now = Instant::now();
+                    if let Some((pin, pout, pt)) = prev_net {
+                        let dt = now.duration_since(pt).as_secs_f64().max(0.1);
+                        STAT_NET_D.store(
+                            (tin.saturating_sub(pin) as f64 / dt) as isize,
+                            Ordering::Relaxed,
+                        );
+                        STAT_NET_U.store(
+                            (tout.saturating_sub(pout) as f64 / dt) as isize,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    prev_net = Some((tin, tout, now));
+                }
+            } else {
+                prev_net = None;
+            }
+            // Speaker volume + mute for the volume widget.
+            if VOL_ON.load(Ordering::Relaxed) {
+                volume_poll();
+            }
+            if MEDIA_ON.load(Ordering::Relaxed) {
+                media_poll();
+            } else {
+                MEDIA_TEXT.lock().unwrap().clear();
+            }
+        }
+        next_poll = Instant::now() + std::time::Duration::from_millis(2000);
+    }
+}
+
+/// The disk widget's drive (every 30 s) and the custom widget's command
+/// (every `custom_interval` s), on a thread of their own: either can block
+/// for seconds (a dead network share, a slow command), which on the stats
+/// worker would hold up the volume wheel. Idles on SLOW_WAKE while neither
+/// widget is listed; a wake (any bar reload) re-runs both at once, so a new
+/// drive or command shows without waiting out the old interval.
+fn slow_worker() {
+    use std::time::Duration;
+    let mut next_disk = Instant::now();
+    let mut next_custom = Instant::now();
+    loop {
+        let now = Instant::now();
+        if DISK_ON.load(Ordering::Relaxed) && now >= next_disk {
+            let root = DISK_ROOT.lock().unwrap().clone();
+            let (free, total) = unsafe { disk_space(&root) }.unwrap_or((u64::MAX, u64::MAX));
+            STAT_DISK_FREE.store(free, Ordering::Relaxed);
+            STAT_DISK_TOTAL.store(total, Ordering::Relaxed);
+            next_disk = Instant::now() + Duration::from_secs(30);
+        }
+        if !CUSTOM_ON.load(Ordering::Relaxed) {
+            CUSTOM_TEXT.lock().unwrap().clear();
+        } else if now >= next_custom {
+            let cmd = CUSTOM_CMD.lock().unwrap().clone();
+            let text = run_custom(&cmd, Duration::from_secs(5)).unwrap_or_default();
+            *CUSTOM_TEXT.lock().unwrap() = text;
+            let every = CUSTOM_EVERY.load(Ordering::Relaxed).clamp(1, 3600);
+            next_custom = Instant::now() + Duration::from_secs(every as u64);
+        }
+        let now = Instant::now();
+        let mut due = now + Duration::from_secs(60);
+        if DISK_ON.load(Ordering::Relaxed) {
+            due = due.min(next_disk);
+        }
+        if CUSTOM_ON.load(Ordering::Relaxed) {
+            due = due.min(next_custom);
+        }
+        let guard = SLOW_WAKE.0.lock().unwrap();
+        let (mut woken, _) = SLOW_WAKE
+            .1
+            .wait_timeout_while(guard, due.saturating_duration_since(now), |w| !*w)
+            .unwrap();
+        if *woken {
+            *woken = false;
+            next_disk = Instant::now();
+            next_custom = Instant::now();
+        }
+    }
+}
+
+/// (free bytes available to this user, total bytes) of the volume holding
+/// `root`, or None. Can block for as long as the share takes to answer.
+unsafe fn disk_space(root: &str) -> Option<(u64, u64)> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    GetDiskFreeSpaceExW(
+        PCWSTR(wide.as_ptr()),
+        Some(&mut free),
+        Some(&mut total),
+        None,
+    )
+    .ok()?;
+    (total > 0).then_some((free, total))
+}
+
+/// Run the custom widget's command hidden and return the first line it
+/// prints. The text goes to `cmd /S /C "<text>"`: with /S cmd strips only
+/// that outer pair, so the user's own quotes (a quoted path followed by a
+/// quoted argument) reach it exactly as typed; plain `/C` would strip the
+/// first and last quote of the user's text instead and mangle it.
+/// The whole process tree (cmd and every program it starts) sits in a
+/// kill-on-close job: after `limit` the job is terminated, which also closes
+/// the stdout pipe so the reader thread ends, and closing the job when the
+/// run is over (or when Astur exits) stops anything the command left
+/// behind. Killing only cmd.exe left powershell/curl running, holding the
+/// pipe, one orphan and one blocked thread per interval. Output past 64 KB
+/// is read and dropped so the command never blocks on a full pipe.
+/// ponytail: one run at a time on this thread; a command slower than its
+/// interval just runs back to back.
+fn run_custom(cmd: &str, limit: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new(cmd_exe())
+        .args(["/S", "/C"])
+        .raw_arg(format!("\"{cmd}\""))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| log_debug!("custom widget command failed to start: {e}"))
+        .ok()?;
+    // Assigned right after spawn: cmd only starts its child after parsing
+    // the line, so the window in which a grandchild could escape is tiny.
+    // Children inherit the job. None (no job) falls back to killing cmd.
+    let job = unsafe { tree_job(&child) };
+    let out = child.stdout.take();
+    let Some(mut out) = out else {
+        unsafe { end_job(job, &mut child) };
+        return None;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("custom-read".into())
+        .spawn(move || {
+            let (mut kept, mut chunk) = (Vec::new(), [0u8; 4096]);
+            while let Ok(n @ 1..) = out.read(&mut chunk) {
+                let room = (64 * 1024usize).saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            let _ = tx.send(kept);
+        });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                log_debug!("custom widget command ran past {limit:?}: stopped");
+                break;
+            }
+            _ => break,
+        }
+    }
+    // Before the read: ending the job kills whatever still holds the pipe
+    // (the timed-out tree, or a background program cmd left behind), so the
+    // reader hits EOF and hands over what was printed, never blocks forever.
+    unsafe { end_job(job, &mut child) };
+    let bytes = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+    Some(first_line(&bytes))
+}
+
+/// A kill-on-close job holding `child`, so terminating or closing it stops
+/// cmd and every program it started. None if the job can't be made or
+/// assigned; the caller then kills cmd alone, as before.
+unsafe fn tree_job(child: &std::process::Child) -> Option<HANDLE> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        &info as *const _ as *const core::ffi::c_void,
+        std::mem::size_of_val(&info) as u32,
+    )
+    .is_ok()
+        && AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).is_ok();
+    if !ok {
+        let _ = CloseHandle(job);
+        return None;
+    }
+    Some(job)
+}
+
+/// Stop the custom command's tree and reap cmd. With a job: terminate it
+/// (no-op if everything already exited) and close it. Without: kill cmd.
+unsafe fn end_job(job: Option<HANDLE>, child: &mut std::process::Child) {
+    use windows::Win32::System::JobObjects::TerminateJobObject;
+    match job {
+        Some(job) => {
+            let _ = TerminateJobObject(job, 1);
+            let _ = CloseHandle(job);
+        }
+        None => {
+            let _ = child.kill();
+        }
+    }
+    let _ = child.wait();
+}
+
+/// The first line of a command's output, trimmed, at most 80 characters, so
+/// a chatty command cannot push the rest of the bar away. UTF-8 first; bytes
+/// that aren't UTF-8 are read in the OEM code page, because cmd builtins and
+/// Windows PowerShell 5.1 write a pipe in the console (OEM) code page: an
+/// accented letter or a degree sign would otherwise show as U+FFFD.
+fn first_line(bytes: &[u8]) -> String {
+    const CP_OEMCP: u32 = 1;
+    decode_output(bytes, CP_OEMCP)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// `bytes` as UTF-8 when they are valid UTF-8 (curl, Python, PowerShell 7),
+/// else decoded from code page `cp` (lossy either way, never fails).
+fn decode_output(bytes: &[u8], cp: u32) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    let n = bytes.len().min(i32::MAX as usize) as i32;
+    let mut wide = vec![0u16; n as usize];
+    // SAFETY: `wide` holds n u16s and code pages are single- or double-byte,
+    // so the output never needs more than one u16 per input byte.
+    let got = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), n, wide.as_mut_ptr(), n) };
+    if got <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..got as usize])
+}
+
+/// Uptime as the bar shows it: 42m, 5h 12m, 3d 4h.
+fn fmt_uptime(ms: u64) -> String {
+    let m = ms / 60_000;
+    match (m / 1440, m / 60 % 24, m % 60) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+/// Rebuild the per-monitor bar snapshot and repaint only the bars that changed.
+/// The clock is refreshed separately by each bar's 1s timer, so an idle desktop
+/// causes no repaints from here.
+unsafe fn update_bar(mgr: &Manager) {
+    // Before the early return and before any title read: whatever path
+    // consumes a BarRefresh, the next rename must be able to queue one, or the
+    // title freezes with nothing logged (BAR-10).
+    bar_refresh_clear(&BAR_REFRESH_QUEUED);
+    if BARS.lock().unwrap().is_empty() {
+        // No bar was ever built (BARS only grows), so BAR is still the
+        // startup seed and holds no icon: mark every retired one free to go.
+        // Without this a retired tab-bar icon (tab_bars_build shares this
+        // cache) would never be swept while the status bar is off.
+        let gen = BAR_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        BAR_SHOWN_GEN.store(gen, Ordering::SeqCst);
+        return;
+    }
+    // Before the first bar_app_icon below (see BAR_ICON_GEN).
+    let icon_gen = BAR_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let hide_empty = mgr.cfg.bar_hide_empty;
+    let mut mons = Vec::with_capacity(mgr.monitors.len());
+    for (mi, m) in mgr.monitors.iter().enumerate() {
+        // Pills are this monitor's OWN workspaces only. In shared mode each
+        // monitor owns a slice of the global numbering (so labels like 1,4,7,10
+        // on the primary, 2,5,8 on the next), and every label is reachable by a
+        // workspace key. Iterating cfg.workspaces here instead would invent local
+        // indices the monitor doesn't have and balloon shared-mode labels past
+        // the workspace count (the old "workspace 30" bug).
+        let count = m.workspaces.len();
+        // Which local workspaces get a pill. The active one is always shown;
+        // empties are dropped only when hide_empty_workspaces is set.
+        let mut slots: Vec<usize> = Vec::with_capacity(count);
+        for local in 0..count {
+            let occ = m
+                .workspaces
+                .get(local)
+                .is_some_and(|ws| shown_windows(ws).next().is_some());
+            if !hide_empty || occ || local == m.active {
+                slots.push(local);
+            }
+        }
+        // Pill numbers: per_monitor shows 1..count; shared shows this monitor's
+        // slice of the global numbering, which starts at the primary monitor.
+        let labels: Vec<String> = slots
+            .iter()
+            .map(|&local| {
+                let global = if mgr.cfg.per_monitor {
+                    local
+                } else {
+                    mgr.ml_to_global(mi, local)
+                };
+                fn at(v: &[String], i: usize) -> &str {
+                    v.get(i).map_or("", String::as_str)
+                }
+                config::workspace_label(
+                    &mgr.cfg.bar_workspace_label,
+                    global + 1,
+                    at(&mgr.cfg.workspace_names, global),
+                    at(&mgr.cfg.workspace_icons, global),
+                )
+            })
+            .collect();
+        // Each mark's app icons, one per app (an exe's windows share one
+        // cached handle), resolved at this monitor's size.
+        let ws_icons: Vec<Vec<isize>> =
+            if mgr.cfg.bar_workspace_apps && mgr.cfg.bar_workspace_style != "dot" {
+                let px = dpi_px(WS_ICON_PX, monitor_dpi(m.hmon));
+                slots
+                    .iter()
+                    .map(|&local| {
+                        let mut icons: Vec<isize> = Vec::with_capacity(3);
+                        let wins = m
+                            .workspaces
+                            .get(local)
+                            .map_or(&[][..], |ws| &ws.windows[..]);
+                        for &h in wins {
+                            if icons.len() == 3 {
+                                break;
+                            }
+                            if IsWindow(hwnd_from(h)).as_bool() && !scratch_hidden(h) {
+                                let icon = bar_app_icon(hwnd_from(h), px);
+                                if !icons.contains(&icon) {
+                                    icons.push(icon);
+                                }
+                            }
+                        }
+                        icons
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let mut occupied: u64 = 0;
+        for (pill, &local) in slots.iter().enumerate().take(64) {
+            if m.workspaces
+                .get(local)
+                .is_some_and(|ws| shown_windows(ws).next().is_some())
+            {
+                occupied |= 1 << pill;
+            }
+        }
+        let active = slots
+            .iter()
+            .position(|&l| l == m.active)
+            .unwrap_or(usize::MAX);
+        let fh = m.workspaces.get(m.active).map(|ws| ws.focused).unwrap_or(0);
+        if let Some(slot) = BAR_TITLE_HWND.get(mi) {
+            slot.store(fh, Ordering::Relaxed);
+        }
+        let title = if fh != 0 {
+            bar_title(&mgr.cfg.bar_title_format, hwnd_from(fh))
+        } else {
+            String::new()
+        };
+        // App buttons: the active workspace's windows with their exe icons
+        // (cached per (exe, size), so this is a HashMap hit after the first
+        // sighting). Resolved at THIS monitor's physical icon size — the
+        // manager thread cannot read the paint-time DPI.
+        let icon_px = dpi_px(BAR_ICON_PX_CFG.load(Ordering::Relaxed), monitor_dpi(m.hmon));
+        let apps: Vec<BarApp> = if mgr.cfg.bar_show_apps {
+            m.workspaces
+                .get(m.active)
+                .map(|ws| {
+                    ws.windows
+                        .iter()
+                        .filter(|h| IsWindow(hwnd_from(**h)).as_bool() && !scratch_hidden(**h))
+                        .map(|&h| {
+                            let hwnd = hwnd_from(h);
+                            let label = tracked_exe(hwnd)
+                                .and_then(|path| {
+                                    std::path::Path::new(&path)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_else(|| window_title(hwnd));
+                            BarApp {
+                                hwnd: h,
+                                icon: bar_app_icon(hwnd, icon_px),
+                                label,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        mons.push(MonBar {
+            hmon: m.hmon,
+            slots,
+            labels,
+            active,
+            occupied,
+            title,
+            apps,
+            ws_icons,
+            // The shown workspace's layout (#28).
+            layout: match m.workspaces.get(m.active) {
+                // `scrolling 2/5`: the focused column of the shown strip.
+                Some(ws) if config::is_strip(mgr.active_layout(mi)) => {
+                    let cols = ws.strip.columns(&tiled_windows(ws));
+                    let at = locate_tile(&cols, ws.focused).map(|p| p.0);
+                    scroll_label(mgr.active_layout(mi), at, cols.len())
+                }
+                _ => mgr.active_layout(mi).to_string(),
+            },
+        });
+    }
+    for slot in BAR_TITLE_HWND.iter().skip(mgr.monitors.len()) {
+        slot.store(0, Ordering::Relaxed);
+    }
+    let new = bar_data_from(
+        &mgr.cfg,
+        THEME_LIGHT.load(Ordering::Relaxed),
+        mgr.tiling,
+        mons,
+    );
+
+    // Diff against the previous snapshot so only changed monitors repaint, and
+    // seed a pill-highlight slide on any monitor whose active workspace moved.
+    let animate_pills = mgr.cfg.animations && mgr.cfg.animation_ms > 0;
+    let mut changed: Vec<isize> = Vec::new();
+    let mut anim_seeds: Vec<(isize, i32, i32)> = Vec::new();
+    {
+        let old = BAR.lock().unwrap();
+        let global_changed = old.bg != new.bg
+            || old.fg != new.fg
+            || old.accent != new.accent
+            || old.inactive != new.inactive
+            || old.style != new.style
+            || old.clock_24h != new.clock_24h
+            || old.date_format != new.date_format
+            || old.clock_format != new.clock_format
+            || old.icon_mode != new.icon_mode
+            || old.show_app_labels != new.show_app_labels
+            || old.show_tooltips != new.show_tooltips
+            || old.cpu_format != new.cpu_format
+            || old.mem_format != new.mem_format
+            || old.battery_format != new.battery_format
+            || old.net_format != new.net_format
+            || old.volume_format != new.volume_format
+            || old.icon_cpu != new.icon_cpu
+            || old.icon_mem != new.icon_mem
+            || old.icon_battery != new.icon_battery
+            || old.icon_net != new.icon_net
+            || old.icon_volume != new.icon_volume
+            || old.keyboard_format != new.keyboard_format
+            || old.disk_format != new.disk_format
+            || old.icon_disk != new.icon_disk
+            || old.uptime_format != new.uptime_format
+            || old.custom_format != new.custom_format
+            || old.icon_font != new.icon_font
+            || old.ws_fit != new.ws_fit
+            || old.tiling != new.tiling
+            || old.left != new.left
+            || old.center != new.center
+            || old.right != new.right
+            || old.mons.len() != new.mons.len();
+        for nm in &new.mons {
+            let om = old.mons.iter().find(|om| om.hmon == nm.hmon);
+            let diff = match om {
+                Some(om) => om != nm,
+                None => true,
+            };
+            if global_changed || diff {
+                changed.push(nm.hmon);
+            }
+            // Animate only when the pill layout is unchanged (so indices are
+            // comparable) and a different, real pill became active. Seeds are
+            // pill INDICES — paint knows the pills' x origin, update_bar doesn't
+            // (it moves with the configurable zones).
+            if animate_pills {
+                if let Some(om) = om {
+                    if om.slots == nm.slots
+                        && om.active != usize::MAX
+                        && nm.active != usize::MAX
+                        && om.active != nm.active
+                    {
+                        anim_seeds.push((nm.hmon, om.active as i32, nm.active as i32));
+                    }
+                }
+            }
+        }
+    }
+    *BAR.lock().unwrap() = new;
+    BAR_SHOWN_GEN.store(icon_gen, Ordering::SeqCst);
+    if changed.is_empty() && anim_seeds.is_empty() {
+        return;
+    }
+    let bars = BARS.lock().unwrap().clone();
+    for b in bars {
+        if changed.contains(&b.hmon) {
+            let _ = PostMessageW(hwnd_from(b.hwnd), WM_BAR_REFRESH, WPARAM(0), LPARAM(0));
+        }
+        if let Some(&(_, fx, tx)) = anim_seeds.iter().find(|s| s.0 == b.hmon) {
+            let _ = PostMessageW(
+                hwnd_from(b.hwnd),
+                WM_PILL_ANIM,
+                WPARAM(fx as usize),
+                LPARAM(tx as isize),
+            );
+        }
+    }
+}
+
+/// A bar snapshot: everything config-derived, around the manager's `mons`.
+/// update_bar and the startup seed both build through here, so the seed can
+/// never disagree with the manager's first snapshot on anything but `mons`.
+fn bar_data_from(cfg: &Config, light: bool, tiling: bool, mons: Vec<MonBar>) -> BarData {
+    let r = bar_roles(cfg, light);
+    let (left, center, right) = (
+        zone_widgets(&cfg.bar_left, cfg),
+        zone_widgets(&cfg.bar_center, cfg),
+        zone_widgets(&cfg.bar_right, cfg),
+    );
+    let icon_font = glyph_mode(&cfg.bar_icon_mode)
+        || [&left, &center, &right]
+            .iter()
+            .any(|z| z.contains(&BarWidget::MediaControls));
+    BarData {
+        bg: r.bg,
+        fg: r.fg,
+        accent: r.accent,
+        inactive: r.muted,
+        style: bar_style(cfg, &r),
+        clock_24h: cfg.bar_clock_24h,
+        date_format: cfg.bar_date_format.clone(),
+        clock_format: cfg.bar_clock_format.clone(),
+        icon_mode: cfg.bar_icon_mode.clone(),
+        show_app_labels: cfg.bar_show_app_labels,
+        show_tooltips: cfg.bar_show_tooltips,
+        cpu_format: cfg.bar_cpu_format.clone(),
+        mem_format: cfg.bar_mem_format.clone(),
+        battery_format: cfg.bar_battery_format.clone(),
+        net_format: cfg.bar_net_format.clone(),
+        volume_format: cfg.bar_volume_format.clone(),
+        icon_cpu: cfg.bar_icon_cpu.clone(),
+        icon_mem: cfg.bar_icon_mem.clone(),
+        icon_battery: cfg.bar_icon_battery.clone(),
+        icon_net: cfg.bar_icon_net.clone(),
+        icon_volume: cfg.bar_icon_volume.clone(),
+        keyboard_format: cfg.bar_keyboard_format.clone(),
+        disk_format: cfg.bar_disk_format.clone(),
+        icon_disk: cfg.bar_icon_disk.clone(),
+        uptime_format: cfg.bar_uptime_format.clone(),
+        custom_format: cfg.bar_custom_format.clone(),
+        icon_font,
+        ws_fit: cfg.bar_workspace_label != "auto" || cfg.bar_workspace_apps,
+        tiling,
+        left,
+        center,
+        right,
+        mons,
+    }
+}
+
+/// `icon_mode` draws Windows icon-font glyphs (glyph, glyph_only).
+fn glyph_mode(mode: &str) -> bool {
+    mode.starts_with("glyph")
+}
+
+/// Measure the pixel width of a string in the current DC font.
+unsafe fn text_width(hdc: HDC, s: &str) -> i32 {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    if v.is_empty() {
+        return 0;
+    }
+    let mut r = RECT::default();
+    DrawTextW(
+        hdc,
+        &mut v,
+        &mut r,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    r.right - r.left
+}
+
+// app-button cell (icon + breathing room)
+
+fn widget_format(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = template.to_string();
+    for (key, value) in values {
+        out = out.replace(&format!("{{{key}}}"), value);
+    }
+    out
+}
+
+fn widget_icon_text(mode: &str, icon: &str, text: String) -> String {
+    match mode {
+        "icon" if !icon.is_empty() => icon.to_string(),
+        "both" if !icon.is_empty() && !text.is_empty() => format!("{icon} {text}"),
+        _ => text,
+    }
+}
+
+fn format_clock_widget(data: &BarData, st: &SYSTEMTIME) -> String {
+    config::format_clock(
+        &data.clock_format,
+        data.clock_24h,
+        st.wHour as u32,
+        st.wMinute as u32,
+        st.wSecond as u32,
+    )
+}
+
+/// How a text widget's value is coloured: the text colour, the dimmed
+/// `inactive` (layout, muted volume) or the palette's red (a low battery off
+/// mains power).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tone {
+    Normal,
+    Dim,
+    Alert,
+}
+
+/// A battery at or under this percent, off mains power, is an alert.
+const BAT_LOW: isize = 15;
+
+/// The built-in icon for a stat widget under `icon_mode = glyph`. Codepoints
+/// from the Microsoft Learn tables for Segoe Fluent Icons and Segoe MDL2
+/// Assets (checked 2026-10-24; both fonts put these glyphs at the same
+/// points). CPU (EEA1) and RAM (EEA0) are in Segoe Fluent Icons only, so
+/// with MDL2 (`fluent` false) they have none and keep their text label.
+/// `bat` and `vol` are 0..=100. Pure.
+fn stat_glyph(
+    wgt: BarWidget,
+    fluent: bool,
+    bat: isize,
+    ac: bool,
+    vol: isize,
+    mute: bool,
+    wifi: bool,
+) -> Option<char> {
+    let cp = match wgt {
+        BarWidget::Cpu if fluent => 0xEEA1,
+        BarWidget::Mem if fluent => 0xEEA0,
+        BarWidget::Net if wifi => 0xE701, // Wifi
+        BarWidget::Net => 0xE839,         // Ethernet
+        BarWidget::Volume if mute => 0xE74F,
+        // Volume0..3: the speaker's waves by level.
+        BarWidget::Volume => match vol {
+            ..=0 => 0xE992,
+            1..=33 => 0xE993,
+            34..=66 => 0xE994,
+            _ => 0xE995,
+        },
+        BarWidget::Battery => {
+            // Battery0..9 and BatteryCharging0..8 run in order; full (and
+            // charging 9) sit elsewhere in the tables.
+            let level = ((bat.clamp(0, 100) + 5) / 10) as u32;
+            match (ac, level) {
+                (false, 10) => 0xE83F,
+                (false, l) => 0xE850 + l,
+                (true, 10) => 0xEA93,
+                (true, 9) => 0xE83E,
+                (true, l) => 0xE85A + l,
+            }
+        }
+        BarWidget::Disk => 0xEDA2,     // HardDrive
+        BarWidget::Keyboard => 0xE765, // KeyboardClassic
+        BarWidget::Uptime => 0xE823,   // Recent
+        _ => return None,
+    };
+    char::from_u32(cp)
+}
+
+/// The music buttons' glyphs (Previous, Play, Next): in both icon fonts.
+const MEDIA_GLYPHS: [char; 3] = ['\u{E892}', '\u{E768}', '\u{E893}'];
+/// What each music button does (`media_controls` has fixed clicks).
+const MEDIA_ACTIONS: [&str; 3] = ["media_prev", "media_play_pause", "media_next"];
+
+/// The language of the foreground window's keyboard layout: the LANGID, the
+/// low word of its thread's HKL (0 = no foreground window). GetKeyboardLayout
+/// reads thread state and sends no message, so it cannot block paint.
+unsafe fn kbd_langid() -> u16 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() {
+        return 0;
+    }
+    (GetKeyboardLayout(GetWindowThreadProcessId(fg, None)).0 as usize & 0xFFFF) as u16
+}
+
+// Declared here rather than through the windows crate's Win32_Globalization
+// feature: two functions do not justify a feature (and its build time).
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocaleInfoW(locale: u32, lctype: u32, data: *mut u16, len: i32) -> i32;
+    fn MultiByteToWideChar(cp: u32, flags: u32, s: *const u8, n: i32, w: *mut u16, wn: i32) -> i32;
+}
+
+/// (language "ENG", region "US") of a LANGID, upper-cased ISO codes from
+/// GetLocaleInfoW. Only the last LANGID is cached: the layout changes
+/// rarely, and paint asks every time it draws the widget. 0 keeps the last.
+fn kbd_names(langid: u16) -> (String, String) {
+    const LOCALE_SISO639LANGNAME2: u32 = 0x67;
+    const LOCALE_SISO3166CTRYNAME: u32 = 0x5A;
+    static LAST: Mutex<(u16, String, String)> = Mutex::new((0, String::new(), String::new()));
+    let mut last = LAST.lock().unwrap();
+    if langid != 0 && langid != last.0 {
+        let read = |kind: u32| {
+            let mut buf = [0u16; 16];
+            // SAFETY: buf holds 16 u16s and its length says so. A LANGID is
+            // a valid LCID (sort order 0).
+            let n = unsafe { GetLocaleInfoW(langid as u32, kind, buf.as_mut_ptr(), 16) };
+            String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize]).to_uppercase()
+        };
+        *last = (
+            langid,
+            read(LOCALE_SISO639LANGNAME2),
+            read(LOCALE_SISO3166CTRYNAME),
+        );
+    }
+    (last.1.clone(), last.2.clone())
+}
+
+/// A text widget's content: the text, its tone and, under `icon_mode =
+/// glyph`, the icon drawn before it in the icon font. Formatting and
+/// text/icon composition are config-driven; separators/spacers and
+/// composite widgets draw elsewhere.
+unsafe fn bar_widget_text(
+    wgt: BarWidget,
+    data: &BarData,
+    mb: Option<&MonBar>,
+) -> Option<(String, Tone, Option<char>)> {
+    let (bat, ac) = (
+        STAT_BAT.load(Ordering::Relaxed),
+        STAT_BAT_AC.load(Ordering::Relaxed),
+    );
+    let (vol, mute) = (
+        STAT_VOL.load(Ordering::Relaxed),
+        STAT_MUTE.load(Ordering::Relaxed),
+    );
+    let glyphs = glyph_mode(&data.icon_mode);
+    let glyph = if glyphs {
+        let wifi = STAT_NET_WIFI.load(Ordering::Relaxed);
+        stat_glyph(wgt, icon_face_is_fluent(), bat, ac, vol, mute, wifi)
+    } else {
+        None
+    };
+    // glyph_only: a stat with a glyph shows the glyph alone.
+    let bare = data.icon_mode == "glyph_only" && glyph.is_some();
+    // With a glyph the label is the glyph; a widget without one (cpu / mem
+    // on MDL2) shows its label as `both` does (alone under glyph_only).
+    let mode = match (glyphs, glyph) {
+        (true, Some(_)) => "text",
+        (true, None) if data.icon_mode == "glyph_only" => "icon",
+        (true, None) => "both",
+        (false, _) => data.icon_mode.as_str(),
+    };
+    let value = |format: &str, values: &[(&str, String)]| match bare {
+        true => String::new(),
+        false => widget_format(format, values),
+    };
+    let stat = |v: isize, format: &str, icon: &str, tone: Tone| {
+        (v >= 0).then(|| {
+            let text = value(format, &[("value", v.to_string())]);
+            (widget_icon_text(mode, icon, text), tone, glyph)
+        })
+    };
+    match wgt {
+        BarWidget::Clock => Some((
+            format_clock_widget(data, &GetLocalTime()),
+            Tone::Normal,
+            None,
+        )),
+        BarWidget::Date => Some((
+            format_date(&data.date_format, &GetLocalTime()),
+            Tone::Normal,
+            None,
+        )),
+        BarWidget::Battery => {
+            let low = !ac && (0..=BAT_LOW).contains(&bat);
+            let tone = if low { Tone::Alert } else { Tone::Normal };
+            stat(bat, &data.battery_format, &data.icon_battery, tone)
+        }
+        BarWidget::Mem => stat(
+            STAT_MEM.load(Ordering::Relaxed),
+            &data.mem_format,
+            &data.icon_mem,
+            Tone::Normal,
+        ),
+        BarWidget::Cpu => stat(
+            STAT_CPU.load(Ordering::Relaxed),
+            &data.cpu_format,
+            &data.icon_cpu,
+            Tone::Normal,
+        ),
+        BarWidget::Net => {
+            let down = STAT_NET_D.load(Ordering::Relaxed);
+            let up = STAT_NET_U.load(Ordering::Relaxed);
+            (down >= 0 && up >= 0).then(|| {
+                let text = value(
+                    &data.net_format,
+                    &[("down", fmt_rate(down)), ("up", fmt_rate(up))],
+                );
+                (
+                    widget_icon_text(mode, &data.icon_net, text),
+                    Tone::Normal,
+                    glyph,
+                )
+            })
+        }
+        // Muted: the mute glyph says so, so the level stays (dimmed);
+        // without one the text is MUTE, as before glyphs.
+        BarWidget::Volume if mute && glyph.is_none() => (vol >= 0).then(|| {
+            (
+                widget_icon_text(mode, &data.icon_volume, "MUTE".to_string()),
+                Tone::Dim,
+                None,
+            )
+        }),
+        BarWidget::Volume => stat(
+            vol,
+            &data.volume_format,
+            &data.icon_volume,
+            if mute { Tone::Dim } else { Tone::Normal },
+        ),
+        BarWidget::Media => {
+            let text = MEDIA_TEXT.lock().unwrap().clone();
+            (!text.is_empty()).then_some((text, Tone::Normal, None))
+        }
+        BarWidget::Layout => {
+            // Each bar shows its own monitor's layout; none before the
+            // manager's first snapshot names the monitor.
+            let s = if data.tiling {
+                format!("[{}]", mb?.layout)
+            } else {
+                "[float]".to_string()
+            };
+            Some((s, Tone::Dim, None))
+        }
+        BarWidget::Title => {
+            let t = mb.map(|m| m.title.as_str()).unwrap_or("");
+            (!t.is_empty()).then(|| (t.to_string(), Tone::Normal, None))
+        }
+        BarWidget::Disk => {
+            let free = STAT_DISK_FREE.load(Ordering::Relaxed);
+            let total = STAT_DISK_TOTAL.load(Ordering::Relaxed);
+            (total != u64::MAX && total > 0 && free <= total).then(|| {
+                let used = total - free;
+                let size = |b: u64| fmt_size(b.min(i64::MAX as u64) as i64);
+                let text = value(
+                    &data.disk_format,
+                    &[
+                        ("free", size(free)),
+                        ("used", size(used)),
+                        ("total", size(total)),
+                        ("value", (used * 100 / total).to_string()),
+                    ],
+                );
+                (
+                    widget_icon_text(mode, &data.icon_disk, text),
+                    Tone::Normal,
+                    glyph,
+                )
+            })
+        }
+        // These show their value with the glyph under both glyph modes: a
+        // bare keyboard or clock icon would say nothing.
+        BarWidget::Keyboard => {
+            let (lang, region) = kbd_names(kbd_langid());
+            let text = widget_format(&data.keyboard_format, &[("lang", lang), ("region", region)]);
+            (!text.trim().is_empty()).then_some((text, Tone::Normal, glyph))
+        }
+        BarWidget::Uptime => {
+            let up = fmt_uptime(GetTickCount64());
+            let text = widget_format(&data.uptime_format, &[("value", up)]);
+            (!text.trim().is_empty()).then_some((text, Tone::Normal, glyph))
+        }
+        // Without a command, custom_format is plain text of the user's own.
+        BarWidget::Custom => {
+            let out = CUSTOM_TEXT.lock().unwrap().clone();
+            let text = widget_format(&data.custom_format, &[("output", out)]);
+            (!text.trim().is_empty()).then_some((text, Tone::Normal, None))
+        }
+        BarWidget::Workspaces
+        | BarWidget::Apps
+        | BarWidget::Separator
+        | BarWidget::Spacer
+        | BarWidget::MediaControls
+        | BarWidget::Logo => None,
+    }
+}
+
+/// One laid-out widget: where its content starts, its width, and for a text
+/// widget the text, built once per paint (the right and centre zones used
+/// to format and measure every text twice). `glyph` is the icon and the x
+/// offset its value starts at; `fill` the widget's own pill colour; `marks`
+/// the width of each workspace mark or app button; `zone` 0 left, 1 centre,
+/// 2 right (which way a powerline arrow points).
+struct BarItem {
+    wgt: BarWidget,
+    x: i32,
+    w: i32,
+    text: Option<(String, Tone)>,
+    glyph: Option<(char, i32)>,
+    fill: Option<u32>,
+    marks: Vec<i32>,
+    zone: u8,
+}
+
+impl BarItem {
+    /// The text colour: on the widget's own pill colour (the alert red
+    /// included) black or white to suit it unless accent_fg is pinned, else
+    /// by tone.
+    fn color(&self, data: &BarData) -> u32 {
+        match (self.fill, self.text.as_ref().map(|t| t.1)) {
+            (Some(f), _) => data.style.pill_fg.unwrap_or_else(|| config::text_on(f)),
+            (None, Some(Tone::Dim)) => data.inactive,
+            (None, Some(Tone::Alert)) => data.style.alert,
+            (None, _) => data.fg,
+        }
+    }
+}
+
+/// `separator_style = powerline` on a `pills` bar: the pills join edge to
+/// edge into square segments with arrow ends, so separators and spacers
+/// have nowhere to go and the widget gap is the arrow's length.
+fn powerline_pills(st: &BarStyle) -> bool {
+    st.sep == SepStyle::Powerline && st.shape == BarShape::Pills
+}
+
+/// How far an island, pill or segment sits in from the bar's top and bottom
+/// at bar height `h`: half the workspace mark's inset, so a mark sits inside.
+fn backdrop_inset(h: i32) -> f32 {
+    ((h / 6).clamp(2, 6) / 2) as f32
+}
+
+/// A joined powerline segment's arrow length: half the segment's height, a
+/// right-angled tip. Also the gap between segments, which the arrow fills.
+fn powerline_cap(h: i32) -> i32 {
+    ((h as f32 - 2.0 * backdrop_inset(h)) / 2.0).round() as i32
+}
+
+/// The `dot` separator's diameter at bar height `h` px.
+fn sep_dot(h: i32) -> f32 {
+    (h as f32 * 0.14).max(3.0)
+}
+
+/// Lay out one widget at x = 0: its width (0 = skipped), and its content if
+/// it is a text widget. `avail` caps the text; `fonts` = [text, icon, bold
+/// title], the text font selected on entry and on return.
+unsafe fn bar_measure(
+    cv: &BarCanvas,
+    wgt: BarWidget,
+    data: &BarData,
+    mb: Option<&MonBar>,
+    cell: i32,
+    avail: i32,
+    fonts: [HGDIOBJ; 3],
+) -> BarItem {
+    let hdc = cv.hdc;
+    let mut it = BarItem {
+        wgt,
+        x: 0,
+        w: 0,
+        text: None,
+        glyph: None,
+        fill: data.style.fills[wgt as usize],
+        marks: Vec::new(),
+        zone: 0,
+    };
+    it.w = match wgt {
+        BarWidget::Workspaces => match mb {
+            Some(mb) => {
+                it.marks = mark_widths(hdc, data, mb, cell);
+                it.marks.iter().sum()
+            }
+            None => 0,
+        },
+        BarWidget::Apps => match mb {
+            Some(mb) => {
+                it.marks = (mb.apps.iter())
+                    .map(|app| {
+                        bar_icon_px()
+                            + 10
+                            + if data.show_app_labels {
+                                text_width(hdc, &app.label) + 8
+                            } else {
+                                0
+                            }
+                    })
+                    .collect();
+                it.marks.iter().sum()
+            }
+            None => 0,
+        },
+        BarWidget::Spacer | BarWidget::Separator if powerline_pills(&data.style) => 0,
+        BarWidget::Spacer => bar_widget_gap() * 2,
+        BarWidget::Separator => match data.style.sep {
+            SepStyle::Line => 1,
+            SepStyle::Dot => sep_dot(cv.h).ceil() as i32,
+            SepStyle::Powerline => (cv.h as f32 * 0.3).round() as i32,
+        },
+        BarWidget::MediaControls => 3 * media_button_w(hdc, fonts),
+        BarWidget::Logo => logo_dims(cv.h).0,
+        _ => {
+            let Some((s, tone, glyph)) = bar_widget_text(wgt, data, mb) else {
+                return it;
+            };
+            let mut w = 0;
+            if let Some(g) = glyph {
+                // One glyph needs no DrawText layout: its extent is cheaper.
+                use windows::Win32::Graphics::Gdi::GetTextExtentPoint32W;
+                let mut size = SIZE::default();
+                SelectObject(hdc, fonts[1]);
+                let _ = GetTextExtentPoint32W(hdc, g.encode_utf16(&mut [0; 2]), &mut size);
+                SelectObject(hdc, fonts[0]);
+                let gw = size.cx;
+                // About a space between the runs, as `both` has.
+                w = if s.is_empty() {
+                    gw
+                } else {
+                    gw + dpi_px(4, bar_dpi())
+                };
+                it.glyph = Some((g, w));
+            }
+            // A low battery turns its own pill red rather than its text.
+            it.fill = it.fill.map(|f| match tone {
+                Tone::Alert => data.style.alert,
+                _ => f,
+            });
+            SelectObject(hdc, text_font(wgt, data, fonts));
+            w += text_width(hdc, &s);
+            SelectObject(hdc, fonts[0]);
+            it.text = Some((s, tone));
+            w.min(avail.max(0))
+        }
+    };
+    it
+}
+
+/// The font a text widget draws in: the bold one for a `title_bold` title.
+fn text_font(wgt: BarWidget, data: &BarData, fonts: [HGDIOBJ; 3]) -> HGDIOBJ {
+    match wgt {
+        BarWidget::Title if data.style.title_bold => fonts[2],
+        _ => fonts[0],
+    }
+}
+
+/// One music button's width: the play glyph's in the icon font, plus room.
+unsafe fn media_button_w(hdc: HDC, fonts: [HGDIOBJ; 3]) -> i32 {
+    use windows::Win32::Graphics::Gdi::GetTextExtentPoint32W;
+    let mut size = SIZE::default();
+    SelectObject(hdc, fonts[1]);
+    let _ = GetTextExtentPoint32W(hdc, MEDIA_GLYPHS[1].encode_utf16(&mut [0; 2]), &mut size);
+    SelectObject(hdc, fonts[0]);
+    size.cx + dpi_px(10, bar_dpi())
+}
+
+/// Each workspace mark's width. `cell` for all of them, as always, unless
+/// `workspace_label` is not auto or `workspace_apps` is on: then a mark
+/// widens to its label and icons, never narrower than `cell`. Gated so a
+/// bar without those keys keeps uniform cells (and its long auto names stay
+/// clipped). `dot` draws no labels, so its marks stay `cell`.
+unsafe fn mark_widths(hdc: HDC, data: &BarData, mb: &MonBar, cell: i32) -> Vec<i32> {
+    if !data.ws_fit || data.style.ws == WsStyle::Dot {
+        return vec![cell; mb.labels.len()];
+    }
+    let dpi = bar_dpi();
+    (mb.labels.iter().enumerate())
+        .map(|(i, l)| cell.max(text_width(hdc, l) + mark_icons_w(mb, i, dpi) + 2 * dpi_px(8, dpi)))
+        .collect()
+}
+
+/// The room mark `i`'s app icons take after its label (0 = none).
+fn mark_icons_w(mb: &MonBar, i: usize, dpi: u32) -> i32 {
+    match mb.ws_icons.get(i).map_or(0, Vec::len) as i32 {
+        0 => 0,
+        n => dpi_px(4, dpi) + n * dpi_px(WS_ICON_PX, dpi) + (n - 1) * dpi_px(2, dpi),
+    }
+}
+
+/// Consecutive x-ranges of `widths` from `x`. Pure.
+fn mark_spans(x: i32, widths: &[i32]) -> Vec<(i32, i32)> {
+    let mut at = x;
+    (widths.iter())
+        .map(|&w| {
+            at += w;
+            (at - w, at)
+        })
+        .collect()
+}
+
+/// Where the sliding mark is at position `f` (mark units, fractional mid-
+/// slide): each edge interpolated between the marks either side, so marks
+/// of different widths morph into each other. With uniform marks this is
+/// the old `x + f * cell`. Pure; an empty list gives (0, 0).
+fn pill_span(spans: &[(i32, i32)], f: f64) -> (f64, f64) {
+    let Some(last) = spans.len().checked_sub(1) else {
+        return (0.0, 0.0);
+    };
+    let f = f.clamp(0.0, last as f64);
+    let i = f.floor() as usize;
+    let (a, b) = (spans[i], spans[(i + 1).min(last)]);
+    let t = f - i as f64;
+    (
+        a.0 as f64 + (b.0 - a.0) as f64 * t,
+        a.1 as f64 + (b.1 - a.1) as f64 * t,
+    )
+}
+
+/// Paint one laid-out widget (its hit ranges are `bar_hits`'). `fonts` as
+/// for `bar_measure`.
+unsafe fn bar_widget_draw(
+    cv: &BarCanvas,
+    it: &BarItem,
+    data: &BarData,
+    mb: Option<&MonBar>,
+    fonts: [HGDIOBJ; 3],
+) {
+    let (hdc, x, h_px) = (cv.hdc, it.x, cv.h);
+    let cy = h_px as f32 / 2.0;
+    match it.wgt {
+        BarWidget::Workspaces => {
+            if let Some(mb) = mb {
+                draw_workspaces(cv, it, data, mb);
+            }
+        }
+        BarWidget::Apps => {
+            let Some(mb) = mb else { return };
+            let iy = (h_px - bar_icon_px()) / 2;
+            let mut bx = x;
+            for (app, &width) in mb.apps.iter().zip(&it.marks) {
+                if app.icon > 0 {
+                    let _ = DrawIconEx(
+                        hdc,
+                        bx + 5,
+                        iy,
+                        HICON(app.icon as *mut c_void),
+                        bar_icon_px(),
+                        bar_icon_px(),
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                } else {
+                    draw_builtin_icon(hdc, "command", bx + 5, iy, bar_icon_px(), data.inactive);
+                }
+                if data.show_app_labels {
+                    SetTextColor(hdc, COLORREF(data.fg));
+                    let mut rect = RECT {
+                        left: bx + bar_icon_px() + 12,
+                        top: 0,
+                        right: bx + width,
+                        bottom: h_px,
+                    };
+                    let mut label: Vec<u16> = app.label.encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        &mut label,
+                        &mut rect,
+                        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+                bx += width;
+            }
+        }
+        BarWidget::Spacer => {}
+        BarWidget::Separator => match data.style.sep {
+            SepStyle::Line => {
+                let top = (h_px / 4).max(1);
+                let line = RECT {
+                    left: x,
+                    top,
+                    right: x + 1,
+                    bottom: h_px - top,
+                };
+                let brush = CreateSolidBrush(COLORREF(data.inactive));
+                FillRect(hdc, &line, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            SepStyle::Dot => {
+                let (d, cx) = (sep_dot(h_px), x as f32 + it.w as f32 / 2.0);
+                let dot = [cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0];
+                cv.shape(dot, d, Some(data.inactive), None);
+            }
+            SepStyle::Powerline => {
+                // A small filled arrow pointing away from the screen edge
+                // its zone hugs (left in the right zone).
+                let (l, r, half) = (x as f32, (x + it.w) as f32, h_px as f32 * 0.18);
+                let (base, tip) = if it.zone == 2 { (r, l) } else { (l, r) };
+                cv.poly(
+                    &[(base, cy - half), (tip, cy), (base, cy + half)],
+                    data.inactive,
+                );
+            }
+        },
+        BarWidget::MediaControls => {
+            let bw = it.w / 3;
+            SetTextColor(hdc, COLORREF(it.color(data)));
+            SelectObject(hdc, fonts[1]);
+            for (k, g) in MEDIA_GLYPHS.iter().enumerate() {
+                let mut r = RECT {
+                    left: x + k as i32 * bw,
+                    top: 0,
+                    right: x + (k as i32 + 1) * bw,
+                    bottom: h_px,
+                };
+                DrawTextW(
+                    hdc,
+                    g.encode_utf16(&mut [0; 2]),
+                    &mut r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            SelectObject(hdc, fonts[0]);
+        }
+        BarWidget::Logo => {
+            if let Some((src, sw, sh)) = logo_alpha() {
+                let (lw, lh) = logo_dims(h_px);
+                let mask = scale_mask(src, *sw, *sh, lw as usize, lh as usize);
+                cv.mask((x, (h_px - lh) / 2), &mask, (lw, lh), it.color(data));
+            }
+        }
+        _ => {
+            let Some((s, _)) = &it.text else { return };
+            let mut r = RECT {
+                left: x,
+                top: 0,
+                right: x + it.w,
+                bottom: h_px,
+            };
+            SetTextColor(hdc, COLORREF(it.color(data)));
+            if let Some((g, off)) = it.glyph {
+                // The icon in its own font, then the value after it.
+                let mut gr = RECT {
+                    right: x + off.min(it.w),
+                    ..r
+                };
+                SelectObject(hdc, fonts[1]);
+                DrawTextW(
+                    hdc,
+                    g.encode_utf16(&mut [0; 2]),
+                    &mut gr,
+                    DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                r.left += off;
+            }
+            // A glyph_only stat has no value: DrawTextW is never handed an
+            // empty run (its pointer would be a dangling one).
+            if !s.is_empty() {
+                SelectObject(hdc, text_font(it.wgt, data, fonts));
+                let mut v: Vec<u16> = s.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut v,
+                    &mut r,
+                    DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                SelectObject(hdc, fonts[0]);
+            }
+        }
+    }
+}
+
+/// The workspace marks laid out in `it` (`marks` widths from `it.x`):
+/// labels (dots for `dot`) in their resting colours, then the
+/// `workspace_style` mark at the slide position while one runs, else on the
+/// active mark. `box` is the old look pixel for pixel (a whole-pixel accent
+/// block, the label on it in accent_fg); the other marks are anti-aliased
+/// and slide at sub-pixel positions. Marks of different widths
+/// (`mark_widths`) slide by `pill_span`, still in mark units.
+unsafe fn draw_workspaces(cv: &BarCanvas, it: &BarItem, data: &BarData, mb: &MonBar) {
+    let n = mb.labels.len().min(it.marks.len());
+    if n == 0 {
+        return;
+    }
+    let spans = mark_spans(it.x, &it.marks[..n]);
+    let (hdc, h_px, ws, dpi) = (cv.hdc, cv.h, data.style.ws, bar_dpi());
+    let ipad = (h_px / 6).clamp(2, 6);
+    let pos = match pill_anim_pos(mb.hmon) {
+        Some((pos, _)) => Some(pos),
+        None if mb.active != usize::MAX => Some(mb.active as f64),
+        None => None,
+    };
+    // The mark's edges: box keeps the old whole-pixel steps.
+    let mark = pos.map(|p| {
+        let (a, b) = pill_span(&spans, p);
+        if ws == WsStyle::Box {
+            (a.round(), b.round())
+        } else {
+            (a, b)
+        }
+    });
+    // The label under the mark; it changes halfway through a slide.
+    let nearest = pos.map(|p| (p.round().max(0.0) as usize).min(n - 1));
+    let label = |i: usize, l: i32, r: i32, color: u32| {
+        let mut cr = RECT {
+            left: l,
+            top: 0,
+            right: r,
+            bottom: h_px,
+        };
+        let iw = mark_icons_w(mb, i, dpi);
+        if iw > 0 {
+            // The label then its app icons, centred together.
+            let tw = text_width(hdc, &mb.labels[i]);
+            cr.left = l + (r - l - tw - iw) / 2;
+            cr.right = cr.left + tw;
+        }
+        SetTextColor(hdc, COLORREF(color));
+        let mut s: Vec<u16> = mb.labels[i].encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut s,
+            &mut cr,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let px = dpi_px(WS_ICON_PX, dpi);
+        let (mut ix, iy) = (cr.right + dpi_px(4, dpi), (h_px - px) / 2);
+        for &icon in mb.ws_icons.get(i).into_iter().flatten() {
+            if icon > 0 {
+                let hicon = HICON(icon as *mut c_void);
+                let _ = DrawIconEx(hdc, ix, iy, hicon, px, px, 0, None, DI_NORMAL);
+            } else {
+                draw_builtin_icon(hdc, "command", ix, iy, px, data.inactive);
+            }
+            ix += px + dpi_px(2, dpi);
+        }
+    };
+    let resting = |i: usize| {
+        if mb.occupied & (1 << i) != 0 {
+            data.fg
+        } else {
+            data.inactive
+        }
+    };
+    let cy = h_px as f32 / 2.0;
+    match ws {
+        WsStyle::Dot => {
+            let d = (h_px as f32 * 0.2).max(4.0);
+            for (i, &(a, b)) in spans.iter().enumerate() {
+                let cx = (a + b) as f32 / 2.0;
+                let dot = [cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0];
+                cv.shape(dot, d, Some(resting(i)), None);
+            }
+            if let Some((a, b)) = mark {
+                let pw = (d * 2.6).min((b - a) as f32 - 4.0).max(d);
+                let cx = ((a + b) / 2.0) as f32;
+                let mark = [cx - pw / 2.0, cy - d / 2.0, cx + pw / 2.0, cy + d / 2.0];
+                cv.shape(mark, d, Some(data.accent), None);
+            }
+        }
+        WsStyle::Underline => {
+            // The marked label is drawn once, in fg: ClearType text drawn
+            // over its own resting copy would fringe.
+            for i in (0..n).filter(|&i| Some(i) != nearest) {
+                label(i, spans[i].0, spans[i].1, resting(i));
+            }
+            if let (Some((a, b)), Some(i)) = (mark, nearest) {
+                label(i, spans[i].0, spans[i].1, data.fg);
+                let uw = ((b - a) as f32 * 0.45).max(6.0);
+                let uh = (h_px as f32 / 14.0).round().max(2.0);
+                let bottom = (h_px - (ipad / 2).max(1)) as f32;
+                let cx = ((a + b) / 2.0) as f32;
+                cv.shape(
+                    [cx - uw / 2.0, bottom - uh, cx + uw / 2.0, bottom],
+                    uh,
+                    Some(data.accent),
+                    None,
+                );
+            }
+        }
+        WsStyle::Box | WsStyle::Pill => {
+            for (i, &(a, b)) in spans.iter().enumerate() {
+                label(i, a, b, resting(i));
+            }
+            if let (Some((a, b)), Some(i)) = (mark, nearest) {
+                let mark = [
+                    a as f32 + 3.0,
+                    ipad as f32,
+                    b as f32 - 3.0,
+                    (h_px - ipad) as f32,
+                ];
+                let radius = if ws == WsStyle::Pill {
+                    h_px as f32
+                } else {
+                    0.0
+                };
+                cv.shape(mark, radius, Some(data.accent), None);
+                label(i, a.round() as i32, b.round() as i32, data.style.accent_fg);
+            }
+        }
+    }
+}
+
+/// Room a `pills`-shape capsule leaves around a widget's content. None for a
+/// separator or a spacer: they are the space between pills.
+fn pill_pad(shape: BarShape, wgt: BarWidget, ipad: i32) -> i32 {
+    match (shape, wgt) {
+        (_, BarWidget::Separator | BarWidget::Spacer) => 0,
+        (BarShape::Pills, _) => ipad,
+        _ => 0,
+    }
+}
+
+/// What sits under the widgets for the bar's shape: an island per zone
+/// (`islands`) in `surface`, or a capsule per widget (`pills`) in the
+/// widget's own colour (`widget_colors`, red for a low battery) or
+/// `surface`, and the
+/// `border` outline, round a floating bar or each island / pill (a strip
+/// gets a line along its inner edge). Islands and pills sit on the bar
+/// background: a solid rail, not the desktop (plan/decisions.md).
+#[allow(clippy::too_many_arguments)]
+unsafe fn bar_backdrop(
+    cv: &BarCanvas,
+    st: &BarStyle,
+    dpi: u32,
+    zones: [&[BarItem]; 3],
+    zone_pad: i32,
+    ipad: i32,
+) {
+    let bw = dpi_px(st.border_w, dpi).max(1) as f32;
+    let border = (st.border_w > 0).then_some((st.border, bw));
+    let radius = dpi_px(st.radius, dpi) as f32;
+    let inset = backdrop_inset(cv.h);
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let surface = |l: i32, r: i32, fill: Option<u32>| {
+        cv.shape(
+            [l as f32, inset, r as f32, h - inset],
+            radius,
+            Some(fill.unwrap_or(st.surface)),
+            border,
+        )
+    };
+    match st.shape {
+        BarShape::Strip => {
+            if let Some((c, bw)) = border {
+                let edge = if BAR_BOTTOM.load(Ordering::Relaxed) {
+                    [0.0, 0.0, w, bw]
+                } else {
+                    [0.0, h - bw, w, h]
+                };
+                cv.shape(edge, 0.0, Some(c), None);
+            }
+        }
+        BarShape::Floating => {
+            if border.is_some() {
+                cv.shape([0.0, 0.0, w, h], radius, None, border);
+            }
+        }
+        BarShape::Islands => {
+            for zone in zones {
+                if let (Some(a), Some(b)) = (zone.first(), zone.last()) {
+                    surface(a.x - zone_pad, b.x + b.w + zone_pad, None);
+                }
+            }
+        }
+        BarShape::Pills if st.sep == SepStyle::Powerline => {
+            // Joined segments, square: in the left and centre zones a
+            // segment's fill starts where the one before it ends, so the gap
+            // in between (where that one's arrow points) is in the next
+            // one's colour; the right zone mirrors it. The arrows go on
+            // after every fill, each in its own segment's colour, the last
+            // (the first, on the right) pointing into the bar background.
+            let cap = powerline_cap(cv.h) as f32;
+            for (z, zone) in zones.iter().enumerate() {
+                let segs: Vec<&BarItem> = (zone.iter())
+                    .filter(|it| !matches!(it.wgt, BarWidget::Separator | BarWidget::Spacer))
+                    .collect();
+                let edge = |it: &BarItem| (it.x - ipad, it.x + it.w + ipad);
+                let mut arrows: Vec<(f32, f32, u32)> = Vec::with_capacity(segs.len());
+                for (k, it) in segs.iter().enumerate() {
+                    let (l, r) = edge(it);
+                    let fill = it.fill.unwrap_or(st.surface);
+                    let (fl, fr, base, tip) = if z == 2 {
+                        let fr = segs.get(k + 1).map_or(r, |n| edge(n).0);
+                        (l, fr, l as f32, l as f32 - cap)
+                    } else {
+                        let fl = k.checked_sub(1).map_or(l, |p| edge(segs[p]).1);
+                        (fl, r, r as f32, r as f32 + cap)
+                    };
+                    cv.shape(
+                        [fl as f32, inset, fr as f32, h - inset],
+                        0.0,
+                        Some(fill),
+                        None,
+                    );
+                    arrows.push((base, tip, fill));
+                }
+                for (base, tip, fill) in arrows {
+                    cv.poly(&[(base, inset), (tip, h / 2.0), (base, h - inset)], fill);
+                }
+            }
+        }
+        BarShape::Pills => {
+            for it in zones.into_iter().flatten() {
+                if !matches!(it.wgt, BarWidget::Separator | BarWidget::Spacer) {
+                    surface(it.x - ipad, it.x + it.w + ipad, it.fill);
+                }
+            }
+        }
+    }
+}
+
+/// Every mouse target of a laid-out bar, before anything is drawn (the
+/// hover highlight goes under the widgets): the workspace marks, the app
+/// buttons, the volume widget's wheel range, and each widget with a click
+/// action. A widget's range runs to halfway across the gap either side, so
+/// neighbours meet without a dead strip; `hp` is how far its highlight
+/// reaches past its content (or pill). Pure.
+fn bar_hits(
+    zones: [&[BarItem]; 3],
+    data: &BarData,
+    mb: Option<&MonBar>,
+    gap: i32,
+    ipad: i32,
+    hp: i32,
+) -> BarLayout {
+    let st = &data.style;
+    let under = |fill: Option<u32>| match st.shape {
+        BarShape::Pills => fill.unwrap_or(st.surface),
+        BarShape::Islands => st.surface,
+        _ => data.bg,
+    };
+    let mut lay = BarLayout {
+        hover: st.hover,
+        ..Default::default()
+    };
+    for it in zones.into_iter().flatten() {
+        let p = pill_pad(st.shape, it.wgt, ipad);
+        match it.wgt {
+            BarWidget::Workspaces => {
+                lay.pills = mark_spans(it.x, &it.marks);
+                lay.pill_under = under(it.fill);
+            }
+            BarWidget::Apps => {
+                let spans = mark_spans(it.x, &it.marks);
+                for ((a, b), app) in spans.into_iter().zip(mb.map_or(&[][..], |m| &m.apps)) {
+                    lay.apps.push((a, b, app.hwnd));
+                }
+                lay.app_under = under(it.fill);
+            }
+            BarWidget::Separator | BarWidget::Spacer => {}
+            BarWidget::MediaControls => {
+                let bw = it.w / 3;
+                for (k, act) in MEDIA_ACTIONS.iter().enumerate() {
+                    let x0 = it.x + k as i32 * bw;
+                    lay.hits.push(BarHit {
+                        x0,
+                        x1: x0 + bw,
+                        vis: (x0, x0 + bw),
+                        wgt: it.wgt as u8,
+                        sub: k as u8,
+                        acts: [action_index(act), 0, 0],
+                        under: under(it.fill),
+                    });
+                }
+            }
+            wgt => {
+                if wgt == BarWidget::Volume {
+                    lay.vol = (it.x, it.x + it.w);
+                }
+                let acts = st.clicks[wgt as usize];
+                if acts != [0; 3] {
+                    let (l, r) = (it.x - p, it.x + it.w + p);
+                    lay.hits.push(BarHit {
+                        x0: l - gap / 2,
+                        x1: r + gap - gap / 2,
+                        vis: (l - hp, r + hp),
+                        wgt: wgt as u8,
+                        sub: 0,
+                        acts,
+                        under: under(it.fill),
+                    });
+                }
+            }
+        }
+    }
+    lay
+}
+
+/// The hover target under client x `hx`: (its key, the x-range to tint, the
+/// colour under it). The key is the target's hit-range start, unique on one
+/// bar; the mark at `active` is not a target (it is marked already), and
+/// nothing without a click is.
+fn hover_target(lay: &BarLayout, active: usize, hx: i32) -> Option<(i32, (i32, i32), u32)> {
+    if let Some(i) = lay.pills.iter().position(|&(a, b)| hx >= a && hx < b) {
+        let (a, b) = lay.pills[i];
+        return (i != active).then_some((a, (a + 3, b - 3), lay.pill_under));
+    }
+    if let Some(&(a, b, _)) = lay.apps.iter().find(|&&(a, b, _)| hx >= a && hx < b) {
+        return Some((a, (a, b), lay.app_under));
+    }
+    (lay.hits.iter())
+        .find(|h| hx >= h.x0 && hx < h.x1)
+        .map(|h| (h.x0, h.vis, h.under))
+}
+
+/// Per-bar signature of everything the 1 s tick can reveal. Returns true when it
+/// differs from the last tick for this bar (and records the new value), so an
+/// idle desktop repaints roughly once a minute per monitor instead of once a
+/// second. Per bar, not global: each bar has its own timer, and a shared
+/// signature would let whichever fired first starve the others.
+///
+/// Main thread only — every bar timer runs there.
+unsafe fn bar_tick_changed(h: HWND) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    {
+        let data = BAR.lock().unwrap();
+        format_clock_widget(&data, &GetLocalTime()).hash(&mut hasher);
+        format_date(&data.date_format, &GetLocalTime()).hash(&mut hasher);
+    }
+    for stat in [
+        &STAT_CPU,
+        &STAT_MEM,
+        &STAT_BAT,
+        &STAT_NET_D,
+        &STAT_NET_U,
+        &STAT_VOL,
+    ] {
+        stat.load(Ordering::Relaxed).hash(&mut hasher);
+    }
+    for flag in [&STAT_MUTE, &STAT_BAT_AC, &STAT_NET_WIFI] {
+        flag.load(Ordering::Relaxed).hash(&mut hasher);
+    }
+    MEDIA_TEXT.lock().unwrap().hash(&mut hasher);
+    // The newer widgets: a Win+Space switch shows within a second, the
+    // uptime by the minute.
+    if KBD_ON.load(Ordering::Relaxed) {
+        kbd_langid().hash(&mut hasher);
+    }
+    (GetTickCount64() / 60_000).hash(&mut hasher);
+    STAT_DISK_FREE.load(Ordering::Relaxed).hash(&mut hasher);
+    CUSTOM_TEXT.lock().unwrap().hash(&mut hasher);
+    let now = hasher.finish();
+    let mut seen = BAR_TICK_SIG.lock().unwrap();
+    seen.get_or_insert_with(HashMap::new)
+        .insert(h.0 as isize, now)
+        != Some(now)
+}
+
+static BAR_TICK_SIG: Mutex<Option<HashMap<isize, u64>>> = Mutex::new(None);
+
+/// A bar's back buffer: a 32 bpp top-down DIB section kept selected into its
+/// own memory DC, so the anti-aliased shapes write its pixels and GDI draws
+/// text into the same surface. Cached per bar window and remade only when
+/// the client size changes (a DPI change resizes the bar, so it is covered;
+/// pixels have no DPI of their own). It used to be a CreateCompatibleBitmap
+/// per paint, up to 100 a second during a pill slide. Handles as isize, as
+/// BAR_FONTS keeps them, so the map can sit in a static. Main thread only
+/// (every bar paints there); bars are never destroyed, so neither are these.
+#[derive(Clone, Copy)]
+struct BarDib {
+    dc: isize,
+    bmp: isize,
+    old: isize,
+    bits: usize,
+    w: i32,
+    h: i32,
+}
+static BAR_DIBS: Mutex<Option<HashMap<isize, BarDib>>> = Mutex::new(None);
+
+/// Bar `key`'s DIB at `w` x `h`, made (or remade) on a size change. None when
+/// GDI refuses one: paint then draws on the window DC, as it always could.
+unsafe fn bar_dib(key: isize, like: HDC, w: i32, h: i32) -> Option<BarDib> {
+    let cached = BAR_DIBS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&key));
+    let dib = match cached {
+        Some(d) if d.w == w && d.h == h => Some(d),
+        stale => {
+            if let Some(d) = stale {
+                SelectObject(HDC(d.dc as *mut c_void), HGDIOBJ(d.old as *mut c_void));
+                let _ = DeleteObject(HGDIOBJ(d.bmp as *mut c_void));
+                let _ = DeleteDC(HDC(d.dc as *mut c_void));
+            }
+            new_bar_dib(like, w, h)
+        }
+    }?;
+    BAR_DIBS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, dib);
+    Some(dib)
+}
+
+unsafe fn new_bar_dib(like: HDC, w: i32, h: i32) -> Option<BarDib> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down: row 0 is the top, as aa_round_rect indexes
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dc = CreateCompatibleDC(like);
+    if dc.0.is_null() {
+        return None;
+    }
+    let mut bits: *mut c_void = core::ptr::null_mut();
+    let bmp = match CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0) {
+        Ok(b) if !bits.is_null() => b,
+        other => {
+            if let Ok(b) = other {
+                let _ = DeleteObject(HGDIOBJ(b.0));
+            }
+            let _ = DeleteDC(dc);
+            return None;
+        }
+    };
+    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+    Some(BarDib {
+        dc: dc.0 as isize,
+        bmp: bmp.0 as isize,
+        old: old.0 as isize,
+        bits: bits as usize,
+        w,
+        h,
+    })
+}
+
+/// A COLORREF (0x00BBGGRR) as a DIB pixel (0x00RRGGBB).
+fn px_color(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+/// `color` over `dst` at coverage `cov` (0..=1), both 0x00RRGGBB.
+fn blend_px(dst: u32, color: u32, cov: f32) -> u32 {
+    if cov >= 1.0 {
+        return color;
+    }
+    if cov <= 0.0 {
+        return dst;
+    }
+    let a = (cov * 256.0) as u32;
+    let ch = |shift: u32| {
+        let (d, c) = ((dst >> shift) & 0xFF, (color >> shift) & 0xFF);
+        ((d * (256 - a) + c * a + 128) >> 8) << shift
+    };
+    ch(0) | ch(8) | ch(16)
+}
+
+/// Signed distance from (x, y) to the rounded rect `r` ([left, top, right,
+/// bottom]) with corner radius `rad` (already clamped): < 0 inside.
+fn round_rect_sd(x: f32, y: f32, r: [f32; 4], rad: f32) -> f32 {
+    let qx = (x - (r[0] + r[2]) / 2.0).abs() - ((r[2] - r[0]) / 2.0 - rad);
+    let qy = (y - (r[1] + r[3]) / 2.0).abs() - ((r[3] - r[1]) / 2.0 - rad);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+}
+
+/// The pixels of the row centred at `cy` that lie wholly inside `r` with
+/// radius `rad` (coverage exactly 1), as an inclusive range of x; empty
+/// (a > b) when none do. No square root: it is the cross of `r` that the
+/// corners do not cut, so a pixel qualifies when its centre is half a pixel
+/// inside both edges of a band.
+fn solid_span(cy: f32, r: [f32; 4], rad: f32) -> (i32, i32) {
+    let within = |lo: f32, hi: f32| cy >= lo + 0.5 && cy <= hi - 0.5;
+    let (lo, hi) = if within(r[1] + rad, r[3] - rad) {
+        (r[0], r[2])
+    } else if within(r[1], r[3]) {
+        (r[0] + rad, r[2] - rad)
+    } else {
+        return (0, -1);
+    };
+    (lo.ceil() as i32, hi.floor() as i32 - 1)
+}
+
+/// Anti-aliased rounded rect into `px`, a top-down 0x00RRGGBB buffer `w`
+/// wide. `r` is [left, top, right, bottom] in px, fractional allowed; a
+/// radius past half the short side clamps to it (a capsule). `fill` paints
+/// the inside, `border` = (colour, width) an outline that wide along the
+/// inside of the edge (alone, an outline only). Coverage is the signed
+/// distance at each pixel centre over a 1 px ramp, computed only in the
+/// corner and edge rings; the rest of the inside is a plain fill. An
+/// integer rect with radius 0 is an exact fill, which keeps `box` pixel
+/// for pixel what FillRect drew. Pure: clipped to the buffer, never panics.
+fn aa_round_rect(
+    px: &mut [u32],
+    w: i32,
+    r: [f32; 4],
+    radius: f32,
+    fill: Option<u32>,
+    border: Option<(u32, f32)>,
+) {
+    if w <= 0 || !(r[2] > r[0] && r[3] > r[1]) {
+        return;
+    }
+    let h = (px.len() / w as usize) as i32;
+    let rad = radius.clamp(0.0, (r[2] - r[0]).min(r[3] - r[1]) / 2.0);
+    let bw = border.map_or(0.0, |(_, bw)| bw.max(0.0));
+    // The fill's shape: inside the outline. Equal to `r` without one.
+    let inner = [r[0] + bw, r[1] + bw, r[2] - bw, r[3] - bw];
+    let has_inner = inner[2] > inner[0] && inner[3] > inner[1];
+    let irad = (rad - bw).clamp(
+        0.0,
+        ((inner[2] - inner[0]).min(inner[3] - inner[1]) / 2.0).max(0.0),
+    );
+    let x0 = (r[0].floor() as i32).max(0);
+    let x1 = (r[2].ceil() as i32).min(w);
+    let y0 = (r[1].floor() as i32).max(0);
+    let y1 = (r[3].ceil() as i32).min(h);
+    for y in y0..y1 {
+        let cy = y as f32 + 0.5;
+        let row = &mut px[(y * w) as usize..((y + 1) * w) as usize];
+        // The solid middle of the row is a flat fill; only the pixels either
+        // side of it (the edge and corner rings) compute a distance.
+        let (mut sa, mut sb) = if has_inner {
+            solid_span(cy, inner, irad)
+        } else {
+            (0, -1)
+        };
+        (sa, sb) = (sa.max(x0), sb.min(x1 - 1));
+        if sa > sb {
+            (sa, sb) = (x1, x1 - 1);
+            // A row of an outline's top or bottom band (no inner coverage
+            // anywhere in it): its outer solid span is exactly the border
+            // colour (outer 1, inside 0), so flat-fill it. Per-pixel, a
+            // thick border on a wide bar cost two hypot per pixel of every
+            // band row, on the hook thread.
+            let no_inner = !has_inner || cy + 0.5 <= inner[1] || cy - 0.5 >= inner[3];
+            if let (Some((b, _)), true) = (border, bw > 0.0 && no_inner) {
+                let (oa, ob) = solid_span(cy, r, rad);
+                let (oa, ob) = (oa.max(x0), ob.min(x1 - 1));
+                if oa <= ob {
+                    row[oa as usize..=ob as usize].fill(b);
+                    (sa, sb) = (oa, ob);
+                }
+            }
+        } else if let Some(f) = fill {
+            row[sa as usize..=sb as usize].fill(f);
+        }
+        for x in (x0..sa).chain(sb + 1..x1) {
+            let cx = x as f32 + 0.5;
+            let p = &mut row[x as usize];
+            let outer = (0.5 - round_rect_sd(cx, cy, r, rad)).clamp(0.0, 1.0);
+            if outer <= 0.0 {
+                continue;
+            }
+            let inside = if !has_inner {
+                0.0
+            } else if bw > 0.0 {
+                (0.5 - round_rect_sd(cx, cy, inner, irad)).clamp(0.0, 1.0)
+            } else {
+                outer
+            };
+            match (fill, border) {
+                (Some(f), Some((b, _))) if bw > 0.0 => {
+                    *p = blend_px(blend_px(*p, b, outer), f, inside);
+                }
+                (None, Some((b, _))) => *p = blend_px(*p, b, outer - inside),
+                (Some(f), _) => *p = blend_px(*p, f, outer),
+                (None, None) => {}
+            }
+        }
+    }
+}
+
+/// Anti-aliased convex polygon (`pts` in order, either winding) in `color`
+/// into `px`, a top-down 0x00RRGGBB buffer `w` wide: a powerline arrow.
+/// Coverage at each pixel centre is 0.5 plus its distance inside the
+/// nearest edge, clamped to 0..=1, over the polygon's bounding box: exact
+/// along edges, a touch blunt at sharp tips. Pure: clipped, never panics.
+fn aa_convex(px: &mut [u32], w: i32, pts: &[(f32, f32)], color: u32) {
+    let n = pts.len();
+    if w <= 0 || n < 3 {
+        return;
+    }
+    let h = (px.len() / w as usize) as i32;
+    let area: f32 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    if area == 0.0 || area.is_nan() {
+        return;
+    }
+    // Each edge as (a, b, c): a*x + b*y + c is the distance inside it.
+    let s = area.signum();
+    let edges: Vec<(f32, f32, f32)> = (0..n)
+        .filter_map(|i| {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            let len = dx.hypot(dy);
+            (len > 0.0).then(|| {
+                let (a, b) = (-dy * s / len, dx * s / len);
+                (a, b, -(a * p.0 + b * p.1))
+            })
+        })
+        .collect();
+    let lo = |f: fn(&(f32, f32)) -> f32| pts.iter().map(f).fold(f32::MAX, f32::min);
+    let hi = |f: fn(&(f32, f32)) -> f32| pts.iter().map(f).fold(f32::MIN, f32::max);
+    let x0 = lo(|p| p.0).floor().max(0.0) as i32;
+    let x1 = hi(|p| p.0).ceil().min(w as f32) as i32;
+    let y0 = lo(|p| p.1).floor().max(0.0) as i32;
+    let y1 = hi(|p| p.1).ceil().min(h as f32) as i32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = (edges.iter())
+                .map(|&(a, b, c)| a * cx + b * cy + c)
+                .fold(f32::MAX, f32::min);
+            let cov = (0.5 + d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let p = &mut px[(y * w + x) as usize];
+                *p = blend_px(*p, color, cov);
+            }
+        }
+    }
+}
+
+/// `src`, an `sw` x `sh` alpha mask, scaled to `dw` x `dh`: each output
+/// pixel the area-weighted mean of the source it covers (a box filter, so
+/// shrinking keeps the edges smooth; enlarging repeats the nearest). Pure;
+/// a short `src` gives a blank mask.
+fn scale_mask(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh {
+        return out;
+    }
+    let (fx, fy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
+    // How much of source cell `i` the output span [a, b) covers.
+    let part = |i: usize, a: f32, b: f32| (b.min(i as f32 + 1.0) - a.max(i as f32)).max(0.0);
+    for oy in 0..dh {
+        let (y0, y1) = (oy as f32 * fy, (oy + 1) as f32 * fy);
+        for ox in 0..dw {
+            let (x0, x1) = (ox as f32 * fx, (ox + 1) as f32 * fx);
+            let mut sum = 0.0;
+            for y in y0 as usize..(y1.ceil() as usize).min(sh) {
+                for x in x0 as usize..(x1.ceil() as usize).min(sw) {
+                    sum += src[y * sw + x] as f32 * part(x, x0, x1) * part(y, y0, y1);
+                }
+            }
+            out[oy * dw + ox] = (sum / (fx * fy)).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// `color` (0x00RRGGBB) through alpha `mask` (`size` = mw x mh) onto `px`
+/// (`w` wide) at `at`. Pure: clipped to the buffer.
+fn blend_mask(px: &mut [u32], w: i32, at: (i32, i32), mask: &[u8], size: (i32, i32), color: u32) {
+    let ((x, y), (mw, mh)) = (at, size);
+    if w <= 0 || mw <= 0 || mh <= 0 {
+        return;
+    }
+    let h = (px.len() / w as usize) as i32;
+    for (k, &a) in mask.iter().enumerate().take((mw * mh) as usize) {
+        let (dx, dy) = (x + k as i32 % mw, y + k as i32 / mw);
+        if a > 0 && (0..w).contains(&dx) && (0..h).contains(&dy) {
+            let p = &mut px[(dy * w + dx) as usize];
+            *p = blend_px(*p, color, a as f32 / 255.0);
+        }
+    }
+}
+
+/// The Astur bird's alpha (the tray icon PNG, Astur's own mark) as (mask,
+/// width, height), read once: CreateIconFromResourceEx decodes the PNG as
+/// the tray does, GetIconInfo + GetDIBits give its 32 bpp pixels. None
+/// when any step fails (the logo then draws nothing). Scaled per paint by
+/// `scale_mask`, a few hundred additions, rather than trusting the PNG
+/// scaling inside CreateIconFromResourceEx.
+fn logo_alpha() -> Option<&'static (Vec<u8>, usize, usize)> {
+    use windows::Win32::Graphics::Gdi::{GetDIBits, GetObjectW, BITMAP};
+    use windows::Win32::UI::WindowsAndMessaging::GetIconInfo;
+    static LOGO: OnceLock<Option<(Vec<u8>, usize, usize)>> = OnceLock::new();
+    LOGO.get_or_init(|| unsafe {
+        let icon =
+            CreateIconFromResourceEx(TRAY_ICON_PNG, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
+                .ok()?;
+        let mut info = ICONINFO::default();
+        let got = GetIconInfo(icon, &mut info).is_ok();
+        let _ = DestroyIcon(icon);
+        if !got {
+            return None;
+        }
+        let mut bm = BITMAP::default();
+        let ok = !info.hbmColor.is_invalid()
+            && GetObjectW(
+                HGDIOBJ(info.hbmColor.0),
+                core::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut BITMAP as *mut c_void),
+            ) != 0;
+        let (w, h) = (bm.bmWidth.max(0), bm.bmHeight.max(0));
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let screen = GetDC(None);
+        let lines = if ok && w > 0 && h > 0 {
+            GetDIBits(
+                screen,
+                info.hbmColor,
+                0,
+                h as u32,
+                Some(pixels.as_mut_ptr() as *mut c_void),
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        ReleaseDC(None, screen);
+        let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+        if lines == 0 {
+            return None;
+        }
+        // Trimmed to the bird itself: the 32 x 32 icon is mostly clear
+        // above and below its wings, which would shrink it in the bar.
+        let (w, h) = (w as usize, h as usize);
+        let alpha: Vec<u8> = pixels.iter().map(|p| (p >> 24) as u8).collect();
+        let solid = |i: usize| alpha[i] > 16;
+        let xs = (0..w).filter(|&x| (0..h).any(|y| solid(y * w + x)));
+        let ys = (0..h).filter(|&y| (0..w).any(|x| solid(y * w + x)));
+        let (x0, x1) = (xs.clone().min()?, xs.max()? + 1);
+        let (y0, y1) = (ys.clone().min()?, ys.max()? + 1);
+        let trimmed = (y0..y1)
+            .flat_map(|y| alpha[y * w + x0..y * w + x1].iter().copied())
+            .collect();
+        Some((trimmed, x1 - x0, y1 - y0))
+    })
+    .as_ref()
+}
+
+/// The logo's drawn size on a bar `h` px tall: the bird fitted into 1.1 h
+/// by 0.5 h, about a capital's height, and never enlarged past the 32 px
+/// source (a blurred bird looks worse than a small one). (0, 0) without it.
+fn logo_dims(h: i32) -> (i32, i32) {
+    let Some((_, w, lh)) = logo_alpha() else {
+        return (0, 0);
+    };
+    let (w, lh) = (*w as f32, *lh as f32);
+    let s = (h as f32 * 1.1 / w).min(h as f32 * 0.5 / lh).min(1.0);
+    ((w * s).round() as i32, (lh * s).round().max(1.0) as i32)
+}
+
+/// What paint_bar draws into: the bar's cached DIB, whose pixels the
+/// anti-aliased shapes write, or with no DIB the window DC itself, where a
+/// shape falls back to a square GDI fill (the rounding is lost, never the
+/// bar; outlines are skipped).
+struct BarCanvas {
+    hdc: HDC,
+    bits: *mut u32, // null = no DIB
+    w: i32,
+    h: i32,
+}
+
+impl BarCanvas {
+    /// The whole surface in `color` (a COLORREF).
+    unsafe fn clear(&self, color: u32) {
+        self.shape(
+            [0.0, 0.0, self.w as f32, self.h as f32],
+            0.0,
+            Some(color),
+            None,
+        );
+    }
+
+    /// `aa_round_rect` with COLORREF colours (see there).
+    unsafe fn shape(
+        &self,
+        r: [f32; 4],
+        radius: f32,
+        fill: Option<u32>,
+        border: Option<(u32, f32)>,
+    ) {
+        if self.bits.is_null() {
+            if let Some(c) = fill {
+                let rc = RECT {
+                    left: r[0].round() as i32,
+                    top: r[1].round() as i32,
+                    right: r[2].round() as i32,
+                    bottom: r[3].round() as i32,
+                };
+                let brush = CreateSolidBrush(COLORREF(c));
+                FillRect(self.hdc, &rc, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            return;
+        }
+        // GDI batches calls per thread: text it has queued on this DC must
+        // land before these pixels are written (CreateDIBSection remarks).
+        let _ = GdiFlush();
+        // SAFETY: bits is the live DIB of exactly w x h 32-bit pixels (bar_dib
+        // made it at this size for this paint), and nothing else touches it
+        // until the GdiFlush before the next GDI-vs-pixel switch.
+        let px = std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize);
+        aa_round_rect(
+            px,
+            self.w,
+            r,
+            radius,
+            fill.map(px_color),
+            border.map(|(c, bw)| (px_color(c), bw)),
+        );
+    }
+
+    /// `aa_convex` in a COLORREF. Without a DIB it draws nothing: an arrow
+    /// is decoration, and a GDI polygon there would be jagged anyway.
+    unsafe fn poly(&self, pts: &[(f32, f32)], color: u32) {
+        self.with_pixels(|px| aa_convex(px, self.w, pts, px_color(color)));
+    }
+
+    /// `blend_mask` in a COLORREF (the logo); nothing without a DIB.
+    unsafe fn mask(&self, at: (i32, i32), mask: &[u8], size: (i32, i32), color: u32) {
+        self.with_pixels(|px| blend_mask(px, self.w, at, mask, size, px_color(color)));
+    }
+
+    /// Run `f` on the DIB's pixels after a GdiFlush (see `shape`); nothing
+    /// without a DIB.
+    unsafe fn with_pixels(&self, f: impl FnOnce(&mut [u32])) {
+        if self.bits.is_null() {
+            return;
+        }
+        let _ = GdiFlush();
+        // SAFETY: as in `shape`: the live w x h DIB, untouched by GDI until
+        // the next flush.
+        f(std::slice::from_raw_parts_mut(
+            self.bits,
+            (self.w * self.h) as usize,
+        ));
+    }
+}
+
+/// Paint one monitor's bar from the three configurable zones (navbar.conf
+/// `left` / `center` / `right`): the left zone flows left-to-right, the right
+/// zone hugs the right edge (listed order still reads left-to-right), and the
+/// center zone is centred in the remaining gap (the title flexes to fill).
+/// Islands pad each zone and pills each widget (`island_padding`), inside
+/// the same layout. The owning monitor's HMONITOR is in GWLP_USERDATA so each
+/// bar paints its own data; the hit ranges land in BAR_LAYOUTS for the mouse
+/// handlers.
+unsafe fn paint_bar(h: HWND) {
+    // What a paint costs on this thread, the hook thread (debug log only):
+    // the baseline any bar change is measured against.
+    let t0 = probe_now();
+    // Publish this bar's DPI for the whole paint. Every `bar_icon_px()` /
+    // `bar_widget_gap()` call below it reads this, so no call site has to
+    // remember to scale. Safe as a plain static: all bar painting happens on
+    // the main thread, one bar at a time.
+    let dpi = window_dpi(h);
+    BAR_PAINT_DPI.store(dpi, Ordering::Relaxed);
+    // Before the clone below: the previous paint's clone is gone and this one
+    // is not taken yet, the one point where no bar holds an icon handle.
+    bar_icons_sweep();
+    let mut ps = PAINTSTRUCT::default();
+    let win_hdc = BeginPaint(h, &mut ps);
+    let hmon = GetWindowLongPtrW(h, GWLP_USERDATA);
+    let data = BAR.lock().unwrap().clone();
+
+    let mut rc = RECT::default();
+    let _ = GetClientRect(h, &mut rc);
+    let h_px = rc.bottom - rc.top;
+    let w = rc.right - rc.left;
+    // Double buffer: the pill slide repaints at up to 100 Hz (a 10 ms timer);
+    // direct painting flickers.
+    let dib = bar_dib(h.0 as isize, win_hdc, w, h_px);
+    let cv = BarCanvas {
+        hdc: dib.map_or(win_hdc, |d| HDC(d.dc as *mut c_void)),
+        bits: dib.map_or(core::ptr::null_mut(), |d| d.bits as *mut u32),
+        w,
+        h: h_px,
+    };
+    // The pointer's x on this bar (client px), if it is over it.
+    let pointer_x = {
+        let mut cursor = POINT::default();
+        let mut window = RECT::default();
+        (GetCursorPos(&mut cursor).is_ok()
+            && GetWindowRect(h, &mut window).is_ok()
+            && cursor.x >= window.left
+            && cursor.x < window.right
+            && cursor.y >= window.top
+            && cursor.y < window.bottom)
+            .then_some(cursor.x - window.left)
+    }
+    .filter(|_| BAR_HOVER_HWND.load(Ordering::Relaxed) == h.0 as isize);
+    let hovered = match pointer_x {
+        Some(_) => BAR_HOVER_APP.load(Ordering::Relaxed),
+        None => 0,
+    };
+    let lay = render_bar(&cv, &data, hmon, dpi, hovered, pointer_x);
+    if dib.is_some() {
+        let _ = BitBlt(win_hdc, 0, 0, w, h_px, cv.hdc, 0, 0, SRCCOPY);
+    }
+    // Publish this bar's hit ranges for the wndproc mouse handlers.
+    BAR_LAYOUTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(h.0 as isize, lay);
+    let _ = EndPaint(h, &ps);
+    if let Some(t0) = t0 {
+        // slide=1: a pill-slide frame (100 Hz), else a tick, refresh or hover.
+        log_push(
+            LOG_DEBUG,
+            &format!(
+                "bar paint us={} size={w}x{h_px} slide={} dib={}",
+                t0.elapsed().as_micros(),
+                pill_anim_pos(hmon).is_some() as u8,
+                dib.is_some() as u8,
+            ),
+        );
+    }
+}
+
+/// Draw monitor `hmon`'s bar into `cv` (no window needed, so a test can
+/// render one offscreen) and return its hit ranges. `hovered` is the app
+/// button under the pointer (0 = none), for its tooltip; `pointer_x` the
+/// pointer's x on this bar, for the `hover` highlight.
+unsafe fn render_bar(
+    cv: &BarCanvas,
+    data: &BarData,
+    hmon: isize,
+    dpi: u32,
+    hovered: isize,
+    pointer_x: Option<i32>,
+) -> BarLayout {
+    let (hdc, w, h_px) = (cv.hdc, cv.w, cv.h);
+    cv.clear(data.bg);
+
+    let text_font = match bar_font_for(dpi) {
+        0 => GetStockObject(DEFAULT_GUI_FONT),
+        f => HGDIOBJ(f as *mut c_void),
+    };
+    // The icon font only when glyphs draw: the first one checks the face.
+    let icon_font = match data.icon_font {
+        true => match bar_icon_font_for(dpi) {
+            0 => text_font,
+            f => HGDIOBJ(f as *mut c_void),
+        },
+        false => text_font,
+    };
+    let bold_font = match data.style.title_bold {
+        true => match bar_bold_font_for(dpi) {
+            0 => text_font,
+            f => HGDIOBJ(f as *mut c_void),
+        },
+        false => text_font,
+    };
+    let fonts = [text_font, icon_font, bold_font];
+    let old_font = SelectObject(hdc, text_font);
+    SetBkMode(hdc, TRANSPARENT);
+
+    let cell = dpi_px(BAR_CELL.load(Ordering::Relaxed) as i32, dpi);
+    let pad = dpi_px(BAR_PADDING.load(Ordering::Relaxed) as i32, dpi);
+    // Joined powerline segments sit an arrow's length apart.
+    let gap = match powerline_pills(&data.style) {
+        true => powerline_cap(h_px),
+        false => bar_widget_gap(),
+    };
+    let mb = data.mons.iter().find(|m| m.hmon == hmon);
+    let shape = data.style.shape;
+    let ipad = dpi_px(data.style.island_pad, dpi);
+    let zone_pad = if shape == BarShape::Islands { ipad } else { 0 };
+    let item_pad = |wgt: BarWidget| pill_pad(shape, wgt, ipad);
+
+    // ---- right zone: anchored to the right edge; laid out reversed so the
+    // configured order reads left-to-right on screen.
+    let mut right: Vec<BarItem> = Vec::with_capacity(data.right.len());
+    let mut rx = w - pad - zone_pad;
+    for &wgt in data.right.iter().rev() {
+        let mut it = bar_measure(cv, wgt, data, mb, cell, w, fonts);
+        if it.w > 0 {
+            let p = item_pad(wgt);
+            it.x = rx - p - it.w;
+            it.zone = 2;
+            rx = it.x - p - gap;
+            right.push(it);
+        }
+    }
+    right.reverse();
+    let right_start = if right.is_empty() {
+        w - pad
+    } else {
+        rx - zone_pad
+    };
+
+    // ---- left zone: flows left-to-right from the padding, its text capped
+    // where the right zone starts (a long title here ran under it).
+    let mut left: Vec<BarItem> = Vec::with_capacity(data.left.len());
+    let mut x = pad + zone_pad;
+    for &wgt in &data.left {
+        let p = item_pad(wgt);
+        let room = right_start - zone_pad - x - 2 * p;
+        let mut it = bar_measure(cv, wgt, data, mb, cell, room, fonts);
+        if it.w > 0 {
+            it.x = x + p;
+            x += it.w + 2 * p + gap;
+            left.push(it);
+        }
+    }
+    let left_end = if left.is_empty() { pad } else { x + zone_pad };
+
+    // ---- center zone: centred in the remaining gap; the title flexes.
+    let mut center: Vec<BarItem> = Vec::with_capacity(data.center.len());
+    if right_start > left_end && !data.center.is_empty() {
+        let avail = right_start - left_end - 2 * zone_pad;
+        let mut total = 0;
+        for &wgt in &data.center {
+            let p = item_pad(wgt);
+            let mut it = bar_measure(cv, wgt, data, mb, cell, avail - total - 2 * p, fonts);
+            if it.w > 0 {
+                total += it.w + 2 * p + gap;
+                it.zone = 1;
+                center.push(it);
+            }
+        }
+        if total > 0 {
+            total -= gap;
+        }
+        let mut cx = left_end + zone_pad + (avail - total).max(0) / 2;
+        for it in &mut center {
+            let p = item_pad(it.wgt);
+            it.x = cx + p;
+            cx += it.w + 2 * p + gap;
+        }
+    }
+
+    let zones: [&[BarItem]; 3] = [&left, &center, &right];
+    // A highlight reaches a little past its widget, never into the next one
+    // (a pill's is the pill itself).
+    let hp = match shape {
+        BarShape::Pills => 0,
+        _ => dpi_px(6, dpi).min(gap / 2),
+    };
+    let lay = bar_hits(zones, data, mb, gap, ipad, hp);
+    bar_backdrop(cv, &data.style, dpi, zones, zone_pad, ipad);
+    let active = mb.map_or(usize::MAX, |m| m.active);
+    if let Some((_, (l, r), under)) = pointer_x
+        .filter(|_| data.style.hover)
+        .and_then(|x| hover_target(&lay, active, x))
+    {
+        // Under the widget, so its text stays crisp; instant, not faded
+        // (plan/animations.md).
+        let inset = (h_px / 6).clamp(2, 6) as f32;
+        cv.shape(
+            [l as f32, inset, r as f32, h_px as f32 - inset],
+            dpi_px(6, dpi) as f32,
+            Some(blend_px(under, data.fg, 0.12)),
+            None,
+        );
+    }
+    for it in left.iter().chain(&center).chain(&right) {
+        bar_widget_draw(cv, it, data, mb, fonts);
+    }
+
+    if data.show_tooltips && !data.show_app_labels && hovered != 0 {
+        if let Some((_, x1, _)) = lay.apps.iter().find(|(_, _, hwnd)| *hwnd == hovered) {
+            if let Some(app) = mb.and_then(|m| m.apps.iter().find(|app| app.hwnd == hovered)) {
+                let tw = text_width(hdc, &app.label);
+                let left = (*x1 + 4).min((w - tw - 16).max(0));
+                let tip = RECT {
+                    left,
+                    top: 2,
+                    right: (left + tw + 12).min(w),
+                    bottom: h_px - 2,
+                };
+                let brush = CreateSolidBrush(COLORREF(data.accent));
+                let pen = CreatePen(PS_SOLID, 1, COLORREF(data.accent));
+                let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
+                let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+                let _ = RoundRect(hdc, tip.left, tip.top, tip.right, tip.bottom, 8, 8);
+                SelectObject(hdc, old_p);
+                SelectObject(hdc, old_b);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+                // On the accent, so accent_fg (classic: still the bg).
+                SetTextColor(hdc, COLORREF(data.style.accent_fg));
+                let mut text_rect = RECT {
+                    left: tip.left + 6,
+                    right: tip.right - 6,
+                    ..tip
+                };
+                let mut label: Vec<u16> = app.label.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut label,
+                    &mut text_rect,
+                    DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        }
+    }
+    SelectObject(hdc, old_font);
+    lay
+}
+
+thread_local! {
+    /// (bar hwnd, button 0 left / 1 right / 2 middle) of the last press on a
+    /// bar, taken by its release. A release runs its click action only when
+    /// it pairs with a press there, as a button does: the press of a click
+    /// that dismisses the launcher or power menu is eaten by the mouse hook,
+    /// so its release must not run the widget's action too (clicking the
+    /// logo to close the power menu reopened it). Bar thread (main) only.
+    static BAR_PRESS: std::cell::Cell<Option<(isize, u8)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Does this release on bar `h` pair with the last press (same bar, same
+/// button)? Spends the press either way, so one press runs one action.
+fn bar_release_pairs(h: isize, button: u8) -> bool {
+    BAR_PRESS.take() == Some((h, button))
+}
+
+/// Bar WndProc: paints on demand, ticks the clock, and switches that monitor's
+/// workspace when a pill is clicked.
+unsafe extern "system" fn bar_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            paint_bar(h);
+            LRESULT(0)
+        }
+        WM_CLOSE => close_to_marker(),
+        WM_PILL_ANIM => {
+            let hmon = GetWindowLongPtrW(h, GWLP_USERDATA);
+            pill_anim_set(hmon, w.0 as i32, l.0 as i32);
+            // Fast repaint while the highlight slides: 8 ms asked, but SetTimer
+            // clamps to USER_TIMER_MINIMUM (10 ms), so at most 100 Hz.
+            SetTimer(h, PILL_TIMER_ID, 8, None);
+            let _ = InvalidateRect(h, None, BOOL(0));
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == AH_TIMER_ID => {
+            bar_autohide_tick(h);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if w.0 == PILL_TIMER_ID {
+                let hmon = GetWindowLongPtrW(h, GWLP_USERDATA);
+                // Stop the fast timer once the slide finishes (or vanished).
+                if pill_anim_pos(hmon).map(|(_, done)| done).unwrap_or(true) {
+                    let _ = KillTimer(h, PILL_TIMER_ID);
+                    pill_anim_clear(hmon);
+                }
+            } else if w.0 == BAR_TIMER_ID {
+                // A clock with seconds: aim each tick 20 ms past the next
+                // second, so a 1000 ms timer drifting against the clock
+                // never skips or repeats a second. ensure_bars re-arms
+                // 1000 ms when the format loses its seconds.
+                if BAR_SECONDS.load(Ordering::Relaxed) {
+                    let ms = GetLocalTime().wMilliseconds.min(999) as u32;
+                    SetTimer(h, BAR_TIMER_ID, 1000 - ms + 20, None);
+                }
+                // The 1 s tick exists for the clock and the stats. Without a
+                // seconds token, on an idle desktop this used to repaint every
+                // bar every second to draw the identical pixels — and
+                // `paint_bar` deep-clones the whole BarData each time (review
+                // P-04). Skip when nothing it shows has changed.
+                if !bar_tick_changed(h) {
+                    return LRESULT(0);
+                }
+            }
+            let _ = InvalidateRect(h, None, BOOL(0));
+            LRESULT(0)
+        }
+        WM_BAR_REFRESH => {
+            let _ = InvalidateRect(h, None, BOOL(0));
+            LRESULT(0)
+        }
+        WM_BAR_WHEEL => {
+            // Routed from the LL mouse hook (the bar is NOACTIVATE, so the wheel
+            // never reaches it natively). wparam: the signed wheel delta
+            // (WHEEL_DELTA = 120 a notch, > 0 = up); lparam = screen x. Over
+            // the volume widget the wheel adjusts volume; anywhere else it
+            // cycles workspaces (if enabled).
+            let delta = w.0 as isize as i32;
+            let up = delta > 0;
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(h, &mut wr);
+            let cx = l.0 as i32 - wr.left;
+            let lay = BAR_LAYOUTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(h.0 as isize)).cloned())
+                .unwrap_or_default();
+            if lay.vol.1 > lay.vol.0 && cx >= lay.vol.0 && cx < lay.vol.1 {
+                // Queued for the stats worker (no audio COM on this thread);
+                // shown at once, corrected by the worker's real read.
+                let step: isize = if up { 2 } else { -2 };
+                VOL_DELTA.fetch_add(step, Ordering::Relaxed);
+                let cur = STAT_VOL.load(Ordering::Relaxed);
+                if cur >= 0 {
+                    STAT_VOL.store((cur + step).clamp(0, 100), Ordering::Relaxed);
+                }
+                stats_wake();
+                let _ = InvalidateRect(h, None, BOOL(0));
+            } else if BAR_WHEEL_WS.load(Ordering::Relaxed) {
+                let hmon = GetWindowLongPtrW(h, GWLP_USERDATA);
+                // One workspace per full notch, not per event: a high-resolution
+                // wheel or a touchpad sends many small deltas per notch, and
+                // each used to be a whole switch (SWITCH-17).
+                let steps = {
+                    let mut acc = BAR_WHEEL_ACC.lock().unwrap();
+                    let acc = acc
+                        .get_or_insert_with(HashMap::new)
+                        .entry(hmon)
+                        .or_insert(0);
+                    wheel_steps(acc, delta)
+                };
+                if steps != 0 {
+                    // Up = previous workspace.
+                    push_cmd(Cmd::BarCycle(hmon, -steps));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (l.0 as u32 & 0xFFFF) as i16 as i32;
+            // The app button under the pointer (its tooltip) and, with
+            // `hover` on, the highlight's target: a move repaints only when
+            // either changes, never per pixel.
+            let (app, target) = BAR_LAYOUTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(h.0 as isize)))
+                .map(|lay| {
+                    let app = (lay.apps.iter())
+                        .find(|(x0, x1, _)| x >= *x0 && x < *x1)
+                        .map_or(0, |(_, _, hwnd)| *hwnd);
+                    let target = match lay.hover {
+                        true => hover_target(lay, usize::MAX, x).map_or(NO_HOVER, |t| t.0 as i64),
+                        false => NO_HOVER,
+                    };
+                    (app, target)
+                })
+                .unwrap_or((0, NO_HOVER));
+            // Every swap runs: a short-circuit left the app stale for a move.
+            let bar = BAR_HOVER_HWND.swap(h.0 as isize, Ordering::Relaxed) != h.0 as isize;
+            let app = BAR_HOVER_APP.swap(app, Ordering::Relaxed) != app;
+            let target = BAR_HOVER_ID.swap(target, Ordering::Relaxed) != target;
+            if bar || app || target {
+                let _ = InvalidateRect(h, None, BOOL(0));
+            }
+            // Ask for a WM_MOUSELEAVE once per hover. Without one the tooltip and
+            // hover state stayed painted after the pointer left, until the next
+            // repaint for any other reason (with idle tick skipping, up to a
+            // minute). One pointer, so one tracked bar; TME_LEAVE is one-shot and
+            // re-armed by the next move after each leave.
+            if BAR_LEAVE_ARMED.swap(h.0 as isize, Ordering::Relaxed) != h.0 as isize {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let me = h.0 as isize;
+            let _ = BAR_LEAVE_ARMED.compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed);
+            // A press dragged off the bar is released elsewhere (no capture):
+            // forget it, or a later unpaired release here would pair with it.
+            if BAR_PRESS.get().is_some_and(|(b, _)| b == me) {
+                BAR_PRESS.set(None);
+            }
+            // Only if the hover is still ours: the pointer may already be on
+            // another monitor's bar, whose move got here first.
+            if BAR_HOVER_HWND
+                .compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                BAR_HOVER_APP.store(0, Ordering::Relaxed);
+                BAR_HOVER_ID.store(NO_HOVER, Ordering::Relaxed);
+                let _ = InvalidateRect(h, None, BOOL(0));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            // Hit-test against the painted layout: workspace marks switch, app
+            // buttons focus, and a widget whose left click is `mute` (the
+            // volume widget's default) toggles it at once. Every other
+            // action runs on the button's release, below.
+            BAR_PRESS.set(Some((h.0 as isize, 0)));
+            let x = (l.0 as u32 & 0xFFFF) as i16 as i32;
+            let hmon = GetWindowLongPtrW(h, GWLP_USERDATA);
+            let lay = BAR_LAYOUTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(h.0 as isize)).cloned())
+                .unwrap_or_default();
+            let mute = action_index("mute");
+            if let Some(pill) = lay.pills.iter().position(|&(a, b)| x >= a && x < b) {
+                // Map the clicked pill back to its real local workspace via slots
+                // (pills and workspaces diverge when empty pills are hidden).
+                let local = BAR
+                    .lock()
+                    .unwrap()
+                    .mons
+                    .iter()
+                    .find(|m| m.hmon == hmon)
+                    .and_then(|m| m.slots.get(pill).copied());
+                if let Some(local) = local {
+                    push_cmd(Cmd::BarClick(hmon, local));
+                }
+            } else if let Some(&(_, _, hw)) =
+                lay.apps.iter().find(|&&(x0, x1, _)| x >= x0 && x < x1)
+            {
+                push_cmd(Cmd::BarFocus(hw));
+            } else if (lay.hits.iter()).any(|t| x >= t.x0 && x < t.x1 && t.acts[0] == mute) {
+                // Queued like the wheel above.
+                toggle_mute();
+                let _ = InvalidateRect(h, None, BOOL(0));
+            }
+            LRESULT(0)
+        }
+        // Click actions run on release, as the taskbar's do (a flyout
+        // opened on the press could close again on the release; inference).
+        // The manager resolves the action (Cmd::BarAction); returning 0 for
+        // the right button keeps DefWindowProc from raising a context menu.
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            let x = (l.0 as u32 & 0xFFFF) as i16 as i32;
+            let button = match msg {
+                WM_LBUTTONUP => 0,
+                WM_RBUTTONUP => 1,
+                _ => 2,
+            };
+            if !bar_release_pairs(h.0 as isize, button as u8) {
+                return LRESULT(0); // no press here to pair with: see BAR_PRESS
+            }
+            let hit = BAR_LAYOUTS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&(h.0 as isize)))
+                .and_then(|lay| lay.hits.iter().find(|t| x >= t.x0 && x < t.x1).copied());
+            if let Some(t) = hit {
+                let act = t.acts[button];
+                // A left-click mute already ran on the press.
+                if act != 0 && !(button == 0 && act == action_index("mute")) {
+                    push_cmd(Cmd::BarAction {
+                        hmon: GetWindowLongPtrW(h, GWLP_USERDATA),
+                        wgt: t.wgt,
+                        button: button as u8,
+                        sub: t.sub,
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let button = if msg == WM_RBUTTONDOWN { 1 } else { 2 };
+            BAR_PRESS.set(Some((h.0 as isize, button)));
+            LRESULT(0)
+        }
+        // Paint is double-buffered; a background erase would only add flicker.
+        WM_ERASEBKGND => LRESULT(1),
+        // No RefreshMonitors from here (TILE-11). Every bar gets this broadcast,
+        // hidden bars of unplugged monitors too, so each used to queue its own
+        // full refresh, the first ones before the bars were even rebuilt. The
+        // marker gets the same broadcast and queues exactly one, after the
+        // rebuild (WM_REBUILD_BARS).
+        WM_DISPLAYCHANGE => DefWindowProcW(h, msg, w, l),
+        // The scale of the monitor this bar sits on changed (Settings ->
+        // Display -> Scale, or a dock/undock). ensure_bars re-derives the
+        // height/margin/radius from the new DPI, and RefreshMonitors re-reserves
+        // the work area and clears the stale-scale snapshots. The font cache is
+        // keyed by DPI, so the next paint builds the new one by itself.
+        // The scale of the monitor this bar sits on changed. Rebuilding here
+        // would re-enter this handler from inside its own SetWindowPos — see
+        // `request_bar_rebuild`. Ask, repaint, return.
+        WM_DPICHANGED => {
+            request_bar_rebuild(true);
+            let _ = InvalidateRect(h, None, BOOL(0));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+// =========================================================================
+// Tab bars (scrolling layout, plan/scrolling.md "Tabbed columns")
+// =========================================================================
+//
+// One Astur window (class `astur_tabs`) over each tabbed column whose shown
+// tab is on screen. The manager owns the strips, so it builds the bars after
+// every command (tab_bars_publish); the main thread owns the windows, as it
+// owns the status bars, and makes them match (tab_bars_sync). Neither waits
+// on the other: one post, and a diff on each side, so an unchanged snapshot
+// costs no post and an unchanged bar no repaint. Bars are cosmetic: no
+// placement reads them, and a lost update leaves a stale bar, never a
+// misplaced window.
+
+/// One tab of a tab bar.
+#[derive(Clone, Debug, PartialEq)]
+struct TabInfo {
+    hwnd: isize,
+    title: String,
+    exe: String, // icon cache key ("" = unknown: no icon)
+    // BAR_ICON_CACHE's value when the snapshot was built. Only diffed, so the
+    // bar repaints when the icon resolves; paint looks the handle up again
+    // (paint_tab_bar says why).
+    icon: isize,
+}
+
+/// Everything one tab bar paints, built by the manager (tab_bars_build).
+#[derive(Clone, Debug, PartialEq)]
+struct TabBarData {
+    rect: RECT,                   // physical screen rect (layout::StripOut::tab_bars)
+    tabs: Vec<TabInfo>,           // the column's tiles, top to bottom; never empty
+    active: usize,                // the shown tab
+    dpi: u32,                     // its monitor's
+    tab_h: i32,                   // tab_bar_height, logical (the font)
+    icon_px: i32,                 // physical icon box; 0 = no icons (too short a bar)
+    colors: (u32, u32, u32, u32), // bar_colors: bg, fg, accent, inactive
+    accent_fg: u32,               // the shown tab's title, on the accent (bar_roles)
+}
+
+/// The manager's latest tab bars, read by tab_bars_sync.
+static TAB_SNAPSHOT: Mutex<Vec<TabBarData>> = Mutex::new(Vec::new());
+/// A WM_TAB_BARS is posted and not handled yet: a publish meanwhile only
+/// replaces the snapshot, which that sync reads.
+static TAB_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// A tab-bar window and what it shows (None: created, not placed yet).
+struct TabWin {
+    hwnd: isize,
+    data: Option<TabBarData>,
+    // Hidden for a fullscreen shown tab (tab_bars_sync), which the
+    // snapshot does not know about: the main thread tracks fullscreen.
+    hidden: bool,
+}
+/// The live tab bars. Main thread only (sync, paint, clicks, the NAMECHANGE
+/// arm). Never held across a call that can send a tab bar a message (create,
+/// move, destroy, paint): the paint takes it too, and a std Mutex is not
+/// reentrant (see ensure_bars_inner).
+static TAB_WINS: Mutex<Vec<TabWin>> = Mutex::new(Vec::new());
+
+/// The tab bars one scrolling workspace shows (pure): (column, bar rect,
+/// shown tab) per tabbed column whose bar has area, unless its shown tab
+/// parks (the column is off its monitor or would bleed) or the bar itself
+/// would (a staggered neighbour level with the bar only). `out` is the
+/// strip's layout of `cols`, `map` the workspace's PlaceMap.
+fn tab_bar_slots(
+    strip: &Strip,
+    cols: &[Vec<isize>],
+    focused: isize,
+    out: &StripOut,
+    map: &PlaceMap,
+) -> Vec<(usize, RECT, usize)> {
+    let Some(own) = map.own else {
+        return Vec::new();
+    };
+    let mut slots = Vec::new();
+    let mut start = 0; // the column's first tile in out.tiles
+    for (ci, col) in cols.iter().enumerate() {
+        let first = start;
+        start += col.len();
+        let Some(bar) = out.tab_bars.get(ci).copied().flatten() else {
+            continue;
+        };
+        let active = strip.active_tab(col, focused);
+        let Some(&tile) = out.tiles.get(first + active) else {
+            continue;
+        };
+        if bar.right > bar.left
+            && bar.bottom > bar.top
+            && map.vis(col[active], tile) != Vis::Park
+            && classify(bar, own, &map.others) != Vis::Park
+        {
+            slots.push((ci, bar, active));
+        }
+    }
+    slots
+}
+
+/// The tab bars to show now: each on-screen tabbed column of the active
+/// workspace of every scrolling monitor, while tiling. Hidden workspaces,
+/// other layouts and tiling off have none, so their bars go with the next
+/// sync. Window reads (title, exe) only for tabbed columns.
+unsafe fn tab_bars_build(mgr: &Manager) -> Vec<TabBarData> {
+    let mut bars = Vec::new();
+    if !mgr.tiling {
+        return bars;
+    }
+    let r = bar_roles(&mgr.cfg, THEME_LIGHT.load(Ordering::Relaxed));
+    let colors = (r.bg, r.fg, r.accent, r.muted);
+    for (mi, m) in mgr.monitors.iter().enumerate() {
+        // The no-tabs case (nearly always) costs a scan of the column metadata.
+        let Some(ws) = m.workspaces.get(m.active).filter(|ws| {
+            config::is_strip(mgr.active_layout(mi)) && ws.strip.cols.values().any(|c| c.tabbed)
+        }) else {
+            continue;
+        };
+        let tiled = tiled_windows(ws);
+        let cols = ws.strip.columns(&tiled);
+        let dpi = monitor_dpi(m.hmon);
+        // The same physical height workspace_layout leaves room for.
+        let tab_h = dpi_px(mgr.cfg.tab_bar_height, dpi);
+        let (tile, vertical) = mgr.strip_tile(mi, m.active);
+        let out = strip_out(
+            &ws.strip, &tiled, ws.focused, tile, &mgr.cfg, tab_h, vertical,
+        );
+        let map = PlaceMap::new(mgr, mi, m.active);
+        for (ci, rect, active) in tab_bar_slots(&ws.strip, &cols, ws.focused, &out, &map) {
+            // The bar's icon size, so the icons share its cache entries (and
+            // nothing a size change retires stays behind); none if too tall.
+            let icon_px = dpi_px(BAR_ICON_PX_CFG.load(Ordering::Relaxed), dpi);
+            let fits = icon_px + 2 * dpi_px(2, dpi) <= rect.bottom - rect.top;
+            let icon_px = if fits { icon_px } else { 0 };
+            let tabs = cols[ci]
+                .iter()
+                .map(|&h| {
+                    // No exe read when no icon is drawn.
+                    let exe = if icon_px > 0 {
+                        tracked_exe(hwnd_from(h)).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let icon = if exe.is_empty() {
+                        -1
+                    } else {
+                        bar_exe_icon(&exe, icon_px)
+                    };
+                    TabInfo {
+                        hwnd: h,
+                        title: window_title(hwnd_from(h)),
+                        exe,
+                        icon,
+                    }
+                })
+                .collect();
+            bars.push(TabBarData {
+                rect,
+                tabs,
+                active,
+                dpi,
+                tab_h: mgr.cfg.tab_bar_height,
+                icon_px,
+                colors,
+                accent_fg: r.accent_fg,
+            });
+        }
+    }
+    bars
+}
+
+/// Hand the tab bars to the main thread, after every command and at
+/// startup: stored only when they changed, and one WM_TAB_BARS however many
+/// publishes land before the main thread gets to it (it reads the latest).
+unsafe fn tab_bars_publish(mgr: &Manager) {
+    let bars = tab_bars_build(mgr);
+    {
+        let mut snap = TAB_SNAPSHOT.lock().unwrap();
+        if *snap == bars {
+            return;
+        }
+        *snap = bars;
+    }
+    // SeqCst pairs with tab_bars_sync's clear-then-read (see there).
+    if TAB_SYNC_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let marker = MARKER_HWND.load(Ordering::Relaxed);
+    if marker == 0 || PostMessageW(hwnd_from(marker), WM_TAB_BARS, WPARAM(0), LPARAM(0)).is_err() {
+        TAB_SYNC_PENDING.store(false, Ordering::SeqCst);
+        // Cosmetic only: the bars stay one change behind until the next one.
+        log_error!("tab bar update dropped: could not post to the main thread");
+    }
+}
+
+/// What one tab-bar window needs going from `old` to `new` (pure): (move,
+/// repaint). A fresh window needs both; a scroll is a move alone unless the
+/// size changed too (the tabs are laid out on the width).
+fn tab_bar_diff(old: Option<&TabBarData>, new: &TabBarData) -> (bool, bool) {
+    let Some(old) = old else {
+        return (true, true);
+    };
+    let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+    let same_look = TabBarData {
+        rect: new.rect,
+        ..old.clone()
+    } == *new;
+    (
+        old.rect != new.rect,
+        !same_look || size(old.rect) != size(new.rect),
+    )
+}
+
+/// Tab `i`'s x span in a bar `w` px wide holding `n` equal tabs (pure); the
+/// last one ends exactly at `w`.
+fn tab_span(i: usize, n: usize, w: i32) -> (i32, i32) {
+    let n = n.max(1) as i64;
+    let at = |k: usize| (k as i64 * w as i64 / n) as i32;
+    (at(i), at(i + 1))
+}
+
+/// The tab under client x (pure): exactly the span paint drew it in.
+fn tab_at(x: i32, n: usize, w: i32) -> Option<usize> {
+    (0..n).find(|&i| {
+        let (a, b) = tab_span(i, n, w);
+        x >= a && x < b
+    })
+}
+
+/// Where a tab bar goes in the z-order: right above its column's shown tab,
+/// so whatever is stacked over the column (a floating window, a fullscreen
+/// app) stays over its bar too. HWND_TOP when the tab tops the normal band:
+/// the window above it is then topmost, and a window placed among the
+/// topmost ones can become topmost itself. None: it is there already.
+unsafe fn tab_z_after(shown: isize, bar: isize) -> Option<HWND> {
+    match GetWindow(hwnd_from(shown), GW_HWNDPREV) {
+        Ok(a) if a.0 as isize == bar => None,
+        Ok(a)
+            if !a.0.is_null()
+                && GetWindowLongPtrW(a, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0 =>
+        {
+            Some(a)
+        }
+        _ => Some(HWND_TOP),
+    }
+}
+
+/// Which live bar window each new bar keeps (pure): the one whose shown tab
+/// (`shown`, per window; 0 = none) is among the bar's tabs, so a bar stays
+/// with its column through scrolls, tab switches and other bars coming and
+/// going (motion_extras maps a bar window to its column the same way). None =
+/// a fresh window; a window no bar keeps is destroyed. Never repurposed for
+/// another column: its thumbnail in a running motion would show the other
+/// column's tabs where its own column was.
+fn tab_bar_pick(shown: &[isize], new: &[TabBarData]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; shown.len()];
+    new.iter()
+        .map(|d| {
+            let i = (0..shown.len())
+                .find(|&i| !taken[i] && d.tabs.iter().any(|t| t.hwnd == shown[i]))?;
+            taken[i] = true;
+            Some(i)
+        })
+        .collect()
+}
+
+/// Main thread (WM_TAB_BARS): make the tab-bar windows match TAB_SNAPSHOT.
+/// Each bar keeps its window (tab_bar_pick), the rest get fresh ones, and
+/// windows no bar keeps are destroyed, so no bar outlives its column:
+/// untabbed, parked, its workspace hidden, its monitor gone or off scrolling,
+/// tiling off, each simply drops out of the snapshot. (Quit needs nothing:
+/// the windows die with the process.)
+unsafe fn tab_bars_sync() {
+    // Clear, then read: a publish after the read sees the flag clear and
+    // posts again, so the last snapshot is never left unsynced.
+    TAB_SYNC_PENDING.store(false, Ordering::SeqCst);
+    let new = TAB_SNAPSHOT.lock().unwrap().clone();
+    let shown_of = |d: &TabBarData| d.tabs.get(d.active).map_or(0, |t| t.hwnd);
+    // Only this thread changes TAB_WINS, so the pick holds until the swap.
+    let pick = {
+        let wins = TAB_WINS.lock().unwrap();
+        let shown: Vec<isize> = wins
+            .iter()
+            .map(|w| w.data.as_ref().map_or(0, shown_of))
+            .collect();
+        tab_bar_pick(&shown, &new)
+    };
+    let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+    let mut fresh = Vec::new();
+    for _ in pick.iter().filter(|p| p.is_none()) {
+        // Hidden until placed. NOACTIVATE: a click never takes focus from the
+        // app (the click is the TabClick); TOOLWINDOW keeps it off the
+        // taskbar and Alt+Tab. Never topmost (tab_z_after).
+        match CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("astur_tabs"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinst,
+            None,
+        ) {
+            Ok(h) => fresh.push(h.0 as isize),
+            Err(_) => {
+                log_error!("tab bar window could not be created");
+                break;
+            }
+        }
+    }
+    // A shown tab that went fullscreen (or maximized) covers its monitor,
+    // and the bar sits right above it: hide the bar, as the status bar gets
+    // out of a fullscreen app's way. Anything else fullscreen is stacked
+    // above the bar already (tab_z_after). Read before TAB_WINS is taken.
+    let fullscreen: Vec<bool> = new
+        .iter()
+        .map(|d| fullscreen_window_tracked(shown_of(d)))
+        .collect();
+    // The swap itself, under the lock with no Win32 call: what moves,
+    // repaints, hides and goes.
+    let (gone, ops) = {
+        let mut wins = TAB_WINS.lock().unwrap();
+        let mut old: Vec<Option<TabWin>> = wins.drain(..).map(Some).collect();
+        let mut fresh = fresh.into_iter();
+        let mut ops = Vec::new();
+        for ((d, p), fs) in new.into_iter().zip(pick).zip(fullscreen) {
+            let w = match p {
+                Some(i) => old[i].take(),
+                None => fresh.next().map(|hwnd| TabWin {
+                    hwnd,
+                    data: None,
+                    hidden: false,
+                }),
+            };
+            // No window (its creation failed): left out until the next sync.
+            let Some(mut w) = w else {
+                continue;
+            };
+            let (mut moved, mut repaint) = tab_bar_diff(w.data.as_ref(), &d);
+            if w.hidden != fs {
+                // Coming back out of hiding is a full re-place.
+                moved = true;
+                repaint |= !fs;
+                w.hidden = fs;
+            }
+            if moved || repaint {
+                ops.push((w.hwnd, d.rect, shown_of(&d), moved, repaint, fs));
+            }
+            w.data = Some(d);
+            wins.push(w);
+        }
+        let gone: Vec<isize> = old.into_iter().flatten().map(|w| w.hwnd).collect();
+        (gone, ops)
+    };
+    for h in gone {
+        let _ = DestroyWindow(hwnd_from(h));
+    }
+    for (h, r, shown, moved, repaint, hide) in ops {
+        let hb = hwnd_from(h);
+        // For the Alt-drag redirect (drag_root_at), which runs on this thread.
+        SetWindowLongPtrW(hb, GWLP_USERDATA, shown);
+        if hide {
+            let _ = ShowWindow(hb, SW_HIDE);
+            continue;
+        }
+        if moved {
+            let (w, ht) = (r.right - r.left, r.bottom - r.top);
+            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let (after, z) = match tab_z_after(shown, h) {
+                Some(a) => (a, SET_WINDOW_POS_FLAGS(0)),
+                None => (HWND::default(), SWP_NOZORDER),
+            };
+            // A refused insert-after (that window just went away) must not
+            // leave the bar where it was: place it without the z-order.
+            if SetWindowPos(hb, after, r.left, r.top, w, ht, flags | z).is_err() {
+                let _ = SetWindowPos(
+                    hb,
+                    HWND::default(),
+                    r.left,
+                    r.top,
+                    w,
+                    ht,
+                    flags | SWP_NOZORDER,
+                );
+            }
+        }
+        if repaint {
+            let _ = InvalidateRect(hb, None, BOOL(0));
+            // Now, not when the queue drains: a new or reused window would
+            // show stale pixels at its new place for a frame.
+            let _ = UpdateWindow(hb);
+        }
+    }
+}
+
+/// Repaint every tab bar: the fonts were dropped (bar_fonts_clear) and the
+/// snapshot does not know. Main thread.
+unsafe fn tab_bars_repaint() {
+    let wins: Vec<isize> = TAB_WINS.lock().unwrap().iter().map(|w| w.hwnd).collect();
+    for h in wins {
+        let _ = InvalidateRect(hwnd_from(h), None, BOOL(0));
+    }
+}
+
+/// Is `h` a tab of a tab bar on screen? The NAMECHANGE arm's test: a tab's
+/// title refreshes through the bar's BarRefresh. Main thread.
+fn tab_bar_shows(h: isize) -> bool {
+    TAB_WINS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.data.as_ref())
+        .any(|d| d.tabs.iter().any(|t| t.hwnd == h))
+}
+
+/// Paint one tab bar: equal-width tabs, each the app icon and the
+/// ellipsized title, the shown tab filled with the accent colour; buffered
+/// like the bar. The icon is looked up in BAR_ICON_CACHE here rather than
+/// drawn from the snapshot: only this thread frees bar icons
+/// (bar_icons_sweep, between paints), so a handle the cache holds now is
+/// live for this whole paint, whatever snapshot generation built the bar.
+unsafe fn paint_tab_bar(h: HWND) {
+    // Between paints, as paint_bar does; the lookups below run after it.
+    bar_icons_sweep();
+    let data = TAB_WINS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|w| w.hwnd == h.0 as isize)
+        .and_then(|w| w.data.clone());
+    let mut ps = PAINTSTRUCT::default();
+    let win_hdc = BeginPaint(h, &mut ps);
+    if let Some(d) = data {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(h, &mut rc);
+        let bb = backbuf_begin(win_hdc, rc.right, rc.bottom);
+        let hdc = bb.as_ref().map_or(win_hdc, |b| b.dc);
+        let fill = |r: RECT, color: u32| {
+            let brush = CreateSolidBrush(COLORREF(color));
+            FillRect(hdc, &r, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        };
+        let (bg, fg, accent, inactive) = d.colors;
+        fill(rc, bg);
+        let font = tab_font_for(d.dpi, d.tab_h);
+        let old_font = SelectObject(
+            hdc,
+            if font != 0 {
+                HGDIOBJ(font as *mut c_void)
+            } else {
+                GetStockObject(DEFAULT_GUI_FONT)
+            },
+        );
+        SetBkMode(hdc, TRANSPARENT);
+        let pad = dpi_px(6, d.dpi);
+        let n = d.tabs.len();
+        for (i, t) in d.tabs.iter().enumerate() {
+            let (x0, x1) = tab_span(i, n, rc.right);
+            let shown = i == d.active;
+            if shown {
+                fill(
+                    RECT {
+                        left: x0,
+                        top: 0,
+                        right: x1,
+                        bottom: rc.bottom,
+                    },
+                    accent,
+                );
+            } else if i > 0 && i - 1 != d.active {
+                // A hairline between two unshown tabs.
+                fill(
+                    RECT {
+                        left: x0,
+                        top: rc.bottom / 4,
+                        right: x0 + 1,
+                        bottom: rc.bottom - rc.bottom / 4,
+                    },
+                    inactive,
+                );
+            }
+            let mut x = x0 + pad;
+            if d.icon_px > 0 && x + d.icon_px <= x1 - pad {
+                let icon = BAR_ICON_CACHE
+                    .lock()
+                    .unwrap()
+                    .get(&t.exe, d.icon_px, 0)
+                    .unwrap_or(0);
+                let iy = (rc.bottom - d.icon_px) / 2;
+                if icon > 1 {
+                    let _ = DrawIconEx(
+                        hdc,
+                        x,
+                        iy,
+                        HICON(icon as *mut c_void),
+                        d.icon_px,
+                        d.icon_px,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                } else {
+                    draw_builtin_icon(hdc, "command", x, iy, d.icon_px, inactive);
+                }
+                x += d.icon_px + pad / 2;
+            }
+            let mut text = RECT {
+                left: x,
+                top: 0,
+                right: x1 - pad,
+                bottom: rc.bottom,
+            };
+            let mut s: Vec<u16> = t.title.encode_utf16().collect();
+            if text.right > text.left && !s.is_empty() {
+                SetTextColor(hdc, COLORREF(if shown { d.accent_fg } else { fg }));
+                DrawTextW(
+                    hdc,
+                    &mut s,
+                    &mut text,
+                    DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        }
+        SelectObject(hdc, old_font);
+        if let Some(b) = bb {
+            backbuf_end(win_hdc, b);
+        }
+    }
+    let _ = EndPaint(h, &ps);
+}
+
+/// Tab-bar WndProc: paint, and a click focuses that tab (Cmd::TabClick,
+/// anchored on the column's first window, which the manager re-resolves).
+unsafe extern "system" fn tab_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            paint_tab_bar(h);
+            LRESULT(0)
+        }
+        WM_CLOSE => close_to_marker(),
+        // Paint is double-buffered; a background erase would only flicker.
+        WM_ERASEBKGND => LRESULT(1),
+        WM_LBUTTONDOWN => {
+            let x = (l.0 as u32 & 0xFFFF) as i16 as i32;
+            // The window sits exactly on its rect, so its width is the
+            // client width the paint laid the tabs out on.
+            let hit = TAB_WINS
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| t.hwnd == h.0 as isize)
+                .and_then(|t| t.data.as_ref())
+                .and_then(|d| {
+                    let i = tab_at(x, d.tabs.len(), d.rect.right - d.rect.left)?;
+                    Some((d.tabs[0].hwnd, i))
+                });
+            if let Some((anchor, i)) = hit {
+                push_cmd(Cmd::TabClick(anchor, i));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+/// Focus-follows-mouse poll loop. Polls the cursor instead of running in the
+/// low-level mouse hook so it never adds latency to the global input path. Only
+/// active while `focus_follows_mouse` is enabled and no drag/Alt/button is busy.
+fn focus_follow_worker() {
+    let mut last: isize = 0;
+    // Last cursor position we evaluated. Poll fast (~1 frame) for a snappy hover,
+    // but only run the expensive WindowFromPoint + MANAGED lock when the cursor
+    // actually moved — a still cursor costs one GetCursorPos per tick and bails.
+    let mut last_pt = POINT {
+        x: i32::MIN,
+        y: i32::MIN,
+    };
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        if !FOLLOW_MOUSE.load(Ordering::Relaxed) {
+            last = 0;
+            continue;
+        }
+        unsafe {
+            if ANY_DRAG.load(Ordering::Relaxed) || main_held() {
+                continue;
+            }
+            // Don't refocus mid-click (e.g. dragging a selection across windows).
+            if vk_down(VK_LBUTTON) || vk_down(VK_RBUTTON) {
+                continue;
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                continue;
+            }
+            // Inside the post-switch / post-keyboard-focus settle window: don't
+            // fight the programmatic focus. Sync last_pt so that once the guard
+            // expires only a genuine cursor move (not this stale position) fires.
+            if now_ms() < FOLLOW_SETTLE_MS.load(Ordering::Relaxed) {
+                last_pt = pt;
+                continue;
+            }
+            // Cursor hasn't moved since the last tick — nothing to resolve.
+            if pt.x == last_pt.x && pt.y == last_pt.y {
+                continue;
+            }
+            last_pt = pt;
+            let Some(hwnd) = root_window_at(pt) else {
+                continue;
+            };
+            let h = hwnd.0 as isize;
+            if h == last {
+                continue;
+            }
+            last = h;
+            // Only tracked windows; never fight non-managed/shell windows.
+            if !MANAGED.lock().unwrap().contains(&h) {
+                continue;
+            }
+            if GetForegroundWindow().0 as isize == h {
+                continue;
+            }
+            push_cmd(Cmd::FocusMouse(h));
+        }
+    }
+}
+
+/// Is Astur's own bar the one in use (`status_bar`)? Also for rsb once RSB
+/// has failed (`rsb_give_up`).
+fn legacy_bar(cfg: &Config) -> bool {
+    match cfg.bar_choice() {
+        config::StatusBar::Legacy => true,
+        config::StatusBar::Rsb => RSB_FAILED.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+/// `status_bar = rsb`: keep RSB running. Set by every config Astur applies
+/// (`apply_bar_statics`), which also signals `RSB_WAKE` for `rsb_worker`.
+static RSB_WANT: AtomicBool = AtomicBool::new(false);
+/// rsb.exe is missing or crashed 3 times in a minute: Astur's own bar stands
+/// in for it until Astur restarts.
+static RSB_FAILED: AtomicBool = AtomicBool::new(false);
+/// `yasb_port`, the port Astur serves workspaces on: rsb.exe is told it with
+/// `--wm-port`, and a change restarts RSB.
+static RSB_PORT: AtomicU16 = AtomicU16::new(6123);
+/// Auto-reset event: `RSB_WANT` or `RSB_PORT` was set (0 if it could not be made).
+static RSB_WAKE: LazyLock<isize> = LazyLock::new(|| unsafe {
+    use windows::Win32::System::Threading::CreateEventW;
+    CreateEventW(None, false, false, PCWSTR::null()).map_or(0, |h| h.0 as isize)
+});
+
+fn rsb_want(on: bool, port: u16) {
+    use windows::Win32::System::Threading::SetEvent;
+    RSB_PORT.store(port, Ordering::Relaxed);
+    RSB_WANT.store(on && !RSB_FAILED.load(Ordering::Relaxed), Ordering::Relaxed);
+    let _ = unsafe { SetEvent(HANDLE(*RSB_WAKE as _)) };
+}
+
+/// Block until `RSB_WANT` is `want`, or `until` passes.
+unsafe fn rsb_wait(want: bool, until: Option<Instant>) {
+    while RSB_WANT.load(Ordering::Relaxed) != want {
+        let ms = match until {
+            None => u32::MAX, // INFINITE
+            Some(t) => match t.checked_duration_since(Instant::now()) {
+                Some(d) => d.as_millis().max(1) as u32,
+                None => return,
+            },
+        };
+        let _ = WaitForSingleObject(HANDLE(*RSB_WAKE as _), ms);
+    }
+}
+
+/// The running bar, by the hidden window RSB keeps (rsb-win's
+/// `RsbHiddenWindow`): that window, to close it, its process, to wait on,
+/// and the port it looks for Astur on, which RSB puts in that window's title
+/// (none, from an RSB before `--wm-port`: its only port, 6123).
+unsafe fn rsb_find() -> Option<(HWND, HANDLE, u16)> {
+    let hwnd = FindWindowW(w!("RsbHiddenWindow"), PCWSTR::null()).ok()?;
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let process = OpenProcess(access, false, pid).ok()?;
+    let mut title = [0u16; 8];
+    let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+    let port = String::from_utf16_lossy(&title[..n])
+        .parse()
+        .unwrap_or(6123);
+    Some((hwnd, process, port))
+}
+
+/// Start rsb.exe with no window, as the desktop user even when Astur runs as
+/// admin (its widgets are scripts from user-writable files), on the port
+/// Astur serves workspaces on, and give it 10 s to show up.
+unsafe fn rsb_start(exe: &std::path::Path, port: u16) -> Option<(HWND, HANDLE, u16)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let port = port.to_string();
+    if uac_elevated() {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let args = format!("--wm-port {port}");
+        shell_execute_unelevated(&exe.to_string_lossy(), &args, SW_HIDE.0);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+    } else if let Err(e) = std::process::Command::new(exe)
+        .args(["--wm-port", &port])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        log_error!("RSB not started ({}): {e}", exe.display());
+    }
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    while Instant::now() < until {
+        if let Some(found) = rsb_find() {
+            return Some(found);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
+
+/// Tray Quit ends RSB too (D16) when Astur runs it, by the close RSB handles
+/// as its Quit. Not through `rsb_worker`: Astur exits before it would act.
+unsafe fn rsb_close() {
+    if RSB_WANT.swap(false, Ordering::Relaxed) {
+        if let Some((hwnd, process, _)) = rsb_find() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
+/// Astur's bar for the rest of the session, and why.
+unsafe fn rsb_give_up(why: &str) {
+    log_error!("{why}: using Astur's own bar until Astur restarts");
+    RSB_FAILED.store(true, Ordering::Relaxed);
+    // The config Astur runs on, not a new read: a file another program holds
+    // open, or saved unreadable, must not leave the screen with no bar.
+    let cfg = UI_CFG.lock().unwrap().clone();
+    match cfg {
+        Some(cfg) => apply_config_full(cfg),
+        None => reload_config_now(),
+    }
+}
+
+/// Runs RSB (rsb.exe beside Astur) while `status_bar = rsb`, adopting one
+/// already running. Another bar picked: it is closed. Another port: it is
+/// started again on that one. It crashed: started
+/// again after 1 s, then 2 s; a third crash in a minute, or no rsb.exe, gives
+/// Astur's own bar back. It quit by itself (exit 0, its own Quit): left
+/// alone until rsb is picked again.
+fn rsb_worker() {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForMultipleObjects};
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join("rsb.exe")));
+    let mut crashes: Vec<Instant> = Vec::new();
+    unsafe {
+        if *RSB_WAKE == 0 {
+            return rsb_give_up("RSB cannot be watched (no event)");
+        }
+        loop {
+            rsb_wait(true, None);
+            let Some(exe) = exe.as_deref().filter(|e| e.exists()) else {
+                return rsb_give_up("rsb.exe is not in Astur's folder");
+            };
+            // A bar already running is kept if it is on Astur's port, else
+            // replaced (the loop below sees another port at once).
+            let port = RSB_PORT.load(Ordering::Relaxed);
+            let why = match rsb_find().or_else(|| rsb_start(exe, port)) {
+                None => "no bar 10 s after starting it".to_string(),
+                Some((hwnd, process, on)) => {
+                    // Until it exits, or a wake finds another bar picked or
+                    // another port.
+                    let wake = HANDLE(*RSB_WAKE as _);
+                    while RSB_WANT.load(Ordering::Relaxed) && RSB_PORT.load(Ordering::Relaxed) == on
+                    {
+                        if WaitForMultipleObjects(&[process, wake], false, u32::MAX)
+                            == WAIT_OBJECT_0
+                        {
+                            break;
+                        }
+                    }
+                    let running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+                    if running {
+                        // The close RSB handles as its Quit; on another port
+                        // the loop starts it again.
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        if WaitForSingleObject(process, 5000) != WAIT_OBJECT_0 {
+                            log_error!("RSB did not close within 5 s");
+                        }
+                    }
+                    let mut code = 0u32;
+                    let _ = GetExitCodeProcess(process, &mut code);
+                    let _ = CloseHandle(process);
+                    if running || !RSB_WANT.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if code == 0 {
+                        log_info!("RSB quit; it starts again when rsb is picked again");
+                        rsb_wait(false, None);
+                        continue;
+                    }
+                    format!("exit code {code:#x}")
+                }
+            };
+            crashes.retain(|t| t.elapsed() < std::time::Duration::from_secs(60));
+            crashes.push(Instant::now());
+            if crashes.len() >= 3 {
+                return rsb_give_up(&format!("RSB stopped 3 times in a minute ({why})"));
+            }
+            let secs = 1 << (crashes.len() - 1);
+            log_error!("RSB stopped ({why}); starting it again in {secs} s");
+            rsb_wait(
+                false,
+                Some(Instant::now() + std::time::Duration::from_secs(secs)),
+            );
+        }
+    }
+}
+
+/// Is widget `w` in a zone of a bar that is drawn? With the bar off (YASB,
+/// No bar) nothing is: the custom command used to keep running hidden every
+/// interval, its side effects included, with nothing showing its output.
+fn bar_shows(cfg: &Config, w: &str) -> bool {
+    legacy_bar(cfg)
+        && cfg.bar_height > 0
+        && [&cfg.bar_left, &cfg.bar_center, &cfg.bar_right]
+            .iter()
+            .any(|z| z.iter().any(|x| x == w))
+}
+
+/// Push the config values the bar paint path and stats worker read from atomics
+/// (so they need no Config in hand). Call at startup and on every reload.
+fn apply_bar_statics(cfg: &Config) {
+    BAR_HEIGHT.store(
+        if legacy_bar(cfg) {
+            cfg.bar_height as isize
+        } else {
+            0
+        },
+        Ordering::Relaxed,
+    );
+    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb, cfg.yasb_port);
+    BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
+    BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
+    BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
+    BAR_CELL.store(cfg.bar_workspace_width as isize, Ordering::Relaxed);
+    BAR_ICON_PX_CFG.store(cfg.bar_icon_size, Ordering::Relaxed);
+    BAR_WIDGET_GAP_CFG.store(cfg.bar_widget_gap, Ordering::Relaxed);
+    *BAR_FONT_NAME.lock().unwrap() = cfg.bar_font_name.clone();
+    BAR_FONT_WEIGHT.store(cfg.bar_font_weight as isize, Ordering::Relaxed);
+    BAR_FLOATING.store(cfg.effective_bar_shape() == "floating", Ordering::Relaxed);
+    BAR_MARGIN.store(cfg.bar_margin as isize, Ordering::Relaxed);
+    BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
+    BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
+    BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
+    NET_ON.store(cfg.bar_show_net, Ordering::Relaxed);
+    VOL_ON.store(cfg.bar_show_volume, Ordering::Relaxed);
+    MEDIA_ON.store(cfg.media_enabled && cfg.bar_show_media, Ordering::Relaxed);
+    STATS_ON.store(
+        cfg.bar_show_cpu
+            || cfg.bar_show_mem
+            || cfg.bar_show_battery
+            || cfg.bar_show_net
+            || cfg.bar_show_volume
+            || (cfg.media_enabled && cfg.bar_show_media),
+        Ordering::Relaxed,
+    );
+    let listed = |w: &str| bar_shows(cfg, w);
+    DISK_ON.store(listed("disk"), Ordering::Relaxed);
+    KBD_ON.store(listed("keyboard"), Ordering::Relaxed);
+    *DISK_ROOT.lock().unwrap() = cfg.bar_disk_drive.clone();
+    let custom = listed("custom") && !cfg.bar_custom_command.trim().is_empty();
+    // custom_command runs on a timer with no click: run as admin, writing
+    // navbar.conf would be admin code execution for any unelevated program.
+    // It needs stdout, which the unelevated route (Explorer) cannot return.
+    let refused = custom && unsafe { uac_elevated() };
+    if refused {
+        log_info!("custom widget off: Astur runs as administrator and custom_command comes from a file any unelevated program can write");
+    }
+    CUSTOM_ON.store(custom && !refused, Ordering::Relaxed);
+    *CUSTOM_CMD.lock().unwrap() = cfg.bar_custom_command.clone();
+    CUSTOM_EVERY.store(cfg.bar_custom_interval, Ordering::Relaxed);
+    BAR_MON_MASK.store(cfg.bar_monitor_mask(), Ordering::Relaxed);
+    BAR_SECONDS.store(
+        listed("clock") && cfg.bar_show_clock && cfg.bar_clock_format.contains("ss"),
+        Ordering::Relaxed,
+    );
+    *SLOW_WAKE.0.lock().unwrap() = true;
+    SLOW_WAKE.1.notify_one();
+}
+
+/// Startup config load. A file that exists but cannot be read is usually an
+/// editor mid-save holding it open, which clears in milliseconds, so retry
+/// briefly; after that run on the built-in defaults WITHOUT writing anything
+/// (the user's file is still there) and hand the error back to be logged once
+/// the log level is known. `config_watcher(true)` then keeps retrying it.
+fn load_config_for_startup() -> (Config, Option<config::ConfigReadError>) {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        match load_config() {
+            Ok(cfg) => return (cfg, None),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    (config::default_config(), last_err)
+}
+
+/// Quiet time after the last change to a config file before it is read. It
+/// must span the settings GUI's back-to-back writes of both files (each a
+/// truncate then a write): see review B-10 in `config_watcher`.
+const CONFIG_QUIET: std::time::Duration = std::time::Duration::from_millis(120);
+/// With change notifications working, still compare mtimes this often, for a
+/// notification lost to a buffer overflow or never sent by a network share.
+const CONFIG_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(10);
+/// The old fixed poll, kept for when notifications are unavailable and while a
+/// read keeps failing (an editor holding the file mid-save clears in ms).
+const CONFIG_POLL: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Notifier threads -> config watcher: count of matching directory changes.
+static CONFIG_EVENTS: LazyLock<(Mutex<u32>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+/// Cleared when a config directory cannot be watched; the watcher then polls.
+static CONFIG_NOTIFY_OK: AtomicBool = AtomicBool::new(true);
+
+fn config_event_wake() {
+    *CONFIG_EVENTS.0.lock().unwrap() += 1;
+    CONFIG_EVENTS.1.notify_one();
+}
+
+/// Wait up to `timeout` for a config-file change. True = one arrived.
+fn config_event_wait(timeout: std::time::Duration) -> bool {
+    let guard = CONFIG_EVENTS.0.lock().unwrap();
+    let (mut n, _) = CONFIG_EVENTS
+        .1
+        .wait_timeout_while(guard, timeout, |n| *n == 0)
+        .unwrap();
+    std::mem::take(&mut *n) > 0
+}
+
+/// Trailing debounce: every event moves the deadline to event + quiet, so a
+/// burst of writes produces one read, `quiet` after the last of them.
+struct Debounce {
+    quiet: std::time::Duration,
+    due: Option<Instant>,
+}
+
+impl Debounce {
+    fn event(&mut self, now: Instant) {
+        self.due = Some(now + self.quiet);
+    }
+
+    /// How long to wait for the next event: until the deadline, or `idle`
+    /// when nothing is pending.
+    fn wait(&self, now: Instant, idle: std::time::Duration) -> std::time::Duration {
+        self.due
+            .map_or(idle, |due| due.saturating_duration_since(now))
+    }
+}
+
+/// The file names in one `ReadDirectoryChangesW` result: a chain of
+/// FILE_NOTIFY_INFORMATION records (u32 NextEntryOffset, u32 Action, u32
+/// FileNameLength in bytes, then that many bytes of UTF-16). Bounds-checked,
+/// so a short or corrupt buffer yields what parsed rather than a bad read.
+fn notify_file_names(buf: &[u8]) -> Vec<String> {
+    let u32_at = |o: usize| {
+        buf.get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let (Some(next), Some(len)) = (u32_at(at), u32_at(at + 8)) {
+        let start = at + 12;
+        let Some(bytes) = buf.get(start..start + len as usize) else {
+            break;
+        };
+        let wide: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        out.push(String::from_utf16_lossy(&wide));
+        if next == 0 {
+            break;
+        }
+        at += next as usize;
+    }
+    out
+}
+
+/// Block on change notifications for `dir` and wake the config watcher when
+/// one of `names` (lowercase file names) is written, resized, created or
+/// renamed into place. Filtered by name: astur.log, state.conf, rescue.lst and
+/// launcher-mru.conf live in the same directory and change far more often.
+/// Returns if the directory cannot be watched; the watcher then polls.
+fn config_dir_notifier(dir: std::path::PathBuf, names: Vec<String>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call. Share-delete so
+    // holding the handle never stops the user renaming or removing the folder.
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            log_error!(
+                "config watch: cannot open {} ({e}); polling every second",
+                dir.display()
+            );
+            CONFIG_NOTIFY_OK.store(false, Ordering::Relaxed);
+            config_event_wake();
+            return;
+        }
+    };
+    // DWORD-aligned, as ReadDirectoryChangesW requires.
+    let mut buf = vec![0u32; 2048];
+    loop {
+        let mut got = 0u32;
+        // SAFETY: synchronous call (no OVERLAPPED); `buf` is a live, aligned
+        // buffer of exactly the length passed, and `got` outlives the call.
+        let r = unsafe {
+            ReadDirectoryChangesW(
+                handle,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 4) as u32,
+                BOOL(0),
+                FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_FILE_NAME,
+                Some(&mut got),
+                None,
+                None,
+            )
+        };
+        if let Err(e) = r {
+            log_error!(
+                "config watch: {} stopped reporting changes ({e}); polling every second",
+                dir.display()
+            );
+            CONFIG_NOTIFY_OK.store(false, Ordering::Relaxed);
+            config_event_wake();
+            break;
+        }
+        // SAFETY: the kernel wrote `got` bytes (at most the buffer's length)
+        // into `buf`; viewing initialised u32s as bytes is always valid.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr() as *const u8, (got as usize).min(buf.len() * 4))
+        };
+        // 0 bytes = the change list overflowed and the names were dropped:
+        // one of ours may be among them, so let the mtime check decide.
+        if got == 0
+            || notify_file_names(bytes)
+                .iter()
+                .any(|n| names.contains(&n.to_lowercase()))
+        {
+            config_event_wake();
+        }
+    }
+    // SAFETY: opened above and used by nothing else.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// Watch the two config files and apply changes live, so editing + saving a
+/// config takes effect without restarting Astur. `unread` = startup could not
+/// read them and is running on defaults: treat the files as changed so the
+/// first check tries again instead of waiting for the user's next save.
+fn config_watcher(unread: bool) {
+    use std::time::SystemTime;
+    let wm = config_path("ASTUR_CONFIG", "astur.conf");
+    let nav = config_path("ASTUR_NAVBAR", "navbar.conf");
+    let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut last: (Option<SystemTime>, Option<SystemTime>) = if unread {
+        (None, None)
+    } else {
+        (mtime(&wm), mtime(&nav))
+    };
+    // On-disk version whose read last failed, so a file that stays unreadable
+    // (a UTF-16 save) logs once rather than every check.
+    let mut failed: Option<(Option<SystemTime>, Option<SystemTime>)> = None;
+    // One notifier per distinct directory (two when ASTUR_CONFIG/ASTUR_NAVBAR
+    // point elsewhere), each blocked in the kernel until something changes.
+    // This replaced a 1 s mtime poll: a save now applies ~CONFIG_QUIET after
+    // it lands instead of 300-1300 ms later, and idle costs no wakeups.
+    let mut dirs: Vec<(std::path::PathBuf, Vec<String>)> = Vec::new();
+    for path in [&wm, &nav] {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            CONFIG_NOTIFY_OK.store(false, Ordering::Relaxed);
+            continue;
+        };
+        let name = name.to_string_lossy().to_lowercase();
+        match dirs.iter_mut().find(|(d, _)| d == dir) {
+            Some((_, names)) => names.push(name),
+            None => dirs.push((dir.to_path_buf(), vec![name])),
+        }
+    }
+    for (i, (dir, names)) in dirs.into_iter().enumerate() {
+        spawn_named(&format!("config-notify-{i}"), move || {
+            config_dir_notifier(dir, names)
+        });
+    }
+    let mut debounce = Debounce {
+        quiet: CONFIG_QUIET,
+        due: None,
+    };
+    if unread {
+        debounce.event(Instant::now());
+    }
+    loop {
+        let idle = if failed.is_some() || !CONFIG_NOTIFY_OK.load(Ordering::Relaxed) {
+            CONFIG_POLL
+        } else {
+            CONFIG_BACKSTOP
+        };
+        if config_event_wait(debounce.wait(Instant::now(), idle)) {
+            debounce.event(Instant::now());
+            continue;
+        }
+        // Quiet for CONFIG_QUIET since the last change, or the backstop /
+        // poll came round: the mtimes decide whether anything changed.
+        let settled = debounce.due.take().is_some();
+        let seen = (mtime(&wm), mtime(&nav));
+        if seen == last {
+            continue;
+        }
+        if !settled {
+            // Found by the backstop or the poll, not a notification: the
+            // write may still be in progress, so settle first all the same.
+            debounce.event(Instant::now());
+            continue;
+        }
+        // Settled before reading. The settings GUI writes astur.conf and
+        // navbar.conf in a loop; a read landing between the two used to apply
+        // a MISMATCHED pair and then reload a second time — two full retiles,
+        // two snapshot clears, a visible double flash (review B-10). The fixed
+        // 300 ms settle is now the trailing CONFIG_QUIET debounce above, which
+        // restarts on every write to either file and so spans both.
+        let cfg = match load_config() {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                // Keep running on the current config and leave `last` alone, so
+                // the next check (CONFIG_POLL while failing) retries: a sharing
+                // violation mid editor-save clears in milliseconds, and giving
+                // up here would drop the user's save for good.
+                if failed != Some(seen) {
+                    failed = Some(seen);
+                    log_error!("config reload skipped, current settings kept: {e}");
+                }
+                continue;
+            }
+        };
+        last = seen;
+        failed = None;
+        // Diff before apply_theme overwrites UI_CFG (the last applied config),
+        // so only the subsystems a save actually touched are redone: a colour
+        // edit no longer re-enumerates the launcher or rebuilds the bars. The
+        // manager diffs its own groups against mgr.cfg in Cmd::Reload.
+        let groups = UI_CFG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or_else(config::ReloadGroups::full, |old| {
+                config::reload_groups(old, &cfg)
+            });
+        if groups.is_empty() {
+            log_debug!("config file rewritten with identical settings — nothing to reload");
+            continue;
+        }
+        log_info!("config changed on disk — reloading {groups:?}");
+        // Statics the hooks/workers read directly. The theme first: it keeps
+        // this config (UI_CFG), which the RSB worker that the bar statics
+        // wake may apply at once (rsb_give_up).
+        apply_hook_config(&cfg);
+        apply_theme(&cfg);
+        apply_bar_statics(&cfg);
+        let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
+        if launcher != 0 && groups.launcher {
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd_from(launcher),
+                    WM_LAUNCHER,
+                    WPARAM(LA_REFRESH),
+                    LPARAM(0),
+                );
+            }
+        }
+        // Manager applies the rest; the marker (main thread) rebuilds the bars.
+        push_cmd(Cmd::Reload(Box::new(cfg), false));
+        let marker = MARKER_HWND.load(Ordering::Relaxed);
+        if marker != 0 && groups.bar {
+            unsafe {
+                let _ = PostMessageW(hwnd_from(marker), WM_RELOAD, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn manager_loop(cfg: Config) {
+    raise_current_thread(ThreadRole::Manager);
+    let mut mgr = unsafe {
+        let mut monitors = enumerate_monitors();
+        // The main monitor (contains the origin 0,0) owns workspace 1 and gets
+        // initial focus.
+        let primary = primary_index(&monitors);
+        distribute_workspaces(&mut monitors, primary, cfg.workspaces, cfg.per_monitor);
+        if cfg.persist_state {
+            for (monitor, active) in monitors.iter_mut().zip(load_active_state()) {
+                monitor.active = active.min(monitor.workspaces.len().saturating_sub(1));
+            }
+        }
+        reserve_bar(&mut monitors, &cfg);
+        let mut m = Manager {
+            monitors,
+            focused_mon: primary,
+            primary,
+            tiling: cfg.start_tiled,
+            cfg,
+            pending_launch_mon: 0,
+            natural: HashMap::new(),
+        };
+        log_monitors(&m);
+        assign_existing_windows(&mut m);
+        // Into MANAGED before the startup placement, not after it: an app
+        // hiding one of these windows meanwhile queues RemoveHidden only once
+        // the window is managed (see the EVENT_OBJECT_HIDE arm).
+        sync_managed(&m);
+        // Adopted windows are columns of their own; show the focused one.
+        ensure_visible_all(&mut m);
+        // Warm the wallpaper cache now, not on the first animation. Until it
+        // lands (one render, ~60-110 ms) glides place instantly.
+        wp_publish(&m.monitors, &m.cfg, std::time::Duration::ZERO, false);
+        queue_workspace_wallpaper(&m, primary, m.monitors[primary].active);
+        if m.tiling {
+            // Instant, never the glide (ANIM-16): the motion handshake (overlay
+            // up, DwmFlush; bounded by the 250 ms wait) held back the
+            // first placement, the first bar update and the first command.
+            // Owner-visible: monitor 0's startup resize now shows directly
+            // instead of under an overlay, as monitors 1..n (GLIDE_BUSY already
+            // set) always did. Reload and ToggleTiling keep their animation.
+            for mi in 0..m.monitors.len() {
+                place_active_instant(&m, mi);
+            }
+        }
+        style_all(&m);
+        // The sync above ran before the placement parked anything: list the
+        // parked columns now, not at the first command, or a hard kill while
+        // idle leaves them off screen.
+        persist_hidden(&m);
+        m
+    };
+    strip_after_command(&mut mgr);
+    unsafe {
+        update_bar(&mgr);
+        tab_bars_publish(&mgr);
+    }
+    let mut last_drag = None;
+    let mut drag_generation = 0;
+    let mut next_drag = Instant::now();
+    let mut recheck = BorderRecheck::default();
+    loop {
+        let (cmd, depth, burst) = {
+            let mut q = CMDQ.lock().unwrap();
+            let c = loop {
+                if let Some(c) = q.pop_front() {
+                    break c;
+                }
+                if ANY_DRAG.load(Ordering::Relaxed) {
+                    let wait = next_drag.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        // No command to overtake. Drop CMDQ before STATE/Win32.
+                        drop(q);
+                        unsafe { place_drag_frame(&mut last_drag, drag_generation) };
+                        next_drag = Instant::now() + DRAG_FRAME_TIME;
+                        q = CMDQ.lock().unwrap();
+                    } else {
+                        q = CMDCV.wait_timeout(q, wait).unwrap().0;
+                    }
+                } else {
+                    last_drag = None;
+                    next_drag = Instant::now();
+                    match recheck.wait(Instant::now()) {
+                        None => q = CMDCV.wait(q).unwrap(),
+                        Some(w) if !w.is_zero() => q = CMDCV.wait_timeout(q, w).unwrap().0,
+                        Some(_) => {
+                            // A border pass is due and no command to overtake
+                            // it. Drop CMDQ before Win32, as for a drag frame.
+                            drop(q);
+                            unsafe { reassert_borders(&mgr, &recheck.windows) };
+                            recheck.ran();
+                            q = CMDQ.lock().unwrap();
+                        }
+                    }
+                }
+            };
+            if let Cmd::DragStarted(_, generation) = &c {
+                drag_generation = *generation;
+                last_drag = None;
+                next_drag = Instant::now();
+            }
+            // Switches that queued up while this thread was busy (a wheel
+            // flick over the bar, fast key taps, an IPC batch) only matter for
+            // where they end: fold them to that one workspace now, instead of
+            // N full switches each with a capture, an overlay handshake and
+            // two workspaces of cross-process show/hide (SWITCH-17). Model
+            // reads only while CMDQ is held; the switch runs after unlocking.
+            let burst = if matches!(c, Cmd::Switch(_) | Cmd::BarCycle(..)) {
+                let (target, folded) = mgr.fold_switches(&c, &mut q);
+                (folded > 0).then_some((target, folded))
+            } else {
+                None
+            };
+            // Alt+wheel notches the same way, into one scroll of their sum.
+            let mut c = c;
+            let folded = fold_scrolls(&mut c, &mut q, |x, y| mgr.scroll_mon_at(x, y));
+            if folded > 0 {
+                log_debug!("scroll burst: {} commands folded into one", folded + 1);
+            }
+            (c, q.len(), burst)
+        };
+        // Exit handshake (EXITING, MGR_BUSY): busy before the check, so the
+        // exit restore either waits for this command or it is dropped here.
+        MGR_BUSY.store(true, Ordering::SeqCst);
+        if EXITING.load(Ordering::SeqCst) {
+            MGR_BUSY.store(false, Ordering::SeqCst);
+            continue;
+        }
+        // #19.1: what the tail compares against to owe a border pass.
+        let styled_before = STYLED_FOCUS.load(Ordering::Relaxed);
+        let focus_before = mgr.focused();
+        let foreground = matches!(cmd, Cmd::Focused(_));
+        // Per-command probe: time in `process` and in the fixed tail (styles,
+        // bar, index sync), SetWindowPos calls issued and skipped as already in
+        // place, queue depth left behind. Everything here is skipped unless
+        // log_level = debug.
+        let probe = probe_now().map(|t0| {
+            (
+                t0,
+                cmd.name(),
+                SWP_CALLS.load(Ordering::Relaxed),
+                SWP_SKIPPED.load(Ordering::Relaxed),
+            )
+        });
+        unsafe {
+            match burst {
+                Some((target, folded)) => {
+                    log_debug!("switch burst: {} commands -> {target:?}", folded + 1);
+                    if let Some((mi, ws)) = target {
+                        show_workspace(&mut mgr, mi, ws);
+                    }
+                }
+                None => process(&mut mgr, cmd),
+            }
+            // Replay layouts deferred by a drag, including opens/closes on a
+            // different monitor or a release of a floating/unmanaged window.
+            if !ANY_DRAG.load(Ordering::Relaxed)
+                && NATIVE_DRAG.load(Ordering::Relaxed) == 0
+                && RETILE_AFTER_DRAG.swap(false, Ordering::Relaxed)
+            {
+                for mi in 0..mgr.monitors.len() {
+                    retile_monitor_opts(&mgr, mi, true);
+                }
+            }
+        }
+        let t1 = probe.map(|_| Instant::now());
+        strip_after_command(&mut mgr);
+        unsafe {
+            claim_empty_focus(&mgr, focus_before);
+            // The focus moved with no retile (a focus key off scrolling,
+            // FocusMouse, Windows' own pick after a close) while a motion
+            // aimed at the old one runs: re-aim it, so the two windows' dims
+            // crossfade instead of flipping back at the reveal. Not after a
+            // command whose own retile aimed it (GLIDE_GF): a second retile
+            // would re-read frames whose posted moves are still in flight
+            // and post those moves again. Nothing to fade with dimming off.
+            let aimed = GLIDE_GF.load(Ordering::Relaxed);
+            if GLIDE_BUSY.load(Ordering::Acquire)
+                && aimed != 0
+                && global_focus(&mgr) != aimed
+                && styled_alpha(false, mgr.cfg.unfocused_opacity).is_some()
+            {
+                if let Some(mi) = mgr.mon_by_hmon(GLIDE_HMON.load(Ordering::Relaxed)) {
+                    retile_monitor(&mgr, mi);
+                }
+            }
+            apply_styles(&mgr);
+            // #19.1: the windows whose activation this command changed are
+            // owed their border again once the app has had its say. A
+            // foreground change Astur's focus did not follow (the taskbar,
+            // Start, a popup and back) (de)activated the styled window too.
+            let styled = STYLED_FOCUS.load(Ordering::Relaxed);
+            if mgr.cfg.border_enabled && (styled != styled_before || foreground) {
+                recheck.note(Instant::now(), styled_before, styled);
+            }
+            update_bar(&mgr);
+            tab_bars_publish(&mgr);
+        }
+        sync_managed(&mgr);
+        if let (Some((t0, name, swp0, skip0)), Some(t1)) = (probe, t1) {
+            log_debug!(
+                "cmd {name} process={}us tail={}us swp={} swp_skipped={} queued={depth}",
+                (t1 - t0).as_micros(),
+                t1.elapsed().as_micros(),
+                SWP_CALLS.load(Ordering::Relaxed) - swp0,
+                SWP_SKIPPED.load(Ordering::Relaxed) - skip0
+            );
+        }
+        MGR_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Scrolling bookkeeping after every command, in one place so no focus path
+/// can forget it: each workspace's focus becomes its column's last-focused
+/// tile (Strip::note_focus: the tab a tabbed column shows while focus is
+/// elsewhere, and where focus lands coming back), and the mouse hook gets the
+/// current scrolling monitors (layouts, monitors, work areas and tiling all
+/// change only inside commands), and the cold-snapshot worker gets the cold
+/// parked tiles worth a snapshot (cold_request). Hash lookups and a compare
+/// when nothing changed.
+fn strip_after_command(mgr: &mut Manager) {
+    for ws in mgr
+        .monitors
+        .iter_mut()
+        .flat_map(|m| m.workspaces.iter_mut())
+    {
+        let f = ws.focused;
+        ws.strip.note_focus(f);
+    }
+    let rects: Vec<RECT> = mgr
+        .monitors
+        .iter()
+        .enumerate()
+        .filter(|&(mi, _)| mgr.tiling && config::is_strip(mgr.active_layout(mi)))
+        .map(|(_, m)| m.full)
+        .collect();
+    scrollmon_publish(&rects);
+    let mut slivers = Vec::new();
+    // SAFETY: manager thread; visibility reads of tracked windows only.
+    unsafe {
+        for (mi, m) in mgr.monitors.iter().enumerate() {
+            if !mgr.tiling || !config::is_strip(mgr.active_layout(mi)) {
+                continue;
+            }
+            let ((area, outer, peek), v) = mgr.strip_tile(mi, m.active);
+            let p = peek_px(strip_len(area, v), peek, outer, mgr.cfg.inner_gap);
+            let map = PlaceMap::new(mgr, mi, m.active);
+            for (h, raw) in workspace_layout(mgr, mi, m.active) {
+                if map.vis(h, raw) == Vis::Peek {
+                    slivers.extend(peek_slivers(area, outer, p, v, raw).map(|r| (r, h)));
+                }
+            }
+        }
+        cold_request(mgr);
+    }
+    peek_publish(&slivers);
+}
+
+/// Refresh the shutdown registry and the O(1) locate index from current manager
+/// state. One walk feeds both, so the index costs nothing extra.
+fn sync_managed(mgr: &Manager) {
+    yasb::publish(mgr);
+    let mut all = MANAGED.lock().unwrap();
+    all.clear();
+    let mut map: HashMap<isize, (usize, usize)> = HashMap::new();
+    for (mi, m) in mgr.monitors.iter().enumerate() {
+        for (wi, ws) in m.workspaces.iter().enumerate() {
+            for &h in &ws.windows {
+                all.push(h);
+                map.insert(h, (mi, wi));
+            }
+        }
+    }
+    // Untracked and destroyed windows leave the skip-unchanged map here, one
+    // place for every way a window stops being managed.
+    if let Some(sent) = LAST_SENT.lock().unwrap().as_mut() {
+        sent.retain(|h, _| map.contains_key(h));
+    }
+    if let Some(slots) = LAST_SLOT.lock().unwrap().as_mut() {
+        slots.retain(|h, _| map.contains_key(h));
+    }
+    if let Some(warm) = WARM.lock().unwrap().as_mut() {
+        warm.retain(|h| map.contains_key(h));
+    }
+    if let Some(exe) = EXE_CACHE.lock().unwrap().as_mut() {
+        exe.retain(|h, _| map.contains_key(h));
+    }
+    let dead = COLD.lock().unwrap().retain(|h| map.contains_key(&h));
+    *INDEX.lock().unwrap() = Some(map);
+    drop(all);
+    // Snapshots freed after COLD and MANAGED are released: the hook thread
+    // takes MANAGED on every SHOW/HIDE/FOREGROUND.
+    drop(dead);
+    persist_hidden(mgr);
+}
+
+// ---- crash rescue -------------------------------------------------------------
+// Astur hides inactive-workspace windows with SW_HIDE, and parks off-screen
+// scrolling columns outside every monitor. Graceful exits restore both, but a
+// hard kill (taskkill /F, Task Manager End task, a crash that skips the panic
+// hook) cannot — the windows would stay hidden or off screen ("died"). So the
+// manager persists the CURRENTLY HIDDEN and PARKED sets to
+// rescue.lst (Astur's folder) whenever they change, and the next launch un-hides and
+// unparks any verified survivors before adopting windows. A graceful restore
+// deletes the file.
+static LAST_RESCUE_HASH: AtomicU64 = AtomicU64::new(0);
+
+fn rescue_file() -> std::path::PathBuf {
+    config_path("ASTUR_RESCUE", "rescue.lst")
+}
+
+/// Write (or clear) the rescue list. Cheap: hashes the two sets and returns
+/// when nothing changed (the common case — it only writes on workspace
+/// switches, window moves and strip scrolls), and the disk work itself runs on
+/// the rescue writer thread (queue_rescue).
+/// Parked = a window of an ACTIVE workspace whose last placement (LAST_SENT,
+/// which also covers a posted move not landed yet) is on no monitor. Hidden
+/// windows of a scrolling workspace may be parked too; their rescue unparks
+/// them after the show. An active-workspace window we hid (the scratchpad
+/// toggled away) counts as hidden.
+fn persist_hidden(mgr: &Manager) {
+    let mut hidden: Vec<isize> = Vec::new();
+    let mut parked: Vec<isize> = Vec::new();
+    {
+        // One lock for the whole walk (the hook thread takes it too).
+        let ours = HIDDEN_BY_US.lock().unwrap();
+        for m in &mgr.monitors {
+            for (wi, ws) in m.workspaces.iter().enumerate() {
+                for &h in &ws.windows {
+                    if wi != m.active || ours.as_ref().is_some_and(|s| s.contains(&h)) {
+                        hidden.push(h);
+                    } else {
+                        parked.push(h);
+                    }
+                }
+            }
+        }
+    }
+    {
+        let fulls: Vec<RECT> = mgr.monitors.iter().map(|m| m.full).collect();
+        let sent = LAST_SENT.lock().unwrap();
+        parked.retain(|h| {
+            sent.as_ref()
+                .and_then(|s| s.get(h))
+                .is_some_and(|r| !fulls.iter().any(|f| rects_overlap(r, f)))
+        });
+    }
+    let hash = rescue_hash(&hidden, &parked);
+    if LAST_RESCUE_HASH.swap(hash, Ordering::Relaxed) == hash {
+        return;
+    }
+    if hidden.is_empty() && parked.is_empty() {
+        queue_rescue(None);
+        return;
+    }
+    let mut out = String::new();
+    for (is_parked, list) in [(false, &hidden), (true, &parked)] {
+        for &h in list {
+            unsafe {
+                let hw = hwnd_from(h);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hw, Some(&mut pid));
+                let mut cls = [0u16; 64];
+                let n = GetClassNameW(hw, &mut cls) as usize;
+                out.push_str(&rescue_line(
+                    is_parked,
+                    h,
+                    pid,
+                    &String::from_utf16_lossy(&cls[..n]),
+                ));
+            }
+        }
+    }
+    queue_rescue(Some(out));
+}
+
+/// rescue.lst for the writer thread, latest wins: Some(Some(text)) writes the
+/// file, Some(None) removes it. The manager only fills the slot, so a slow
+/// disk (an antivirus scan on close, after every strip scroll) never delays
+/// the next command.
+static RESCUE_REQ: Mutex<Option<Option<String>>> = Mutex::new(None);
+static RESCUE_CV: Condvar = Condvar::new();
+/// Held from taking a job to the end of its disk work, by the writer and by
+/// the exit's removal (lock order RESCUE_IO, then RESCUE_REQ), so a list
+/// queued or in flight before `rescue_remove_now` never lands after it.
+static RESCUE_IO: Mutex<()> = Mutex::new(());
+
+fn queue_rescue(job: Option<String>) {
+    *RESCUE_REQ.lock().unwrap() = Some(job);
+    RESCUE_CV.notify_one();
+}
+
+fn rescue_worker() {
+    loop {
+        {
+            let mut slot = RESCUE_REQ.lock().unwrap();
+            while slot.is_none() {
+                slot = RESCUE_CV.wait(slot).unwrap();
+            }
+        }
+        let _io = RESCUE_IO.lock().unwrap();
+        // None: the exit's removal took the job in between.
+        let Some(job) = RESCUE_REQ.lock().unwrap().take() else {
+            continue;
+        };
+        let path = rescue_file();
+        match job {
+            Some(text) => {
+                if let Some(p) = path.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::write(&path, text);
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// The graceful exit's removal: drops a queued list and waits out a write in
+/// flight, then deletes the file.
+fn rescue_remove_now() {
+    let _io = RESCUE_IO.lock().unwrap();
+    RESCUE_REQ.lock().unwrap().take();
+    let _ = std::fs::remove_file(rescue_file());
+}
+
+/// Change detector for persist_hidden. The parked half is mixed in apart
+/// from the hidden half, so a window moving from one list to the other (a
+/// workspace switch away from a parked window) still rewrites the file.
+fn rescue_hash(hidden: &[isize], parked: &[isize]) -> u64 {
+    let mix = |a: u64, h: isize| a.rotate_left(9) ^ (h as u64).wrapping_mul(0x0100_0000_01B3);
+    let seed = 0x9E37_79B9_7F4A_7C15 ^ hidden.len() as u64;
+    let hash = hidden.iter().fold(seed, |a, &h| mix(a, h));
+    let hash = hash.rotate_left(17) ^ (parked.len() as u64).wrapping_mul(0xA24B_AED4_963E_E407);
+    parked.iter().fold(hash, |a, &h| mix(a, h))
+}
+
+/// One rescue.lst line: `hwnd pid class`, the class last since it may hold
+/// spaces. A parked window's line starts with `P `; a hidden one's has no tag,
+/// so a list written before parking existed still reads as hidden.
+fn rescue_line(parked: bool, h: isize, pid: u32, class: &str) -> String {
+    format!("{}{h} {pid} {class}\n", if parked { "P " } else { "" })
+}
+
+/// rescue_line read back: (parked, hwnd, pid, class).
+fn parse_rescue_line(line: &str) -> Option<(bool, isize, u32, &str)> {
+    let (parked, rest) = match line.strip_prefix("P ") {
+        Some(rest) => (true, rest),
+        None => (false, line),
+    };
+    let mut it = rest.splitn(3, ' ');
+    let h = it.next()?.parse().ok()?;
+    let pid = it.next()?.parse().ok()?;
+    Some((parked, h, pid, it.next()?))
+}
+
+/// Un-hide and unpark windows a previous Astur instance hid or parked and
+/// then failed to restore. Each entry is verified (same hwnd AND pid AND
+/// class) so a recycled HWND can never make us show or move a window some
+/// other app deliberately hid or placed. Runs once at startup, before window
+/// adoption — rescued windows are adopted onto the active workspace of their
+/// monitor once their posted show lands: by the startup scan, or by their
+/// SHOW event.
+unsafe fn rescue_orphans() {
+    let path = rescue_file();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut n = 0u32;
+    for line in text.lines() {
+        let Some((parked, h, pid, cls)) = parse_rescue_line(line) else {
+            continue;
+        };
+        let hw = hwnd_from(h);
+        if !IsWindow(hw).as_bool() {
+            continue;
+        }
+        let mut p = 0u32;
+        GetWindowThreadProcessId(hw, Some(&mut p));
+        let mut c = [0u16; 64];
+        let cn = GetClassNameW(hw, &mut c) as usize;
+        if p == pid && String::from_utf16_lossy(&c[..cn]) == cls {
+            // A hidden entry that is visible again was shown by its own app
+            // since, maybe still at its park spot: no show, but the unpark.
+            let shown = !parked && !IsWindowVisible(hw).as_bool();
+            // Posted, not waited for: an exit the watchdog cut short leaves
+            // this list, so the app may still be hung, and ShowWindow would
+            // hang this start the same way (#19).
+            if shown {
+                let _ = ShowWindowAsync(hw, SW_SHOWNA);
+            }
+            // A hidden window of a scrolling workspace may be parked as well.
+            // unpark_window moves only a window that lies on no monitor; one
+            // we show is a reveal (posted, never SW_HIDE, either order).
+            if unpark_window(h, None, shown) || shown {
+                n += 1;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    if n > 0 {
+        log_info!("rescued {n} window(s) hidden or parked by a previous session");
+    }
+}
+
+/// Whether the manager tracks `h`. Synced after every command batch, and
+/// updated at once when a window is adopted (Cmd::Add) or untracked
+/// (untrack_window), so the HIDE filter never misses a just-adopted window.
+fn is_managed(h: isize) -> bool {
+    MANAGED.lock().unwrap().contains(&h)
+}
+
+/// Untracked windows SHOWn in the last UNCLOAK_RETRY_MS, a slot each (#16a).
+/// One shown cloaked is refused at SHOW and FOREGROUND, and may uncloak only
+/// after the foreground has moved on: a UWP app's cold start (Calculator,
+/// seen in a user's log) uncloaks its frame seconds later, often after a
+/// click elsewhere, and the foreground-only retry missed it. A
+/// virtual-desktop switch fires no SHOW, so it still cannot adopt that
+/// desktop's windows in bulk. Main thread only (win_event_proc).
+static UNCLOAK_RETRY: Mutex<[(isize, u64); 32]> = Mutex::new([(0, 0); 32]);
+const UNCLOAK_RETRY_MS: u64 = 30_000;
+
+/// Remember `h` until `deadline` (now_ms) in a fixed set of slots: its own
+/// slot if it has one, else the one that expires first. Allocation-free.
+fn uncloak_retry_mark(slots: &mut [(isize, u64)], h: isize, deadline: u64) {
+    let i = slots
+        .iter()
+        .position(|s| s.0 == h)
+        .or_else(|| (0..slots.len()).min_by_key(|&i| slots[i].1));
+    if let Some(s) = i.and_then(|i| slots.get_mut(i)) {
+        *s = (h, deadline);
+    }
+}
+
+/// Was `h` shown recently enough at `now` for its uncloak to ask for an
+/// Add? Not cleared on use: a frame may uncloak more than once while it
+/// starts, and a tracked window never gets this far (`!is_managed`).
+fn uncloak_retry_live(slots: &[(isize, u64)], h: isize, now: u64) -> bool {
+    slots.iter().any(|s| s.0 == h && s.1 > now)
+}
+
+/// Should a show/foreground event queue `Cmd::Add`? SUPPRESS is one global
+/// flag the manager thread holds across a whole retile, while these events
+/// arrive on the main thread. Gating every window on it dropped any window an
+/// app opened mid-retile, for good (4 windows shown together: 1 tiled, 3 never
+/// managed; measured with the hidden-desktop bench). Only a window we already
+/// track can be the echo of our own show, so only those are skipped.
+fn show_needs_add(suppressed: bool, tracked: bool) -> bool {
+    !(suppressed && tracked)
+}
+
+/// A Cmd::BarRefresh is queued and not yet consumed (BAR-10). Set by the
+/// NAMECHANGE arm of win_event_proc and by the icon worker when a bar icon
+/// resolves (BAR-13); cleared by the manager before it reads any title (top
+/// of update_bar, and the BarRefresh arm).
+static BAR_REFRESH_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// The window whose title each monitor's bar shows (slot = monitor index; 0 =
+/// none), published by update_bar and read by the NAMECHANGE arm (BAR-9).
+static BAR_TITLE_HWND: [AtomicIsize; MAX_BARS] = [const { AtomicIsize::new(0) }; MAX_BARS];
+
+/// Does a rename of `h` need a bar refresh? When a bar shows its title: any
+/// monitor's displayed window, not only the foreground one. The foreground-
+/// only filter left a secondary monitor's title stale until some unrelated
+/// command ran; indefinitely at idle. The foreground check stays as the
+/// fallback, and is the only one for monitors past MAX_BARS. Relaxed loads:
+/// a stale slot costs at most one extra refresh, and the next update_bar
+/// republishes.
+fn namechange_forward(h: isize, fg: impl FnOnce() -> isize, slots: &[AtomicIsize]) -> bool {
+    h != 0 && (slots.iter().any(|s| s.load(Ordering::Relaxed) == h) || h == fg())
+}
+
+/// May a title change queue a Cmd::BarRefresh? At most one is pending: the
+/// manager clears the flag before it reads titles, so a rename landing after
+/// the clear queues exactly one more and none is lost. Gates ONLY BarRefresh;
+/// Add, Remove, Focused and Reload must never sit behind it, or a title storm
+/// would swallow a window. AcqRel on both sides: "clear, then read the title"
+/// is a store-then-load that Relaxed does not order.
+fn bar_refresh_gate(queued: &AtomicBool) -> bool {
+    !queued.swap(true, Ordering::AcqRel)
+}
+
+/// Manager side of `bar_refresh_gate`: the pending refresh is being consumed.
+fn bar_refresh_clear(queued: &AtomicBool) {
+    queued.swap(false, Ordering::AcqRel);
+}
+
+/// The monitor a minimize or restore of a window re-tiles (TILE-3): its own,
+/// and only while the window is tiled on that monitor's visible workspace.
+/// Layouts are per monitor, so no other monitor depends on it, and an untracked
+/// or floating window changes no layout at all. `loc` is locate(h); `active`
+/// and `floating` read the manager for that monitor / workspace. Deliberately
+/// no IsIconic test: the event can arrive before the state settles, and the
+/// layout reads IsIconic itself.
+fn retile_for_target(
+    loc: Option<(usize, usize)>,
+    active: impl Fn(usize) -> usize,
+    floating: impl Fn(usize, usize) -> bool,
+) -> Option<usize> {
+    let (mi, wi) = loc?;
+    (wi == active(mi) && !floating(mi, wi)).then_some(mi)
+}
+
+/// The WinEvent ranges Astur listens to, one SetWinEventHook each (EVENTS-1).
+/// Exact on purpose. SHOW (0x8002) sits inside DESTROY..HIDE, and a second,
+/// SHOW-only hook used to deliver every show twice: two Cmd::Add, two manager
+/// ticks. Never widen a range over CREATE (0x8000) or REORDER (0x8004): both
+/// fire constantly and nothing here handles them.
+const WINEVENT_RANGES: [(u32, u32, &str); 7] = [
+    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, "destroy..hide"),
+    // F11/borderless fullscreen and maximize/restore change top-level
+    // geometry; title changes keep the bar's title widget current. The
+    // callback filters both noisy events before doing any work.
+    (
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_NAMECHANGE,
+        "locationchange..namechange",
+    ),
+    (
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        "foreground",
+    ),
+    (
+        EVENT_SYSTEM_MINIMIZESTART,
+        EVENT_SYSTEM_MINIMIZEEND,
+        "minimize",
+    ),
+    // Defer tiling during native move/resize, then re-integrate on release.
+    (
+        EVENT_SYSTEM_MOVESIZESTART,
+        EVENT_SYSTEM_MOVESIZEEND,
+        "movesize",
+    ),
+    // A window shown while DWM-cloaked is refused at SHOW and FOREGROUND;
+    // its uncloak asks again (#16). Exact: CLOAKED (0x8017) and
+    // LIVEREGIONCHANGED (0x8019, frequent) sit either side.
+    (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, "uncloaked"),
+    // Secure desktop and back: forgets a main-key hold whose release the
+    // hooks cannot see (main_reset). Exact: rare, nothing near it is wanted.
+    (
+        windows::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_DESKTOPSWITCH,
+        windows::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_DESKTOPSWITCH,
+        "desktopswitch",
+    ),
+];
+
+/// Bit i set = WINEVENT_RANGES[i] failed to register. Nonzero means Astur is
+/// partly blind to window lifecycle; shown in the counters line.
+static WINEVENT_HOOKS_FAILED: AtomicU32 = AtomicU32::new(0);
+
+/// Does a queued Cmd::Focused(h) still describe the foreground? `fg_root` is
+/// GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) at processing time.
+fn focused_follow_allowed(fg_root: isize, h: isize) -> bool {
+    h != 0 && fg_root == h
+}
+
+/// WinEvent callback: translate OS window lifecycle/focus events into manager
+/// commands. Runs on the main thread's message loop.
+unsafe extern "system" fn win_event_proc(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Counted before the filter: the raw LOCATIONCHANGE rate (cursor moves
+    // included) is the cost of having that hook installed at all.
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        ev_count(EVC_LOCATION);
+        if id_object == OBJID_CURSOR.0 {
+            ev_count(EVC_LOCATION_CURSOR);
+        }
+    }
+    // Before the filter: this event need not carry a window. A desktop switch
+    // either way (secure desktop: UAC, Ctrl+Alt+Del, lock screen) ends any
+    // main-key hold the hook saw start; its release lands out of its sight.
+    // ponytail: no polling backstop; if this event is ever found not to
+    // arrive, add a MAIN_DOWN && input_desktop_foreign check to hook_watchdog.
+    if event == windows::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_DESKTOPSWITCH {
+        main_reset("desktop switch");
+        return;
+    }
+    if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
+        return;
+    }
+    match event {
+        EVENT_OBJECT_SHOW => ev_count(EVC_SHOW),
+        EVENT_OBJECT_HIDE => ev_count(EVC_HIDE),
+        EVENT_OBJECT_DESTROY => ev_count(EVC_DESTROY),
+        EVENT_SYSTEM_FOREGROUND => ev_count(EVC_FOREGROUND),
+        EVENT_OBJECT_NAMECHANGE => ev_count(EVC_NAMECHANGE),
+        EVENT_OBJECT_UNCLOAKED => ev_count(EVC_UNCLOAKED),
+        _ => {}
+    }
+    let h = hwnd.0 as isize;
+    if matches!(
+        event,
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART
+    ) {
+        // Some apps disappear without MOVESIZEEND. Do not defer layouts forever.
+        let _ = NATIVE_DRAG.compare_exchange(h, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    // SHOW prefilter (EVENTS-1): a child, tool or no-activate window can never
+    // be adopted (app_surface_reject refuses the same bits), and every menu,
+    // tooltip and child control fires SHOW. GetWindowLongW reads the window
+    // without sending it a message, so this is safe on a hung app. Residual,
+    // accepted: a window that clears those bits right after its SHOW is
+    // adopted on its next FOREGROUND instead.
+    let show_junk = event == EVENT_OBJECT_SHOW
+        && show_rejected_by_style(
+            GetWindowLongW(hwnd, GWL_STYLE) as u32,
+            GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+        );
+    // #16: a window can SHOW and take the foreground while still DWM-cloaked
+    // (rio), so both refused it. Its uncloak redoes FOREGROUND's Add and
+    // fullscreen probe, for the foreground window, or (Add only) one SHOWn in
+    // the last UNCLOAK_RETRY_MS: a virtual-desktop switch uncloaks every
+    // window on the new desktop, and none of those just showed.
+    let fg_uncloak = event == EVENT_OBJECT_UNCLOAKED && GetForegroundWindow() == hwnd;
+    let tracked_fullscreen = fullscreen_window_tracked(h);
+    let fullscreen_changed = match event {
+        // Skips the fullscreen probe, but not the stale-entry removal it would
+        // have done (such a window is never fullscreen): a recycled HWND must
+        // not pin a monitor's bar in fullscreen mode.
+        EVENT_OBJECT_SHOW if show_junk => tracked_fullscreen && remove_fullscreen_window(h),
+        // Window is definitely leaving visible fullscreen state. Remove directly:
+        // EVENT callbacks may run before IsIconic/IsWindowVisible settles.
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART
+            if tracked_fullscreen =>
+        {
+            remove_fullscreen_window(h)
+        }
+        // A window being dragged (Alt-drag or a title-bar drag) is mid-move,
+        // not entering fullscreen, and it is usually the foreground one, so
+        // every drag frame paid the full probe below (~10 calls and a class
+        // String). MOVESIZEEND re-probes the native case; an Alt-drag's
+        // release lands after ANY_DRAG clears, so its LOCATIONCHANGE probes.
+        // A tracked fullscreen window still probes: dragging one (an Alt-drag
+        // un-maximizes it) is how it leaves fullscreen.
+        EVENT_OBJECT_LOCATIONCHANGE
+            if !tracked_fullscreen
+                && (ANY_DRAG.load(Ordering::Relaxed)
+                    || NATIVE_DRAG.load(Ordering::Relaxed) == h) =>
+        {
+            false
+        }
+        // F11/maximize geometry changes arrive here. Ignore background resize
+        // noise unless window is foreground or already tracked fullscreen.
+        EVENT_OBJECT_LOCATIONCHANGE if GetForegroundWindow() == hwnd || tracked_fullscreen => {
+            refresh_fullscreen_window(hwnd)
+        }
+        EVENT_OBJECT_SHOW
+        | EVENT_SYSTEM_FOREGROUND
+        | EVENT_SYSTEM_MINIMIZEEND
+        | EVENT_SYSTEM_MOVESIZEEND => refresh_fullscreen_window(hwnd),
+        // FOREGROUND's probe saw it cloaked and found (or removed) nothing: a
+        // desktop switch back to a maximized window, or an app that starts
+        // cloaked fullscreen. Redo it now that it can be seen.
+        EVENT_OBJECT_UNCLOAKED if fg_uncloak => refresh_fullscreen_window(hwnd),
+        _ => false,
+    };
+    if fullscreen_changed {
+        request_bar_mode_refresh();
+    }
+    match event {
+        EVENT_OBJECT_SHOW => {
+            // Someone made it visible — whoever hid it, the marker is stale now
+            // (and a later app-driven hide must untrack it again).
+            // Unconditional and first, before the prefilter below.
+            unmark_hidden_by_us(h);
+            if show_junk {
+                ev_count(EVC_SHOW_STYLE);
+            } else {
+                let managed = is_managed(h);
+                if show_needs_add(SUPPRESS.load(Ordering::Relaxed), managed) {
+                    push_cmd(Cmd::Add(h, event));
+                }
+                if !managed {
+                    uncloak_retry_mark(
+                        &mut UNCLOAK_RETRY.lock().unwrap()[..],
+                        h,
+                        now_ms() + UNCLOAK_RETRY_MS,
+                    );
+                }
+            }
+        }
+        EVENT_OBJECT_NAMECHANGE => {
+            // The bar's title widget used to freeze between manager commands:
+            // `update_bar` ran only after a Cmd, and the bar's own 1 s repaint
+            // draws from the cached snapshot (review B-08). Switching a browser
+            // tab or opening another file left a stale title on screen, which
+            // reads as "the bar is frozen".
+            // Only displayed windows' titles are shown (see namechange_forward),
+            // so filter here and keep everything else off the queue. No bar,
+            // nothing to refresh, unless the window is a tab of a tab bar
+            // (any tab, shown or parked): those titles come from the same
+            // per-command tick (tab_bars_publish), bar or no bar.
+            if (BAR_HEIGHT.load(Ordering::Relaxed) > 0
+                && namechange_forward(
+                    hwnd.0 as isize,
+                    || GetForegroundWindow().0 as isize,
+                    &BAR_TITLE_HWND,
+                ))
+                || tab_bar_shows(hwnd.0 as isize)
+            {
+                if bar_refresh_gate(&BAR_REFRESH_QUEUED) {
+                    push_cmd(Cmd::BarRefresh);
+                } else {
+                    ev_count(EVC_BAR_REFRESH_FOLDED);
+                }
+            }
+        }
+        EVENT_SYSTEM_FOREGROUND => {
+            // Foreground events refire for the same window; collapse repeats so
+            // the manager doesn't re-run locate + styling for no change.
+            // UIPI hides input to a window above our integrity level from our
+            // hooks, so the release ending this main-key hold, or a hotkey's
+            // own key-up, would never be seen. A hotkey key too, not just the
+            // main key: under a passed-through main key (win, alt, ctrl+win)
+            // MAIN_DOWN is never set, and a chord that hands the foreground to
+            // a visible unmanaged elevated window (the last window closed or
+            // moved away, an empty workspace) left its PRESSED slot stuck, so
+            // the next press ran nothing and skipped the mask (Start opened).
+            // Before the repeat filter: a return to the same elevated window
+            // after one of Astur's own (whose events are skipped) is no repeat
+            // for this purpose. Process reads only while a key is held; the
+            // PRESSED scan is 256 relaxed loads per foreground change.
+            if (MAIN_DOWN.load(Ordering::Relaxed) || hotkey_held()) && integrity_above_own(hwnd) {
+                main_reset("elevated foreground");
+            }
+            if LAST_FG.swap(h, Ordering::Relaxed) == h {
+                return;
+            }
+            LAST_FG_MS.store(now_ms(), Ordering::Relaxed);
+            push_cmd(Cmd::Focused(h));
+            if show_needs_add(SUPPRESS.load(Ordering::Relaxed), is_managed(h)) {
+                push_cmd(Cmd::Add(h, event));
+            }
+        }
+        EVENT_OBJECT_UNCLOAKED => {
+            // See fg_uncloak and UNCLOAK_RETRY. Untracked only: following a
+            // tracked window is FOREGROUND's job. Never unmark_hidden_by_us:
+            // cloaking leaves WS_VISIBLE alone, so this says nothing about
+            // who hid it.
+            if !is_managed(h)
+                && (fg_uncloak
+                    || uncloak_retry_live(&UNCLOAK_RETRY.lock().unwrap()[..], h, now_ms()))
+            {
+                push_cmd(Cmd::Add(h, event));
+            }
+        }
+        EVENT_OBJECT_HIDE => {
+            // Untrack only hides the APP performed (close-to-tray etc.). Hides
+            // Astur performed for a workspace switch are marked in HIDDEN_BY_US;
+            // SUPPRESS alone misses the tail of the batch (async delivery), and
+            // untracking those orphaned live windows on hidden workspaces.
+            // Managed windows only: every menu, tooltip and popup in the
+            // session fires HIDE, and each used to wake the manager for a
+            // RemoveHidden no-op plus the bar update and index sync behind it.
+            // Safe because a window enters MANAGED the moment it is adopted
+            // (Cmd::Add, startup), not at the next sync.
+            if !SUPPRESS.load(Ordering::Relaxed) && is_managed(h) && !was_hidden_by_us(h) {
+                push_cmd(Cmd::RemoveHidden(h));
+            }
+        }
+        EVENT_OBJECT_DESTROY => {
+            // A destroyed window is gone for real — always untrack (a Remove for
+            // an untracked hwnd is a no-op, so this is safe even mid-switch).
+            unmark_hidden_by_us(h);
+            push_cmd(Cmd::Remove(h));
+        }
+        EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {
+            // Only h's own monitor can change (TILE-3). This used to re-place
+            // every window on every monitor for any minimize anywhere, which
+            // also un-maximized and re-snapped windows elsewhere as a side
+            // effect; nothing relied on that.
+            push_cmd(Cmd::RetileFor(h));
+        }
+        // User finished a native (non-Alt) move/resize. Re-integrate the window
+        // into the tiling: master keeps its new width as the ratio, everything
+        // else snaps back so windows never overlap.
+        EVENT_SYSTEM_MOVESIZESTART => {
+            NATIVE_DRAG.store(h, Ordering::Relaxed);
+            native_drag_start(h);
+            cancel_glide();
+        }
+        EVENT_SYSTEM_MOVESIZEEND => {
+            NATIVE_DRAG.store(0, Ordering::Relaxed);
+            // No preview rect here — the window is already where the user put it;
+            // the manager reads the live rect (None).
+            push_cmd(Cmd::DragResized(hwnd.0 as isize, None));
+        }
+        _ => {}
+    }
+}
+
+// =========================================================================
+// App launcher (Alt+Space): omarchy/rofi-style centered picker.
+//
+// Driven entirely through the LL keyboard hook, so it never needs foreground
+// focus (no foreground-lock dance): the hook posts intents to the launcher
+// window, whose wndproc owns all state and repaints. v1 source is Start Menu
+// .lnk/.url shortcuts; file search (Windows Search index) is planned — see
+// plan/launcher.md.
+// =========================================================================
+
+// Custom message: wParam = action (LA_*), lParam = char (for LA_CHAR).
+const WM_LAUNCHER: u32 = WM_USER + 10;
+const LA_OPEN: usize = 0;
+const LA_CHAR: usize = 1;
+const LA_BACK: usize = 2;
+const LA_UP: usize = 3;
+const LA_DOWN: usize = 4;
+const LA_ACTIVATE: usize = 5;
+const LA_CLOSE: usize = 6;
+const LA_TAB: usize = 7; // toggle the wide column view (modified / size / path)
+const LA_ACTIVATE_ALT: usize = 8; // Shift+Enter: open a file's containing folder
+const LA_SCROLL: usize = 9; // mouse wheel: lParam = +1 (up) / -1 (down)
+const LA_KEY: usize = 10; // raw key: lParam = vk | scan<<16 | shift<<32 | caps<<33
+const LA_REFRESH: usize = 11; // F5: rebuild installed/custom app list
+const LA_OPEN_SWITCHER: usize = 12; // Alt+Tab replacement: window-only mode
+const LA_CLIP_WATCH: usize = 13; // config applied: clip_watch_sync
+
+// Theme (COLORREF is 0x00BBGGRR). Forte blue #366382 accent on a dark surface;
+// minimal chrome (thin frame, subtle divider) for a clean omarchy/rofi look.
+const LAUNCHER_BG: u32 = 0x0016_1616;
+const LAUNCHER_FG: u32 = 0x00E6_E6E6;
+const LAUNCHER_DIM: u32 = 0x0089_8989;
+const LAUNCHER_SELBG: u32 = 0x0082_6333; // #366382
+const LAUNCHER_SELFG: u32 = 0x00FF_FFFF;
+const LAUNCHER_FRAME: u32 = 0x0033_2A26; // subtle blue-tinted 1px frame
+const LAUNCHER_DIVIDER: u32 = 0x0029_2929; // muted divider under the query row
+const DEFAULT_LAUNCHER_W: i32 = 660;
+const DEFAULT_LAUNCHER_WIDE_W: i32 = 1060; // Tab column view (clamped to the work area)
+const DEFAULT_LAUNCHER_H: i32 = 452;
+const LAUNCHER_COLHDR: i32 = 22; // wide-mode column-header row height
+const COL_DATE_W: i32 = 150; // "Modified" column
+const COL_SIZE_W: i32 = 90; // "Size" column (right-aligned)
+const DEFAULT_LAUNCHER_ROW_H: i32 = 40;
+const DEFAULT_LAUNCHER_PAD: i32 = 16;
+const LAUNCHER_HEADER: i32 = 54; // query row height
+const DEFAULT_LAUNCHER_ICON_PX: i32 = 32; // per-row app icon box (Start-Menu-ish size)
+const DEFAULT_LAUNCHER_SEL_RADIUS: i32 = 12; // rounded selection pill
+
+// Hot-reloaded popup geometry. Hook-visible enable flags stay atomic; richer
+// config is read only by popup/menu threads through UI_CFG.
+static UI_CFG: Mutex<Option<Config>> = Mutex::new(None);
+static LAUNCHER_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Woken when the config changes so the (disabled) IPC worker can re-check
+/// `ipc_enabled` immediately instead of polling for it. The 30 s timeout is a
+/// backstop, not the mechanism.
+static IPC_WAKE: LazyLock<(Mutex<()>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(()), Condvar::new()));
+
+/// Set while a popup is repositioning itself, so a `WM_DPICHANGED` raised BY
+/// that reposition does not recurse into it. The launcher and the system menu
+/// are never open at the same time, so one flag covers both.
+static POPUP_PLACING: AtomicBool = AtomicBool::new(false);
+
+/// Window that had the foreground when the picker opened — the paste target.
+static LAUNCHER_PREV_FG: AtomicIsize = AtomicIsize::new(0);
+static SYSMENU_ENABLED: AtomicBool = AtomicBool::new(true);
+static ALT_TAB_REPLACE: AtomicBool = AtomicBool::new(false);
+static ALT_SWITCHER_MODE: AtomicBool = AtomicBool::new(false);
+static LA_W_CFG: AtomicI32 = AtomicI32::new(DEFAULT_LAUNCHER_W);
+static LA_WIDE_W_CFG: AtomicI32 = AtomicI32::new(DEFAULT_LAUNCHER_WIDE_W);
+static LA_H_CFG: AtomicI32 = AtomicI32::new(DEFAULT_LAUNCHER_H);
+static LA_ROW_H_CFG: AtomicI32 = AtomicI32::new(DEFAULT_LAUNCHER_ROW_H);
+static LA_PAD_CFG: AtomicI32 = AtomicI32::new(DEFAULT_LAUNCHER_PAD);
+static LA_ICON_CFG: AtomicI32 = AtomicI32::new(DEFAULT_LAUNCHER_ICON_PX);
+static LA_SEL_RADIUS_CFG: AtomicI32 = AtomicI32::new(DEFAULT_LAUNCHER_SEL_RADIUS);
+static SM_W_CFG: AtomicI32 = AtomicI32::new(380);
+static POPUP_OPACITY_CFG: AtomicI32 = AtomicI32::new(100);
+static POPUP_RADIUS_CFG: AtomicI32 = AtomicI32::new(16);
+static POPUP_BORDER_CFG: AtomicI32 = AtomicI32::new(1);
+static POPUP_FONT_DIRTY: AtomicBool = AtomicBool::new(true);
+
+// Every popup metric is a LOGICAL (100%) pixel in the config and comes back
+// here as a PHYSICAL pixel for the monitor the popup is on. `UI_DPI` is set by
+// launcher_place / sysmenu_layout before anything is measured or drawn, so no
+// call site has to remember to scale. Both popups are single windows that live
+// on one monitor at a time, which is what makes one global sound.
+#[inline]
+fn la_w() -> i32 {
+    dpi_px(LA_W_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn la_wide_w() -> i32 {
+    dpi_px(LA_WIDE_W_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn la_h() -> i32 {
+    dpi_px(LA_H_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn la_row_h() -> i32 {
+    dpi_px(LA_ROW_H_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn la_pad() -> i32 {
+    dpi_px(LA_PAD_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn la_icon_px() -> i32 {
+    dpi_px(LA_ICON_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn la_sel_radius() -> i32 {
+    dpi_px(LA_SEL_RADIUS_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn popup_radius() -> i32 {
+    dpi_px(POPUP_RADIUS_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+#[inline]
+fn popup_border() -> i32 {
+    dpi_px(POPUP_BORDER_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+/// Query-row height (logical 54).
+#[inline]
+fn la_header() -> i32 {
+    dpi_px(LAUNCHER_HEADER, ui_dpi())
+}
+/// Wide-mode column-header row height (logical 22).
+#[inline]
+fn la_colhdr() -> i32 {
+    dpi_px(LAUNCHER_COLHDR, ui_dpi())
+}
+#[inline]
+fn col_date_w() -> i32 {
+    dpi_px(COL_DATE_W, ui_dpi())
+}
+#[inline]
+fn col_size_w() -> i32 {
+    dpi_px(COL_SIZE_W, ui_dpi())
+}
+
+/// Adopt the DPI of the monitor a popup is about to appear on. Must run before
+/// any la_* metric is read for that appearance; the popup font is rebuilt when
+/// the scale actually changes.
+unsafe fn set_ui_dpi(dpi: u32) {
+    if UI_DPI.swap(dpi, Ordering::Relaxed) != dpi {
+        POPUP_FONT_DIRTY.store(true, Ordering::Release);
+    }
+}
+
+unsafe fn shape_popup(hwnd: HWND, width: i32, height: i32) {
+    let radius = popup_radius().max(1);
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+    let _ = SetWindowRgn(hwnd, region, BOOL(1));
+}
+
+// ---- popup theme (dark / light / auto) -------------------------------------
+// The popups (launcher + system menu) read their palette at paint time, so a
+// theme change in astur.conf hot-reloads without touching the windows.
+#[derive(Clone, Copy)]
+struct Pal {
+    bg: u32,
+    fg: u32,
+    dim: u32,
+    selbg: u32,
+    selfg: u32,
+    frame: u32,
+    divider: u32,
+}
+const PAL_DARK: Pal = Pal {
+    bg: LAUNCHER_BG,
+    fg: LAUNCHER_FG,
+    dim: LAUNCHER_DIM,
+    selbg: LAUNCHER_SELBG,
+    selfg: LAUNCHER_SELFG,
+    frame: LAUNCHER_FRAME,
+    divider: LAUNCHER_DIVIDER,
+};
+const PAL_LIGHT: Pal = Pal {
+    bg: 0x00F7_F4F2,       // #F2F4F7 — soft cool grey-white surface
+    fg: 0x001A_1614,       // #14161A near-black text (strong contrast)
+    dim: 0x0068_615C,      // #5C6168 readable muted grey
+    selbg: LAUNCHER_SELBG, // same Forte-blue accent both themes
+    selfg: 0x00FF_FFFF,
+    frame: 0x00D4_CCC6,   // #C6CCD4 cool border
+    divider: 0x00E6_E1DD, // #DDE1E6
+};
+static THEME_LIGHT: AtomicBool = AtomicBool::new(false);
+fn pal() -> Pal {
+    let base = if THEME_LIGHT.load(Ordering::Relaxed) {
+        PAL_LIGHT
+    } else {
+        PAL_DARK
+    };
+    let cfg = UI_CFG.lock().unwrap();
+    let Some(cfg) = cfg.as_ref() else { return base };
+    Pal {
+        bg: cfg.popup_bg.unwrap_or(base.bg),
+        fg: cfg.popup_fg.unwrap_or(base.fg),
+        dim: cfg.popup_muted.unwrap_or(base.dim),
+        selbg: cfg.popup_accent.unwrap_or(base.selbg),
+        selfg: cfg.popup_accent_fg.unwrap_or(base.selfg),
+        frame: cfg.popup_border.unwrap_or(base.frame),
+        divider: cfg.popup_border.unwrap_or(base.divider),
+    }
+}
+
+/// Windows "apps use light theme" flag (Settings > Personalisation > Colours).
+fn windows_apps_light() -> bool {
+    unsafe {
+        let sub: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let val: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut data: u32 = 0;
+        let mut cb: u32 = core::mem::size_of::<u32>() as u32;
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut c_void),
+            Some(&mut cb),
+        )
+        .is_ok()
+            && data == 1
+    }
+}
+
+/// Resolve `theme = dark|light|auto` into THEME_LIGHT (startup + hot-reload).
+fn apply_theme(cfg: &Config) {
+    let light = match cfg.theme.as_str() {
+        "light" => true,
+        "auto" => windows_apps_light(),
+        _ => false,
+    };
+    THEME_LIGHT.store(light, Ordering::Relaxed);
+    if cfg.bar_palette == "system" {
+        SYS_ACCENT.store(read_sys_accent(), Ordering::Relaxed);
+    }
+    ACRYLIC_ON.store(cfg.acrylic, Ordering::Relaxed);
+    LAUNCHER_ENABLED.store(cfg.launcher_enabled, Ordering::Relaxed);
+    SYSMENU_ENABLED.store(cfg.system_menu_enabled, Ordering::Relaxed);
+    ALT_TAB_REPLACE.store(cfg.alt_tab_replacement, Ordering::Relaxed);
+    LA_W_CFG.store(cfg.launcher_width, Ordering::Relaxed);
+    LA_WIDE_W_CFG.store(cfg.launcher_wide_width, Ordering::Relaxed);
+    LA_H_CFG.store(cfg.launcher_height, Ordering::Relaxed);
+    LA_ROW_H_CFG.store(cfg.launcher_row_height, Ordering::Relaxed);
+    LA_PAD_CFG.store(cfg.launcher_padding, Ordering::Relaxed);
+    LA_ICON_CFG.store(cfg.launcher_icon_size, Ordering::Relaxed);
+    LA_SEL_RADIUS_CFG.store(cfg.launcher_selection_radius, Ordering::Relaxed);
+    SM_W_CFG.store(cfg.system_menu_width, Ordering::Relaxed);
+    POPUP_OPACITY_CFG.store(cfg.popup_opacity, Ordering::Relaxed);
+    POPUP_RADIUS_CFG.store(cfg.popup_radius, Ordering::Relaxed);
+    POPUP_BORDER_CFG.store(cfg.popup_border_width, Ordering::Relaxed);
+    let font_changed = UI_CFG.lock().unwrap().as_ref().is_none_or(|old| {
+        old.popup_font_name != cfg.popup_font_name
+            || old.popup_font_size != cfg.popup_font_size
+            || old.popup_font_weight != cfg.popup_font_weight
+    });
+    *UI_CFG.lock().unwrap() = Some(cfg.clone());
+    // clipboard_history may have flipped; the launcher thread owns the
+    // listener. 0 at startup: launcher_thread syncs once its window exists.
+    let la = LAUNCHER_HWND.load(Ordering::Relaxed);
+    if la != 0 {
+        let _ =
+            unsafe { PostMessageW(hwnd_from(la), WM_LAUNCHER, WPARAM(LA_CLIP_WATCH), LPARAM(0)) };
+    }
+    if font_changed {
+        POPUP_FONT_DIRTY.store(true, Ordering::Release);
+    }
+    // Let a sleeping IPC worker notice ipc_enabled without waiting out its
+    // backstop timeout.
+    IPC_WAKE.1.notify_all();
+}
+
+// ---- acrylic backdrop (experimental) ---------------------------------------
+// Undocumented user32!SetWindowCompositionAttribute with ACCENT_ENABLE_
+// ACRYLICBLURBEHIND. The popup also gets whole-window alpha (layered) so the
+// blur reads through the GDI-painted surface. Config-gated, default off.
+static ACRYLIC_ON: AtomicBool = AtomicBool::new(false);
+#[repr(C)]
+struct AccentPolicy {
+    state: u32,
+    flags: u32,
+    gradient: u32, // AABBGGRR tint
+    anim: u32,
+}
+#[repr(C)]
+struct CompAttrData {
+    attr: u32,
+    pdata: *mut c_void,
+    cb: u32,
+}
+
+/// Apply (or remove) the acrylic accent + layered alpha on a popup window.
+/// Safe to call on every show — cheap, idempotent.
+unsafe fn apply_acrylic(h: HWND, on: bool) {
+    type SetWca = unsafe extern "system" fn(HWND, *mut CompAttrData) -> i32;
+    let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+        return;
+    };
+    let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else {
+        return;
+    };
+    let f: SetWca = core::mem::transmute(f);
+    let dark = !THEME_LIGHT.load(Ordering::Relaxed);
+    let mut ap = AccentPolicy {
+        state: if on { 4 } else { 0 }, // 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND
+        flags: 2,
+        gradient: if dark { 0x99_10_10_10 } else { 0xCC_F2_EE_EC }, // AABBGGRR tint
+        anim: 0,
+    };
+    let mut d = CompAttrData {
+        attr: 19, // WCA_ACCENT_POLICY
+        pdata: &mut ap as *mut _ as *mut c_void,
+        cb: core::mem::size_of::<AccentPolicy>() as u32,
+    };
+    let _ = f(h, &mut d);
+    // Slightly transparent window so the blur shows through the opaque GDI fill —
+    // DARK theme only. In light mode the fade washes the light surface into
+    // whatever light window sits underneath (text became unreadable), so the
+    // popup stays fully opaque there and the accent is effectively cosmetic.
+    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    let configured = (POPUP_OPACITY_CFG.load(Ordering::Relaxed).clamp(20, 100) * 255 / 100) as u8;
+    let alpha = if on && dark {
+        configured.min(236)
+    } else {
+        configured
+    };
+    if on {
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
+    } else if ex & WS_EX_LAYERED.0 as isize != 0 {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+    }
+}
+
+// ---- GDI back buffer --------------------------------------------------------
+// The owner-drawn popups and tab bars render into a memory DC and blit once
+// (the status bar keeps its own DIB: BarDib). Painting straight to the window DC flashes: the bg fill wipes
+// the previous frame on screen before the content lands (the launcher icons
+// visibly blinked on every wheel scroll).
+struct BackBuf {
+    dc: HDC,
+    bmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    old: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+unsafe fn backbuf_begin(win: HDC, w: i32, h: i32) -> Option<BackBuf> {
+    let dc = CreateCompatibleDC(win);
+    if dc.0.is_null() {
+        return None;
+    }
+    let bmp = CreateCompatibleBitmap(win, w.max(1), h.max(1));
+    if bmp.0.is_null() {
+        let _ = DeleteDC(dc);
+        return None;
+    }
+    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+    Some(BackBuf { dc, bmp, old, w, h })
+}
+
+unsafe fn backbuf_end(win: HDC, b: BackBuf) {
+    let _ = BitBlt(win, 0, 0, b.w, b.h, b.dc, 0, 0, SRCCOPY);
+    SelectObject(b.dc, b.old);
+    let _ = DeleteObject(HGDIOBJ(b.bmp.0));
+    let _ = DeleteDC(b.dc);
+}
+
+// ---- clipboard --------------------------------------------------------------
+
+/// Put UTF-16 text on the clipboard (calculator result copy).
+unsafe fn clipboard_set_text(h: HWND, s: &str) {
+    let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    if OpenClipboard(h).is_err() {
+        return;
+    }
+    let _ = EmptyClipboard();
+    let bytes = wide.len() * 2;
+    if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+        let p = GlobalLock(hg) as *mut u16;
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+            let _ = GlobalUnlock(hg);
+            // 13 = CF_UNICODETEXT. On success the system owns the memory.
+            if SetClipboardData(13, HANDLE(hg.0)).is_err() {
+                let _ = windows::Win32::Foundation::GlobalFree(hg);
+            }
+        } else {
+            let _ = windows::Win32::Foundation::GlobalFree(hg);
+        }
+    }
+    let _ = CloseClipboard();
+}
+
+static CLIPBOARD_ITEMS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+unsafe fn clipboard_get_text(h: HWND) -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() || OpenClipboard(h).is_err() {
+        return None;
+    }
+    let result = (|| {
+        let data = GetClipboardData(CF_UNICODETEXT).ok()?;
+        let global = windows::Win32::Foundation::HGLOBAL(data.0);
+        let ptr = GlobalLock(global) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < 32_768 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        let _ = GlobalUnlock(global);
+        let text = text.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    })();
+    let _ = CloseClipboard();
+    result
+}
+
+/// True when the clipboard owner has asked history tools to leave this copy
+/// alone. Password managers, banking sites and terminals set one of these
+/// formats; Windows' own clipboard history, Ditto and ClipClip all honour them,
+/// and a clipboard history that does not is a way to leak a master password
+/// onto the screen (review S-01).
+///
+/// Two conventions are in play. `ExcludeClipboardContentFromMonitorProcessing`
+/// and `Clipboard Viewer Ignore` mean "skip this entirely" by their presence.
+/// `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` are DWORD
+/// opt-outs: present and zero means no. Formats are registered once — the
+/// registration is process-wide and the ids never change.
+unsafe fn clipboard_is_sensitive(h: HWND) -> bool {
+    static FORMATS: OnceLock<[u32; 4]> = OnceLock::new();
+    let ids = *FORMATS.get_or_init(|| {
+        let reg = |name: PCWSTR| RegisterClipboardFormatW(name);
+        [
+            reg(w!("ExcludeClipboardContentFromMonitorProcessing")),
+            reg(w!("Clipboard Viewer Ignore")),
+            reg(w!("CanIncludeInClipboardHistory")),
+            reg(w!("CanUploadToCloudClipboard")),
+        ]
+    });
+    // Presence alone is the signal for the first two.
+    for id in ids.iter().take(2) {
+        if *id != 0 && IsClipboardFormatAvailable(*id).is_ok() {
+            return true;
+        }
+    }
+    // The last two carry a DWORD; 0 = "don't". Reading needs the clipboard open.
+    for id in ids.iter().skip(2) {
+        if *id == 0 || IsClipboardFormatAvailable(*id).is_err() {
+            continue;
+        }
+        if OpenClipboard(h).is_err() {
+            // Cannot check: treat as sensitive. Missing one copy in the history
+            // is a far smaller cost than capturing a password.
+            return true;
+        }
+        let deny = (|| {
+            let data = GetClipboardData(*id).ok()?;
+            let global = windows::Win32::Foundation::HGLOBAL(data.0);
+            let ptr = GlobalLock(global) as *const u32;
+            let value = (!ptr.is_null()).then(|| *ptr);
+            let _ = GlobalUnlock(global);
+            Some(value? == 0)
+        })()
+        .unwrap_or(true);
+        let _ = CloseClipboard();
+        if deny {
+            return true;
+        }
+    }
+    false
+}
+
+/// Listen for clipboard changes only while `clipboard_history` is on (#30:
+/// an always-on system-wide clipboard listener reads as a stealer to AV,
+/// and nothing else uses it). Launcher thread only (it owns `h`); runs at
+/// its start and on LA_CLIP_WATCH after every config apply. Turning it off
+/// keeps CLIPBOARD_ITEMS (memory only, hidden while off), as before.
+unsafe fn clip_watch_sync(h: HWND) {
+    static LISTENING: AtomicBool = AtomicBool::new(false);
+    let want = UI_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|c| c.clipboard_history);
+    if want != LISTENING.load(Ordering::Relaxed) {
+        let done = if want {
+            AddClipboardFormatListener(h)
+        } else {
+            RemoveClipboardFormatListener(h)
+        };
+        match done {
+            Ok(()) => LISTENING.store(want, Ordering::Relaxed),
+            Err(e) => log_error!("clipboard listener (on = {want}): {e}"),
+        }
+    }
+}
+
+unsafe fn clipboard_capture(h: HWND) {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    if !cfg.clipboard_history {
+        return;
+    }
+    if clipboard_is_sensitive(h) {
+        log_debug!("clipboard capture skipped: owner marked the content sensitive");
+        return;
+    }
+    let Some(text) = clipboard_get_text(h) else {
+        return;
+    };
+    let mut items = CLIPBOARD_ITEMS.lock().unwrap();
+    items.retain(|item| item != &text);
+    items.push_front(text);
+    items.truncate(cfg.clipboard_limit);
+}
+
+/// Type text into whatever the user was working in. Restores foreground to the
+/// window that had it when the picker opened and WAITS for it, because Ctrl+V
+/// goes wherever the foreground is at the moment it is injected.
+unsafe fn paste_text(h: HWND, text: &str) {
+    clipboard_set_text(h, text);
+    let target = LAUNCHER_PREV_FG.swap(0, Ordering::Relaxed);
+    if target != 0 && IsWindow(hwnd_from(target)).as_bool() {
+        focus_window(target);
+        // Up to ~100 ms; foreground changes are asynchronous and the window
+        // may have to repaint first. Bounded so a stuck app cannot hang the
+        // launcher thread.
+        for _ in 0..20 {
+            if GetForegroundWindow().0 as isize == target {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if GetForegroundWindow().0 as isize != target {
+            log_error!("paste target {target:#x} never regained focus; pasting anyway");
+        }
+    }
+    inject_key(VK_CONTROL, false);
+    inject_key(VIRTUAL_KEY(0x56), false);
+    inject_key(VIRTUAL_KEY(0x56), true);
+    inject_key(VK_CONTROL, true);
+}
+
+// ---- inline calculator --------------------------------------------------------
+// Tiny recursive-descent evaluator: + - * / % ^ parentheses, unary minus,
+// decimals. Returns None on any parse error, so a non-maths query never shows
+// a calc row.
+
+struct CalcParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> CalcParser<'a> {
+    fn skip(&mut self) {
+        while self.i < self.b.len() && self.b[self.i] == b' ' {
+            self.i += 1;
+        }
+    }
+    fn expr(&mut self) -> Option<f64> {
+        let mut v = self.term()?;
+        loop {
+            self.skip();
+            match self.b.get(self.i) {
+                Some(b'+') => {
+                    self.i += 1;
+                    v += self.term()?;
+                }
+                Some(b'-') => {
+                    self.i += 1;
+                    v -= self.term()?;
+                }
+                _ => return Some(v),
+            }
+        }
+    }
+    fn term(&mut self) -> Option<f64> {
+        let mut v = self.pow()?;
+        loop {
+            self.skip();
+            match self.b.get(self.i) {
+                Some(b'*') => {
+                    self.i += 1;
+                    v *= self.pow()?;
+                }
+                Some(b'/') => {
+                    self.i += 1;
+                    let d = self.pow()?;
+                    if d == 0.0 {
+                        return None;
+                    }
+                    v /= d;
+                }
+                Some(b'%') => {
+                    self.i += 1;
+                    let d = self.pow()?;
+                    if d == 0.0 {
+                        return None;
+                    }
+                    v %= d;
+                }
+                _ => return Some(v),
+            }
+        }
+    }
+    fn pow(&mut self) -> Option<f64> {
+        let base = self.unary()?;
+        self.skip();
+        if self.b.get(self.i) == Some(&b'^') {
+            self.i += 1;
+            let e = self.pow()?; // right-associative
+            return Some(base.powf(e));
+        }
+        Some(base)
+    }
+    fn unary(&mut self) -> Option<f64> {
+        self.skip();
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
+            return Some(-self.unary()?);
+        }
+        self.atom()
+    }
+    fn atom(&mut self) -> Option<f64> {
+        self.skip();
+        if self.b.get(self.i) == Some(&b'(') {
+            self.i += 1;
+            let v = self.expr()?;
+            self.skip();
+            if self.b.get(self.i) != Some(&b')') {
+                return None;
+            }
+            self.i += 1;
+            return Some(v);
+        }
+        let start = self.i;
+        while self
+            .b
+            .get(self.i)
+            .is_some_and(|c| c.is_ascii_digit() || *c == b'.')
+        {
+            self.i += 1;
+        }
+        if self.i == start {
+            return None;
+        }
+        std::str::from_utf8(&self.b[start..self.i])
+            .ok()?
+            .parse()
+            .ok()
+    }
+}
+
+/// Evaluate a maths query. Only fires when the text looks like an expression
+/// (calc characters only, at least one operator, at least one digit) so app
+/// names never trigger it.
+fn calc_eval(q: &str) -> Option<f64> {
+    let t = q.trim();
+    if t.is_empty()
+        || !t
+            .bytes()
+            .all(|c| c.is_ascii_digit() || b"+-*/%^(). ".contains(&c))
+        || !t.bytes().any(|c| c.is_ascii_digit())
+        || !t.bytes().any(|c| b"+-*/%^".contains(&c))
+    {
+        return None;
+    }
+    let mut p = CalcParser {
+        b: t.as_bytes(),
+        i: 0,
+    };
+    let v = p.expr()?;
+    p.skip();
+    if p.i != p.b.len() || !v.is_finite() {
+        return None;
+    }
+    Some(v)
+}
+
+/// Format a calc result: integers plainly, otherwise up to 10 significant
+/// decimals with trailing zeros trimmed.
+fn calc_fmt(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.10}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn url_encode(q: &str) -> String {
+    let mut out = String::new();
+    for b in q.trim().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Open configured web-search template. `{query}` receives URL-encoded text.
+unsafe fn launcher_web_search(q: &str) {
+    let template = UI_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.launcher_web_url.clone())
+        .unwrap_or_else(|| "https://www.google.com/search?q={query}".to_string());
+    launcher_launch(&template.replace("{query}", &url_encode(q)));
+}
+
+static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
+static LAUNCHER_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAUNCHER_FONT: AtomicIsize = AtomicIsize::new(0);
+
+// Launcher window bounds (screen coords), published on show so the global mouse
+// hook can detect a click OUTSIDE the picker and dismiss it without a focus grab.
+static LAUNCHER_RECT_L: AtomicI32 = AtomicI32::new(0);
+static LAUNCHER_RECT_T: AtomicI32 = AtomicI32::new(0);
+static LAUNCHER_RECT_R: AtomicI32 = AtomicI32::new(0);
+static LAUNCHER_RECT_B: AtomicI32 = AtomicI32::new(0);
+// Last screen-space cursor position the launcher evaluated for hover-select.
+// Seeded on open so a popup appearing UNDER a still cursor can't steal selection;
+// only a genuine move afterwards hovers.
+static LAUNCHER_LAST_MX: AtomicI32 = AtomicI32::new(i32::MIN);
+static LAUNCHER_LAST_MY: AtomicI32 = AtomicI32::new(i32::MIN);
+
+// Lazy icon loader: paint enqueues visible app/file rows; workers resolve shell
+// icons off the UI thread into ICON_CACHE / BAR_ICON_CACHE / FILE_ICON_CACHE.
+// Every job carries
+// the physical px it is for (a worker must not read UI_DPI, which follows
+// whichever monitor a popup last opened on). File jobs carry the search
+// generation so rows of a superseded result are not resolved.
+#[derive(Clone, PartialEq, Eq)]
+enum IconJob {
+    /// (index into LauncherState::all, px)
+    App(usize, i32),
+    /// (search generation, index into LauncherState::files, px)
+    File(u64, usize, i32),
+    /// (exe path, physical pixel size to resolve at), into BAR_ICON_CACHE
+    Bar(String, i32),
+    /// (exe path, px): a switcher Window row, into ICON_CACHE
+    Exe(String, i32),
+    /// exe path: its FileDescription for the bar's `{app}`, into APP_NAMES.
+    /// Here because it is file I/O off the manager, like an icon.
+    Name(String),
+}
+static ICON_QUEUE: Mutex<VecDeque<IconJob>> = Mutex::new(VecDeque::new());
+static ICON_CV: Condvar = Condvar::new();
+
+/// One resolved size of one icon source.
+#[derive(Clone, Copy)]
+struct IconSlot<H> {
+    px: i32,
+    stamp: u64,
+    icon: H,
+    used: u64, // cache clock at the last lookup (LRU order)
+}
+
+/// Shell icons keyed by (source, physical px, stamp): the source (a path or a
+/// shell parsing name), the size it was resolved at, and a stamp (the source
+/// file's mtime, 0 when there is none to read), so a changed source is a miss
+/// rather than a stale hit. The cache owns every handle it holds and hands a
+/// handle to `delete` exactly once, when it drops it; rows and bar buttons
+/// only look up. `cap` None = no LRU: entries go only through `retain_live`.
+///
+/// Why it exists (LAUNCH-13): icons used to be owned per list row, so every
+/// config reload destroyed and re-extracted hundreds of them, the startup
+/// preload ran at 96 DPI so 125%/150% monitors drew them upscaled from 32 px,
+/// and a reload on the main thread destroyed bar icons the launcher thread
+/// could be drawing at that moment.
+struct IconCache<H> {
+    map: HashMap<String, Vec<IconSlot<H>>>,
+    len: usize,
+    clock: u64,
+    cap: Option<usize>,
+}
+
+impl<H: Copy + PartialEq> IconCache<H> {
+    fn new(cap: Option<usize>) -> Self {
+        IconCache {
+            map: HashMap::new(),
+            len: 0,
+            clock: 0,
+            cap,
+        }
+    }
+
+    /// The icon for exactly this source, size and stamp.
+    fn get(&mut self, source: &str, px: i32, stamp: u64) -> Option<H> {
+        self.clock += 1;
+        let clock = self.clock;
+        let slot = self
+            .map
+            .get_mut(source)?
+            .iter_mut()
+            .find(|s| s.px == px && s.stamp == stamp)?;
+        slot.used = clock;
+        Some(slot.icon)
+    }
+
+    /// The closest other size of `source` whose icon passes `usable`: what a
+    /// paint draws (scaled, briefly) until the exact size resolves.
+    fn nearest(&self, source: &str, px: i32, stamp: u64, usable: impl Fn(H) -> bool) -> Option<H> {
+        self.map
+            .get(source)?
+            .iter()
+            .filter(|s| s.stamp == stamp && usable(s.icon))
+            .min_by_key(|s| (s.px - px).abs())
+            .map(|s| s.icon)
+    }
+
+    /// Store `icon`, replacing a `pending` placeholder. If the key already
+    /// holds anything else (two workers resolved the same key), the existing
+    /// entry wins and `icon` comes back for the caller to free.
+    fn insert(&mut self, source: &str, px: i32, stamp: u64, icon: H, pending: H) -> Option<H> {
+        self.clock += 1;
+        let clock = self.clock;
+        let slots = self.map.entry(source.to_string()).or_default();
+        match slots.iter_mut().find(|s| s.px == px && s.stamp == stamp) {
+            Some(s) if s.icon == pending => {
+                s.icon = icon;
+                s.used = clock;
+                None
+            }
+            Some(_) => Some(icon),
+            None => {
+                slots.push(IconSlot {
+                    px,
+                    stamp,
+                    icon,
+                    used: clock,
+                });
+                self.len += 1;
+                None
+            }
+        }
+    }
+
+    fn over_cap(&self) -> bool {
+        self.cap.is_some_and(|cap| self.len > cap)
+    }
+
+    /// Drop every entry `live(source, px, stamp)` rejects, whatever the cap,
+    /// handing each dropped handle to `dead` once: a size no monitor uses any
+    /// more or a superseded stamp, which no lookup can ask for again. The
+    /// caller decides when a dropped handle can be destroyed.
+    fn retain_live(&mut self, live: impl Fn(&str, i32, u64) -> bool, mut dead: impl FnMut(H)) {
+        let mut dropped = 0;
+        self.map.retain(|src, slots| {
+            slots.retain(|s| {
+                let keep = live(src, s.px, s.stamp);
+                if !keep {
+                    dead(s.icon);
+                    dropped += 1;
+                }
+                keep
+            });
+            !slots.is_empty()
+        });
+        self.len -= dropped;
+    }
+
+    /// Over `cap`: drop least-recently-used entries until back under it,
+    /// skipping every source `keep` claims (the rows on screen draw those),
+    /// and hand each dropped handle to `delete` once. An uncapped cache never
+    /// drops anything here.
+    fn evict(&mut self, keep: impl Fn(&str) -> bool, mut delete: impl FnMut(H)) {
+        let Some(cap) = self.cap else {
+            return;
+        };
+        if self.len <= cap {
+            return;
+        }
+        let mut order: Vec<(u64, String, i32, u64)> = self
+            .map
+            .iter()
+            .filter(|(src, _)| !keep(src))
+            .flat_map(|(src, slots)| slots.iter().map(|s| (s.used, src.clone(), s.px, s.stamp)))
+            .collect();
+        order.sort_unstable_by_key(|o| o.0);
+        for (_, src, px, stamp) in order {
+            if self.len <= cap {
+                break;
+            }
+            let Some(slots) = self.map.get_mut(&src) else {
+                continue;
+            };
+            if let Some(i) = slots.iter().position(|s| s.px == px && s.stamp == stamp) {
+                delete(slots.swap_remove(i).icon);
+                self.len -= 1;
+            }
+            if slots.is_empty() {
+                self.map.remove(&src);
+            }
+        }
+    }
+}
+
+/// Launcher app rows and switcher Window rows. Values: an HICON, or -1 =
+/// resolving failed (not retried). Only the launcher thread draws these, so it
+/// is also the one that frees them: LA_REFRESH drops sizes no monitor uses and
+/// superseded stamps, between paints, with no handle in flight anywhere else.
+/// Never evicted otherwise, so a reload or F5 re-extracts nothing it had.
+/// (Kept apart from bar and system-menu icons for exactly that: shared with
+/// the bar snapshot and the sysmenu thread, nothing could be freed safely, and
+/// every launcher_icon_size tried kept a full set per DPI until exit.)
+static ICON_CACHE: LazyLock<Mutex<IconCache<isize>>> =
+    LazyLock::new(|| Mutex::new(IconCache::new(None)));
+/// Bar app-button icons, keyed (exe path, px, 0). Values as ICON_CACHE, plus
+/// 0 = a bar job is queued for it. The main thread draws them, from the
+/// manager's BAR snapshot, so a handle dropped from here may still be in the
+/// published snapshot or in the clone a paint is drawing: `bar_icons_retire`
+/// parks it and `bar_icons_sweep` frees it once a snapshot built after that is
+/// published, on the main thread between paints.
+static BAR_ICON_CACHE: LazyLock<Mutex<IconCache<isize>>> =
+    LazyLock::new(|| Mutex::new(IconCache::new(None)));
+/// System-menu custom icons. Resolved and drawn only on the sysmenu thread,
+/// which frees an entry the moment it supersedes it.
+static SYSMENU_ICON_CACHE: LazyLock<Mutex<IconCache<isize>>> =
+    LazyLock::new(|| Mutex::new(IconCache::new(None)));
+/// File-result icons are unbounded (every search brings new paths), so LRU:
+/// each HICON is a USER object plus two GDI bitmaps, and running into the 10k
+/// per-process USER/GDI quota would break all GDI, snapshot overlays included.
+/// Evicted only on the launcher thread (end of paint), the only thread that
+/// draws file icons, and never for a row currently listed.
+static FILE_ICON_CACHE: LazyLock<Mutex<IconCache<isize>>> =
+    LazyLock::new(|| Mutex::new(IconCache::new(Some(FILE_ICON_CAP))));
+const FILE_ICON_CAP: usize = 512;
+
+/// Stamp for an icon source: its mtime, so an app update or a rewritten
+/// shortcut resolves anew; 0 for shell parsing names (UWP), which keep their
+/// first icon until Astur restarts.
+fn icon_stamp(source: &str) -> u64 {
+    if source.starts_with("shell:") {
+        return 0;
+    }
+    std::fs::metadata(source)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+struct AppEntry {
+    name: String,
+    name_lc: String,
+    path: String,      // launch target: shortcut, app shell id, URL, file, or command
+    icon_path: String, // icon source; defaults to path, custom entries may override it
+    stamp: u64,        // icon_stamp(icon_path) at enumeration: part of the icon key
+}
+/// One file/folder result from the Windows Search index (Phase 3). Its icon
+/// lives in FILE_ICON_CACHE, keyed by path, px and `date`.
+#[derive(Clone)]
+struct FileHit {
+    name: String,
+    path: String,
+    size: i64, // bytes (-1 = unknown / folder)
+    date: f64, // OLE automation date (days since 1899-12-30); 0 = unknown
+}
+
+impl FileHit {
+    /// Icon-key stamp: the indexed modified date, free with the result.
+    fn stamp(&self) -> u64 {
+        self.date.to_bits()
+    }
+}
+struct WindowHit {
+    hwnd: isize,
+    title: String,
+    title_lc: String,
+    exe: String,
+}
+struct EmojiHit {
+    text: String,
+    name: String,
+    name_lc: String,
+}
+/// A visible result row from any enabled launcher provider.
+#[derive(Clone, Copy)]
+enum Hit {
+    App(usize),
+    File(usize),
+    Window(usize),
+    Clipboard(usize),
+    Emoji(usize),
+    Calc,
+    Web,
+}
+struct LauncherState {
+    query: String,
+    all: Vec<AppEntry>,
+    files: Vec<FileHit>, // current file-search results (top-N, replaced per query)
+    windows: Vec<WindowHit>,
+    clipboard: Vec<String>,
+    emoji: Vec<EmojiHit>,
+    filtered: Vec<Hit>,   // merged app + file rows, best first
+    calc: Option<String>, // formatted calculator result for the current query
+    sel: usize,
+    scroll: usize, // first visible row (wheel scrolls; keyboard keeps sel visible)
+    loaded: bool,
+    wide: bool,        // Tab: wide column view (modified / size / path)
+    window_only: bool, // Alt+Tab replacement mode
+    search_gen: u64,   // generation of `files` (drops stale async results)
+    // Recent file-search results, newest first, keyed by `file_search_key`.
+    // Backspace to a query seen moments ago shows its rows at once instead of
+    // an empty file section for the ~145 ms round trip.
+    file_cache: VecDeque<(String, Vec<FileHit>)>,
+}
+static LAUNCHER_STATE: Mutex<LauncherState> = Mutex::new(LauncherState {
+    query: String::new(),
+    all: Vec::new(),
+    files: Vec::new(),
+    windows: Vec::new(),
+    clipboard: Vec::new(),
+    emoji: Vec::new(),
+    filtered: Vec::new(),
+    calc: None,
+    sel: 0,
+    scroll: 0,
+    loaded: false,
+    wide: false,
+    window_only: false,
+    search_gen: 0,
+    file_cache: VecDeque::new(),
+});
+
+// File-search request hand-off to `filesearch_worker` (debounced + cancellable).
+static SEARCH_REQ: Mutex<Option<(u64, String)>> = Mutex::new(None);
+static SEARCH_CV: Condvar = Condvar::new();
+static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+/// Query -> result pairs kept in `LauncherState::file_cache`.
+const FILE_CACHE_CAP: usize = 32;
+
+/// Destroy an HICON the icon caches own (or a duplicate nobody stored).
+unsafe fn release_launcher_icon(raw: isize) {
+    if raw > 1 {
+        let _ = DestroyIcon(HICON(raw as *mut c_void));
+    }
+}
+
+/// Move `key` to the front of the result cache with `hits`, dropping the
+/// least-recent entry past `cap`.
+fn file_cache_put<T>(cache: &mut VecDeque<(String, T)>, key: String, hits: T, cap: usize) {
+    cache.retain(|(k, _)| *k != key);
+    cache.push_front((key, hits));
+    cache.truncate(cap);
+}
+
+/// Look `key` up in the result cache, marking it most recent.
+fn file_cache_get<'a, T>(cache: &'a mut VecDeque<(String, T)>, key: &str) -> Option<&'a T> {
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos)?;
+    cache.push_front(entry);
+    cache.front().map(|(_, v)| v)
+}
+
+/// Stand-in file rows for a query just edited, shown until the index answers:
+/// the cached result for exactly this query if there is one, else the current
+/// rows the new query still matches. Before this the file section emptied on
+/// every keystroke and came back ~145 ms later (45 ms debounce + the query).
+/// Rows can reorder when the real TOP-N lands; Enter on a stand-in row opens
+/// a real file that matches.
+/// Their icons come from FILE_ICON_CACHE by path, so a kept row keeps its icon.
+fn launcher_provisional_files(st: &mut LauncherState, cfg: &Config) {
+    let Some(key) = file_search_key(&st.query, cfg) else {
+        st.files.clear(); // no search runs for this query
+        return;
+    };
+    st.files = match file_cache_get(&mut st.file_cache, &key) {
+        Some(hits) => hits.clone(),
+        None => provisional_hits(st.files.iter().map(|f| f.name.as_str()), &st.query)
+            .into_iter()
+            .map(|i| st.files[i].clone())
+            .collect(),
+    };
+}
+
+/// Recursively collect `*.lnk` / `*.url` under a Start Menu root into `out`,
+/// keyed by lowercased display name so per-user shadows all-users duplicates.
+fn collect_shortcuts(dir: &std::path::Path, out: &mut std::collections::HashMap<String, AppEntry>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_shortcuts(&p, out);
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let ext = ext.to_ascii_lowercase();
+            if ext == "lnk" || ext == "url" {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let name = stem.to_string();
+                    let key = name.to_ascii_lowercase();
+                    out.entry(key.clone()).or_insert(AppEntry {
+                        name,
+                        name_lc: key,
+                        path: p.to_string_lossy().into_owned(),
+                        icon_path: p.to_string_lossy().into_owned(),
+                        stamp: 0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Read one `SIGDN` display string from a shell item, freeing the COM buffer.
+unsafe fn sigdn(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> String {
+    match item.GetDisplayName(kind) {
+        Ok(p) => {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const c_void));
+            s
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// Enumerate the shell `AppsFolder` — the "All apps" list Start shows — into `out`,
+/// keyed by lowercased display name. This is what pulls in UWP/system apps that
+/// have no Start Menu `.lnk` (Notepad, Calculator, Settings, Store apps, …), so the
+/// picker can replace pressing Start and typing an app name. Each entry launches
+/// via `shell:AppsFolder\<id>` (works for Win32 and UWP through `ShellExecuteW`).
+/// `.lnk` entries are inserted first and win the dedup (their launch is rock-solid),
+/// so AppsFolder only fills the gaps. Requires COM initialised on this thread.
+unsafe fn enumerate_appsfolder(out: &mut std::collections::HashMap<String, AppEntry>) {
+    let parsing: Vec<u16> = "shell:AppsFolder"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let folder: windows::core::Result<IShellItem> =
+        SHCreateItemFromParsingName(PCWSTR(parsing.as_ptr()), None);
+    let Ok(folder) = folder else { return };
+    let en: windows::core::Result<IEnumShellItems> = folder.BindToHandler(None, &BHID_EnumItems);
+    let Ok(en) = en else { return };
+    loop {
+        let mut arr: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        if en.Next(&mut arr, Some(&mut fetched)).is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = arr[0].take() else { break };
+        let name = sigdn(&item, SIGDN_NORMALDISPLAY);
+        if name.is_empty() {
+            continue;
+        }
+        let child = sigdn(&item, SIGDN_PARENTRELATIVEPARSING);
+        if child.is_empty() {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if !out.contains_key(&key) {
+            // The AppsFolder id is usually an AUMID (UWP, e.g. `Microsoft.Windows
+            // Notepad_...!App`) — launch via `shell:AppsFolder\<aumid>`. Some Win32
+            // entries expose a real exe path as their id instead; launch that
+            // directly (ShellExecute on the file is the robust path).
+            let path = if child.contains(":\\") && std::path::Path::new(&child).exists() {
+                child.clone()
+            } else {
+                format!(r"shell:AppsFolder\{child}")
+            };
+            out.insert(
+                key.clone(),
+                AppEntry {
+                    name,
+                    name_lc: key,
+                    icon_path: path.clone(),
+                    path,
+                    stamp: 0,
+                },
+            );
+        }
+    }
+}
+
+/// Enumerate installed apps: Start Menu `.lnk`/`.url` first (reliable launch), then
+/// the AppsFolder for everything else (UWP/system apps). Sorted by display name.
+fn launcher_enumerate() -> Vec<AppEntry> {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    let mut map = std::collections::HashMap::new();
+    if cfg.launcher_source_apps {
+        // Per-user first so it wins the dedup, then all-users.
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let mut p = std::path::PathBuf::from(appdata);
+            p.push(r"Microsoft\Windows\Start Menu\Programs");
+            collect_shortcuts(&p, &mut map);
+        }
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let mut p = std::path::PathBuf::from(pd);
+            p.push(r"Microsoft\Windows\Start Menu\Programs");
+            collect_shortcuts(&p, &mut map);
+        }
+        unsafe { enumerate_appsfolder(&mut map) };
+    }
+    for entry in cfg.launcher_entries {
+        let key = entry.label.to_ascii_lowercase();
+        let icon_path = if entry.icon.is_empty() || entry.icon.eq_ignore_ascii_case("auto") {
+            entry.target.clone()
+        } else {
+            entry.icon
+        };
+        map.insert(
+            key.clone(),
+            AppEntry {
+                name: entry.label,
+                name_lc: key,
+                path: entry.target,
+                icon_path,
+                stamp: 0,
+            },
+        );
+    }
+    let mut v: Vec<AppEntry> = map.into_values().collect();
+    v.sort_by(|a, b| a.name_lc.cmp(&b.name_lc));
+    // Once per enumeration (startup, F5, a launcher-list reload), never per
+    // paint: one metadata read per entry.
+    for e in &mut v {
+        e.stamp = icon_stamp(&e.icon_path);
+    }
+    v
+}
+
+/// Resolve an app's icon to an HICON. Returns the HICON as an isize, or -1 on
+/// failure. Runs on the icon worker (slow shell calls off the UI thread). Requires
+/// COM initialised on the calling thread.
+///
+/// Primary = the system image list at JUMBO (256px) via `SHGetFileInfo` — the same
+/// source Explorer/Start use, so file-backed apps (.lnk/.exe) get crisp, correctly
+/// alpha'd icons (this is how "Start-Menu-quality" launchers do it). Fallback =
+/// `IShellItemImageFactory` (handles UWP / `shell:AppsFolder` parsing names), whose
+/// HBITMAP is wrapped into an HICON so the paint path is uniform (`DrawIconEx`).
+unsafe fn load_icon(path: &str, px: i32) -> isize {
+    // 1) Shell item image at EXACTLY the display size: the shell picks the best
+    //    native frame and scales it high-quality, and it handles .lnk, .exe AND
+    //    UWP (`shell:AppsFolder\…`) parsing names. Do NOT use SHIL_JUMBO here:
+    //    icons with no 256px frame come back as a tiny 32px sprite in the CORNER
+    //    of the 256px cell, and DrawIconEx's 256→32 downscale is low-quality —
+    //    that combination was the "icon quality died" regression.
+    if let Some(hicon) = shell_item_hicon(path, px) {
+        return hicon.0 as isize;
+    }
+    // 2) System image list at native 32px (SHIL_LARGE == the display box, 1:1) —
+    //    robust for odd .lnk/.exe paths where the item factory fails.
+    if let Some(hicon) = sys_list_icon(path) {
+        return hicon.0 as isize;
+    }
+    // 3) Generic executable icon so a row never renders blank. Copy the cached
+    // base handle because the icon caches own and may destroy what they hold.
+    if let Some(hicon) = generic_app_icon() {
+        if let Ok(copy) = CopyIcon(hicon) {
+            return copy.0 as isize;
+        }
+    }
+    -1
+}
+
+/// System image-list icon (SHIL_LARGE, native 32px) for a file-backed shell path.
+unsafe fn sys_list_icon(path: &str) -> Option<HICON> {
+    let mut w: Vec<u16> = path.encode_utf16().collect();
+    w.push(0);
+    let mut shfi = SHFILEINFOW::default();
+    let r = SHGetFileInfoW(
+        PCWSTR(w.as_ptr()),
+        FILE_FLAGS_AND_ATTRIBUTES(0),
+        Some(&mut shfi),
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_SYSICONINDEX,
+    );
+    if r == 0 {
+        return None;
+    }
+    let il: IImageList = SHGetImageList(SHIL_LARGE as i32).ok()?;
+    let hicon = il.GetIcon(shfi.iIcon, ILD_TRANSPARENT.0).ok()?;
+    (!hicon.0.is_null()).then_some(hicon)
+}
+
+/// Cached generic "application" icon (the shell's default .exe icon), used when
+/// both real resolvers fail so the row still shows something. 0 = not yet
+/// resolved, -1 = resolution failed, else an HICON we own for the process life.
+static GENERIC_APP_ICON: AtomicIsize = AtomicIsize::new(0);
+
+unsafe fn generic_app_icon() -> Option<HICON> {
+    let cached = GENERIC_APP_ICON.load(Ordering::Relaxed);
+    if cached == -1 {
+        return None;
+    }
+    if cached != 0 {
+        return Some(HICON(cached as *mut c_void));
+    }
+    // SHGFI_USEFILEATTRIBUTES: resolve by name+attributes only — the file need
+    // not exist, we just want the shell's stock icon for "an .exe".
+    let name: Vec<u16> = "app.exe".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut shfi = SHFILEINFOW::default();
+    let r = SHGetFileInfoW(
+        PCWSTR(name.as_ptr()),
+        FILE_ATTRIBUTE_NORMAL,
+        Some(&mut shfi),
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_FLAGS(SHGFI_SYSICONINDEX.0 | SHGFI_USEFILEATTRIBUTES.0),
+    );
+    let hicon = if r != 0 {
+        SHGetImageList::<IImageList>(SHIL_LARGE as i32)
+            .ok()
+            .and_then(|il| il.GetIcon(shfi.iIcon, ILD_TRANSPARENT.0).ok())
+            .filter(|h| !h.0.is_null())
+    } else {
+        None
+    };
+    GENERIC_APP_ICON.store(hicon.map_or(-1, |h| h.0 as isize), Ordering::Relaxed);
+    hicon
+}
+
+/// Primary resolver: an `IShellItemImageFactory` image at `px` square, wrapped into
+/// an HICON so the paint path is uniform (`DrawIconEx`). The factory handles .lnk,
+/// .exe and UWP (`shell:AppsFolder\…`) parsing names, and scales from the icon's
+/// best native frame with high quality — request the EXACT display size and blit 1:1.
+unsafe fn shell_item_hicon(path: &str, px: i32) -> Option<HICON> {
+    let mut w: Vec<u16> = path.encode_utf16().collect();
+    w.push(0);
+    let factory: IShellItemImageFactory =
+        SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+    let hb = factory
+        .GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY)
+        .ok()?;
+    // Monochrome AND-mask, zeroed: with a 32bpp colour bitmap the per-pixel alpha
+    // drives transparency, so an all-0 mask is correct. CreateIconIndirect requires one.
+    let stride = (((px + 15) & !15) / 8) as usize;
+    let mask_bits = vec![0u8; stride * px as usize];
+    let mask = CreateBitmap(px, px, 1, 1, Some(mask_bits.as_ptr() as *const c_void));
+    let ii = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: hb,
+    };
+    let hicon = CreateIconIndirect(&ii).ok();
+    // CreateIconIndirect copies the bitmaps; free the sources.
+    let _ = DeleteObject(HGDIOBJ(mask.0));
+    let _ = DeleteObject(HGDIOBJ(hb.0));
+    hicon.filter(|h| !h.0.is_null())
+}
+
+/// Icon worker: drains `ICON_QUEUE`, resolves each app's shell icon to an HICON,
+/// stores it on the entry, and repaints. Off the UI thread so a slow icon (UWP
+/// logo, network path) never stalls typing. One apartment for its lifetime.
+fn icon_worker() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        loop {
+            let job = {
+                let mut q = ICON_QUEUE.lock().unwrap();
+                loop {
+                    if let Some(job) = q.pop_front() {
+                        break job;
+                    }
+                    q = ICON_CV.wait(q).unwrap();
+                }
+            };
+            if let IconJob::Name(path) = &job {
+                if let Some(name) = file_description(path) {
+                    APP_NAMES
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .insert(path.clone(), name);
+                    // As for a bar icon (BAR-13): the snapshot shows the
+                    // fallback name until update_bar runs again.
+                    if bar_refresh_gate(&BAR_REFRESH_QUEUED) {
+                        push_cmd(Cmd::BarRefresh);
+                    }
+                }
+                continue;
+            }
+            // Short lock: copy the source only if the row still belongs to
+            // the current model, and skip what the cache already holds (a
+            // reload or F5 re-queues every app; nearly all are hits).
+            let (path, px, stamp) = {
+                let st = LAUNCHER_STATE.lock().unwrap();
+                match &job {
+                    IconJob::App(i, px) => match st.all.get(*i) {
+                        Some(e) if !is_builtin_icon(&e.icon_path) => {
+                            (e.icon_path.clone(), *px, e.stamp)
+                        }
+                        _ => continue,
+                    },
+                    IconJob::File(gen, i, px) if st.search_gen == *gen => match st.files.get(*i) {
+                        Some(f) => (f.path.clone(), *px, f.stamp()),
+                        _ => continue,
+                    },
+                    IconJob::File(..) | IconJob::Name(_) => continue,
+                    IconJob::Bar(path, px) | IconJob::Exe(path, px) => (path.clone(), *px, 0),
+                }
+            };
+            let cache = match &job {
+                IconJob::File(..) => &FILE_ICON_CACHE,
+                IconJob::Bar(..) => &BAR_ICON_CACHE,
+                IconJob::App(..) | IconJob::Exe(..) | IconJob::Name(_) => &ICON_CACHE,
+            };
+            // A Bar job's key holds the 0 placeholder bar_app_icon left there.
+            if !matches!(job, IconJob::Bar(..))
+                && cache.lock().unwrap().get(&path, px, stamp).is_some()
+            {
+                continue;
+            }
+            // Every job carries the exact size it was queued for; the worker
+            // must not re-read a global, which on a mixed-DPI desk would be
+            // whichever monitor painted last.
+            let hicon = load_icon(&path, px);
+            // Keyed by source, so an icon can never land on the wrong row
+            // however the list moved while it resolved.
+            let dup = cache.lock().unwrap().insert(&path, px, stamp, hicon, 0);
+            if let Some(dup) = dup {
+                release_launcher_icon(dup); // another worker got there first
+            }
+            if matches!(job, IconJob::Bar(..)) {
+                // Paint draws the manager's snapshot, which still holds the 0
+                // placeholder, so a repaint alone showed nothing until some
+                // unrelated command ran (BAR-13). Have update_bar publish the
+                // new handle: through the BarRefresh gate, so a startup or
+                // reload burst of N icons queues one refresh, not N ahead of
+                // the user's commands.
+                if bar_refresh_gate(&BAR_REFRESH_QUEUED) {
+                    push_cmd(Cmd::BarRefresh);
+                }
+            }
+            // Launcher rows (app, file and switcher Window rows) repaint only
+            // on this.
+            let hl = LAUNCHER_HWND.load(Ordering::Relaxed);
+            if hl != 0 {
+                let _ = InvalidateRect(hwnd_from(hl), None, BOOL(0));
+            }
+        }
+    }
+}
+
+/// Fuzzy subsequence score for `query` against `cand` (both lowercase). None if
+/// not all query chars appear in order. Higher = better: contiguous runs,
+/// word-boundary starts, and earlier/shorter matches score up.
+unsafe fn launcher_windows() -> Vec<WindowHit> {
+    let mut out = Vec::new();
+    // A copy: the loop does OpenProcess and title reads per window, and the
+    // main (hook) thread takes MANAGED on every show and foreground event.
+    let managed = MANAGED.lock().unwrap().clone();
+    for h in managed {
+        let hwnd = hwnd_from(h);
+        if scratch_hidden(h) || !IsWindow(hwnd).as_bool() {
+            continue;
+        }
+        let title = window_title(hwnd);
+        if title.is_empty() {
+            continue;
+        }
+        let exe = window_exe(hwnd).unwrap_or_default();
+        out.push(WindowHit {
+            hwnd: h,
+            title_lc: format!(
+                "{} {}",
+                title.to_ascii_lowercase(),
+                exe.to_ascii_lowercase()
+            ),
+            title,
+            exe,
+        });
+    }
+    let order = WINDOW_MRU.lock().unwrap().clone();
+    out.sort_by(|a, b| {
+        let ar = order
+            .iter()
+            .position(|item| *item == a.hwnd)
+            .unwrap_or(usize::MAX);
+        let br = order
+            .iter()
+            .position(|item| *item == b.hwnd)
+            .unwrap_or(usize::MAX);
+        ar.cmp(&br).then_with(|| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+        })
+    });
+    let foreground = GetForegroundWindow().0 as isize;
+    if let Some(index) = out.iter().position(|win| win.hwnd == foreground) {
+        out.rotate_left(index);
+    }
+    out
+}
+
+fn emoji_catalog() -> Vec<EmojiHit> {
+    const ITEMS: &[(u32, &str)] = &[
+        (0x1F600, "grinning face"),
+        (0x1F602, "face tears joy laugh"),
+        (0x1F603, "smiling face"),
+        (0x1F609, "wink face"),
+        (0x1F60D, "heart eyes face"),
+        (0x1F914, "thinking face"),
+        (0x1F642, "slight smile"),
+        (0x1F643, "upside down face"),
+        (0x1F44D, "thumbs up approve"),
+        (0x1F44E, "thumbs down reject"),
+        (0x1F44F, "clap hands"),
+        (0x1F64F, "folded hands thanks"),
+        (0x1F4AA, "strong flex"),
+        (0x1F91D, "handshake"),
+        (0x1F44B, "wave hello goodbye"),
+        (0x2764, "heart love"),
+        (0x1F494, "broken heart"),
+        (0x1F525, "fire hot"),
+        (0x2728, "sparkles"),
+        (0x2B50, "star favourite"),
+        (0x2705, "check mark done"),
+        (0x274C, "cross mark no"),
+        (0x26A0, "warning"),
+        (0x2139, "information"),
+        (0x1F4A1, "light bulb idea"),
+        (0x1F680, "rocket launch"),
+        (0x1F389, "party celebration"),
+        (0x1F381, "gift present"),
+        (0x1F4CC, "pin"),
+        (0x1F4C5, "calendar"),
+        (0x1F4E7, "email"),
+        (0x1F4DE, "phone"),
+        (0x1F4BB, "computer laptop"),
+        (0x1F527, "wrench tool"),
+        (0x2699, "gear settings"),
+        (0x1F512, "lock secure"),
+        (0x1F513, "unlock"),
+        (0x1F50D, "search magnifier"),
+        (0x1F4C1, "folder"),
+        (0x1F4C4, "document file"),
+    ];
+    ITEMS
+        .iter()
+        .filter_map(|(code, name)| {
+            char::from_u32(*code).map(|glyph| EmojiHit {
+                text: glyph.to_string(),
+                name: (*name).to_string(),
+                name_lc: (*name).to_string(),
+            })
+        })
+        .collect()
+}
+
+fn prefixed_query<'a>(query: &'a str, prefix: &str) -> Option<&'a str> {
+    (!prefix.is_empty())
+        .then(|| query.strip_prefix(prefix))
+        .flatten()
+        .map(str::trim)
+}
+
+fn fuzzy_score(query: &str, cand: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let cb = cand.as_bytes();
+    let mut qi = query.chars();
+    let mut want = qi.next();
+    let mut score = 0i32;
+    let mut run = 0i32;
+    let mut matched_first = false;
+    for (i, &c) in cb.iter().enumerate() {
+        let Some(w) = want else { break };
+        let is_boundary = i == 0 || cb[i - 1] == b' ' || cb[i - 1] == b'-' || cb[i - 1] == b'_';
+        if (c as char).eq_ignore_ascii_case(&w) {
+            if i == 0 {
+                matched_first = true;
+            }
+            run += 1;
+            score += 8 + run * 4; // reward contiguous runs
+            if is_boundary {
+                score += 12; // reward start-of-word matches
+            }
+            score -= (i as i32) / 4; // earlier matches slightly better
+            want = qi.next();
+        } else {
+            run = 0;
+        }
+    }
+    if want.is_some() {
+        return None; // ran out of candidate before matching all query chars
+    }
+    score -= cand.len() as i32 / 8; // shorter targets slightly better
+    if matched_first {
+        score += 10;
+    }
+    Some(score)
+}
+
+/// Recompute `filtered` (and clamp `sel`) for the current query.
+fn launcher_refilter(st: &mut LauncherState) {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    let query = st.query.trim();
+    if st.window_only {
+        st.calc = None;
+        let mut windows: Vec<(i32, usize)> = st
+            .windows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, win)| fuzzy_score(query, &win.title_lc).map(|score| (score, i)))
+            .collect();
+        windows.sort_by_key(|r| std::cmp::Reverse(r.0));
+        st.filtered = windows
+            .into_iter()
+            .map(|(_, i)| Hit::Window(i))
+            .take(cfg.launcher_max_results)
+            .collect();
+        if st.sel >= st.filtered.len() {
+            st.sel = st.filtered.len().saturating_sub(1);
+        }
+        return;
+    }
+    let clip_q = (cfg.launcher_source_clipboard && cfg.clipboard_history)
+        .then(|| prefixed_query(query, &cfg.clipboard_prefix))
+        .flatten();
+    let emoji_q = (cfg.launcher_source_emoji && cfg.emoji_picker)
+        .then(|| prefixed_query(query, &cfg.emoji_prefix))
+        .flatten();
+    let mut filtered: Vec<Hit> = Vec::new();
+
+    if let Some(q) = clip_q {
+        let q = q.to_ascii_lowercase();
+        let mut scored: Vec<(i32, usize)> = st
+            .clipboard
+            .iter()
+            .enumerate()
+            .filter_map(|(i, text)| {
+                fuzzy_score(&q, &text.replace(['\r', '\n'], " ").to_ascii_lowercase())
+                    .map(|score| (score, i))
+            })
+            .collect();
+        scored.sort_by_key(|r| std::cmp::Reverse(r.0));
+        filtered.extend(scored.into_iter().map(|(_, i)| Hit::Clipboard(i)));
+        st.calc = None;
+    } else if let Some(q) = emoji_q {
+        let q = q.to_ascii_lowercase();
+        let mut scored: Vec<(i32, usize)> = st
+            .emoji
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| fuzzy_score(&q, &item.name_lc).map(|score| (score, i)))
+            .collect();
+        scored.sort_by_key(|r| std::cmp::Reverse(r.0));
+        filtered.extend(scored.into_iter().map(|(_, i)| Hit::Emoji(i)));
+        st.calc = None;
+    } else {
+        let q = query.to_ascii_lowercase();
+        st.calc = cfg
+            .launcher_source_calc
+            .then(|| calc_eval(query))
+            .flatten()
+            .map(calc_fmt);
+        if st.calc.is_some() {
+            filtered.push(Hit::Calc);
+        }
+        let mut scored: Vec<(i32, usize)> = st
+            .all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                fuzzy_score(&q, &entry.name_lc).map(|score| {
+                    let boost = if cfg.launcher_mru {
+                        launcher_mru_score(&entry.path)
+                    } else {
+                        0
+                    };
+                    (score + boost, i)
+                })
+            })
+            .collect();
+        scored.sort_by_key(|r| std::cmp::Reverse(r.0));
+        filtered.extend(scored.into_iter().map(|(_, i)| Hit::App(i)));
+
+        if cfg.launcher_source_windows {
+            let mut windows: Vec<(i32, usize)> = st
+                .windows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, win)| {
+                    fuzzy_score(&q, &win.title_lc).map(|score| {
+                        let boost = if cfg.launcher_mru {
+                            launcher_mru_score(&win.exe)
+                        } else {
+                            0
+                        };
+                        (score + boost, i)
+                    })
+                })
+                .collect();
+            windows.sort_by_key(|r| std::cmp::Reverse(r.0));
+            filtered.extend(windows.into_iter().map(|(_, i)| Hit::Window(i)));
+        }
+        if cfg.launcher_source_files {
+            filtered.extend((0..st.files.len()).map(Hit::File));
+        }
+        if cfg.launcher_source_web && filtered.is_empty() && !query.is_empty() {
+            filtered.push(Hit::Web);
+        }
+    }
+    filtered.truncate(cfg.launcher_max_results);
+    st.filtered = filtered;
+    if st.sel >= st.filtered.len() {
+        st.sel = st.filtered.len().saturating_sub(1);
+    }
+}
+/// Apply one typed edit to the query: reset the selection, put up provisional
+/// file rows, refilter, start the file search and repaint. Launcher thread.
+unsafe fn launcher_edit_query(h: HWND, edit: impl FnOnce(&mut String)) {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    let q = {
+        let mut st = LAUNCHER_STATE.lock().unwrap();
+        edit(&mut st.query);
+        st.sel = 0;
+        st.scroll = 0;
+        launcher_provisional_files(&mut st, &cfg);
+        launcher_refilter(&mut st);
+        st.query.clone()
+    };
+    launcher_dispatch_search(&q);
+    let _ = InvalidateRect(h, None, BOOL(0));
+}
+
+/// Bump the search generation and hand the current query to `filesearch_worker`.
+/// Cheap; the worker debounces + drops stale generations.
+fn launcher_dispatch_search(query: &str) {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    if !file_search_wanted(query, &cfg) {
+        launcher_cancel_search();
+        return;
+    }
+    let gen = SEARCH_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    *SEARCH_REQ.lock().unwrap() = Some((gen, query.to_string()));
+    SEARCH_CV.notify_one();
+}
+
+/// Supersede any queued or in-flight file search, so its result is dropped.
+fn launcher_cancel_search() {
+    SEARCH_GEN.fetch_add(1, Ordering::Relaxed);
+    *SEARCH_REQ.lock().unwrap() = None;
+}
+
+/// Whether `query` runs a file search at all: files are on and the query is
+/// not a clipboard/emoji provider query.
+fn file_search_wanted(query: &str, cfg: &Config) -> bool {
+    let provider_only = (cfg.launcher_source_clipboard
+        && cfg.clipboard_history
+        && prefixed_query(query.trim(), &cfg.clipboard_prefix).is_some())
+        || (cfg.launcher_source_emoji
+            && cfg.emoji_picker
+            && prefixed_query(query.trim(), &cfg.emoji_prefix).is_some());
+    cfg.launcher_source_files && !provider_only
+}
+
+/// Result-cache key for `query`: its CONTAINS terms plus every setting that
+/// shapes the result (scope, excludes, row cap), so a cached result can never
+/// outlive a config change that would alter it. None when no search runs.
+fn file_search_key(query: &str, cfg: &Config) -> Option<String> {
+    if !file_search_wanted(query, cfg) {
+        return None;
+    }
+    let contains = build_contains(query)?;
+    Some(format!(
+        "{contains}\u{1}{}\u{1}{:?}\u{1}{}",
+        cfg.launcher_file_scope.trim(),
+        cfg.launcher_file_exclude,
+        cfg.launcher_max_results
+    ))
+}
+
+/// Whether a finished search for `gen` may replace the file rows: only the
+/// newest generation, and only forward. With two workers the older query can
+/// finish last; checked and stored under one LAUNCHER_STATE lock, so a stale
+/// result never overwrites a newer one (no later result would repair it).
+fn should_store_search(gen: u64, cur_gen: u64, st_gen: u64) -> bool {
+    gen == cur_gen && gen > st_gen
+}
+// ----- file search (Windows Search index via OLE DB Search.CollatorDSO) --------
+
+/// Mixed-type OLE DB row buffer: path (WSTR|BYREF provider ptr), size (I8), date
+/// (automation DATE f64), each with a DBSTATUS. `repr(C)` so the binding offsets
+/// below are exact.
+#[repr(C)]
+struct SearchRow {
+    s_path: u32,
+    _p0: u32,
+    path: *mut u16, // @8
+    s_size: u32,
+    _p1: u32,
+    size: i64, // @24
+    s_date: u32,
+    _p2: u32,
+    date: f64, // @40
+}
+
+unsafe fn read_wide(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+}
+
+/// Keep only real filesystem paths (`X:\…` or UNC). The index also returns Outlook
+/// items as `/account@dom/Folder/Subject` — not launchable as files.
+fn is_fs_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+        || p.starts_with("\\\\")
+}
+
+/// Build a full-text `CONTAINS` argument from the query — each ≥2-char word becomes a
+/// prefix term (`"word*"`) and they're AND-ed, so "annual report" matches files whose
+/// name contains words starting "annual" AND "report". `CONTAINS` hits the full-text
+/// index (~100ms) vs a leading-wildcard `LIKE '%q%'` which scans the whole index
+/// (~900ms). Returns None if there's no usable term. Words are stripped of `"`/`'`
+/// (phrase/SQL hazards) so the resulting `'…'` literal is safe.
+fn build_contains(query: &str) -> Option<String> {
+    let words: Vec<String> = contains_terms(query)
+        .into_iter()
+        .map(|w| format!("\"{w}*\""))
+        .collect();
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" AND "))
+    }
+}
+
+/// The query words `build_contains` sends as prefix terms. Shared with
+/// `provisional_hits` so the local preview and the index query cannot drift.
+fn contains_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| *c != '"' && *c != '\'')
+                .collect::<String>()
+        })
+        .filter(|w| w.chars().count() >= 2)
+        .collect()
+}
+
+/// Indices of the file `names` that `query` still matches, mirroring
+/// `CONTAINS(System.FileName, '"w1*" AND "w2*"')`: every term must prefix a
+/// word of the name, case-insensitively. Empty when the query has no term,
+/// exactly as `FileSearch::run` returns nothing then. A preview: the indexer's
+/// word breaker is not a plain split on non-alphanumerics, so the real result
+/// may differ by a row when it lands.
+fn provisional_hits<'a>(names: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
+    let terms: Vec<String> = contains_terms(query)
+        .iter()
+        .map(|t| t.to_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    names
+        .enumerate()
+        .filter(|(_, name)| {
+            let name = name.to_lowercase();
+            let words: Vec<&str> = name
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            terms
+                .iter()
+                .all(|t| words.iter().any(|w| w.starts_with(t.as_str())))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn fmt_size(bytes: i64) -> String {
+    if bytes < 0 {
+        return String::new();
+    }
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", b / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// OLE automation date (days since 1899-12-30) → `YYYY-MM-DD HH:MM`.
+fn fmt_oadate(d: f64) -> String {
+    if d <= 0.0 {
+        return String::new();
+    }
+    let unix_days = d.trunc() as i64 - 25569; // 1899-12-30 → 1970-01-01 offset
+    let frac = d - d.trunc();
+    let secs = (frac * 86400.0).round() as i64;
+    let (y, m, day) = civil_from_days(unix_days);
+    format!(
+        "{y:04}-{m:02}-{day:02} {:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+/// A live connection to the Windows Search index. Created once on the worker
+/// thread; each query reuses the session (a fresh command per query).
+struct FileSearch {
+    _dbinit: IDBInitialize, // held to keep the data source initialised
+    create_cmd: IDBCreateCommand,
+}
+impl FileSearch {
+    unsafe fn new() -> Option<FileSearch> {
+        let connstr = "Provider=Search.CollatorDSO;Extended Properties='Application=Windows'";
+        let mut cs: Vec<u16> = connstr.encode_utf16().chain(std::iter::once(0)).collect();
+        let init: IDataInitialize =
+            CoCreateInstance(&MSDAINITIALIZE, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut ds: Option<IUnknown> = None;
+        init.GetDataSource(
+            None,
+            CLSCTX_INPROC_SERVER.0,
+            PCWSTR(cs.as_mut_ptr()),
+            &IDBInitialize::IID,
+            &mut ds,
+        )
+        .ok()?;
+        let dbinit: IDBInitialize = ds?.cast().ok()?;
+        dbinit.Initialize().ok()?;
+        let session: IDBCreateSession = dbinit.cast().ok()?;
+        let sess_unk: IUnknown = session.CreateSession(None, &IDBCreateCommand::IID).ok()?;
+        let create_cmd: IDBCreateCommand = sess_unk.cast().ok()?;
+        Some(FileSearch {
+            _dbinit: dbinit,
+            create_cmd,
+        })
+    }
+
+    unsafe fn run(&self, query: &str, cfg: &Config) -> Vec<FileHit> {
+        let mut out = Vec::new();
+        let Some(contains) = build_contains(query) else {
+            return out; // no ≥2-char term — would match almost everything
+        };
+        let configured = cfg.launcher_file_scope.trim();
+        let scope = if configured.is_empty() {
+            std::env::var("USERPROFILE").unwrap_or_default()
+        } else {
+            configured.to_string()
+        };
+        let scope_clause = if scope.is_empty() || scope == "*" || scope.eq_ignore_ascii_case("all")
+        {
+            String::new()
+        } else {
+            format!(" AND SCOPE='file:{}'", scope.replace('\'', "''"))
+        };
+        let top = cfg.launcher_max_results.clamp(5, 500);
+        let sql = format!(
+            "SELECT TOP {top} System.ItemPathDisplay, System.Size, System.DateModified \
+             FROM SYSTEMINDEX WHERE CONTAINS(System.FileName, '{contains}'){scope_clause} \
+             ORDER BY System.DateModified DESC"
+        );
+        let _ = self.exec(&sql, &mut out);
+        if !cfg.launcher_file_exclude.is_empty() {
+            let excludes: Vec<String> = cfg
+                .launcher_file_exclude
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            out.retain(|hit| {
+                let path = hit.path.to_ascii_lowercase();
+                !excludes
+                    .iter()
+                    .any(|part| !part.is_empty() && path.contains(part))
+            });
+        }
+        out.truncate(cfg.launcher_max_results);
+        out
+    }
+
+    unsafe fn exec(&self, sql: &str, out: &mut Vec<FileHit>) -> windows::core::Result<()> {
+        let cmd_unk: IUnknown = self.create_cmd.CreateCommand(None, &ICommandText::IID)?;
+        let cmd_text: ICommandText = cmd_unk.cast()?;
+        let dbguid_default = GUID::from_u128(0xC8B521FB_5CF3_11CE_ADE5_00AA0044773D);
+        let mut sqlw: Vec<u16> = sql.encode_utf16().chain(std::iter::once(0)).collect();
+        cmd_text.SetCommandText(&dbguid_default, PCWSTR(sqlw.as_mut_ptr()))?;
+        let cmd: ICommand = cmd_text.cast()?;
+        let mut rowset_unk: Option<IUnknown> = None;
+        cmd.Execute(None, &IRowset::IID, None, None, Some(&mut rowset_unk))?;
+        let rowset: IRowset = rowset_unk.unwrap().cast()?;
+        let accessor: IAccessor = rowset.cast()?;
+
+        let mk = |ord: usize, obs: usize, obv: usize, wt: u16, mo: u32, cb: usize| DBBINDING {
+            iOrdinal: ord,
+            obValue: obv,
+            obLength: 0,
+            obStatus: obs,
+            pTypeInfo: core::mem::ManuallyDrop::new(None),
+            pObject: std::ptr::null_mut(),
+            pBindExt: std::ptr::null_mut(),
+            dwPart: (DBPART_VALUE.0 | DBPART_STATUS.0) as u32,
+            dwMemOwner: mo,
+            eParamIO: DBPARAMIO_NOTPARAM.0 as u32,
+            cbMaxLen: cb,
+            dwFlags: 0,
+            wType: wt,
+            bPrecision: 0,
+            bScale: 0,
+        };
+        let prov = DBMEMOWNER_PROVIDEROWNED.0 as u32;
+        let bindings = [
+            mk(1, 0, 8, (DBTYPE_WSTR.0 | DBTYPE_BYREF.0) as u16, prov, 0),
+            mk(2, 16, 24, DBTYPE_I8.0 as u16, 0, 8),
+            mk(3, 32, 40, DBTYPE_DATE.0 as u16, 0, 8),
+        ];
+        let mut hacc = HACCESSOR::default();
+        accessor.CreateAccessor(
+            DBACCESSOR_ROWDATA.0 as u32,
+            bindings.len(),
+            bindings.as_ptr(),
+            std::mem::size_of::<SearchRow>(),
+            &mut hacc,
+            None,
+        )?;
+
+        loop {
+            let mut rows: [*mut usize; 1] = [std::ptr::null_mut()];
+            let mut obtained: usize = 0;
+            if rowset.GetNextRows(0, 0, &mut obtained, &mut rows).is_err() || obtained == 0 {
+                break;
+            }
+            let hrow_arr = rows[0];
+            let hrow = *hrow_arr;
+            let mut row = SearchRow {
+                s_path: 0,
+                _p0: 0,
+                path: std::ptr::null_mut(),
+                s_size: 0,
+                _p1: 0,
+                size: 0,
+                s_date: 0,
+                _p2: 0,
+                date: 0.0,
+            };
+            if rowset
+                .GetData(hrow, hacc, &mut row as *mut SearchRow as *mut c_void)
+                .is_ok()
+            {
+                let ok = DBSTATUS_S_OK.0 as u32;
+                let path = if row.s_path == ok {
+                    read_wide(row.path)
+                } else {
+                    String::new()
+                };
+                if is_fs_path(&path) {
+                    let size = if row.s_size == ok { row.size } else { -1 };
+                    let date = if row.s_date == ok { row.date } else { 0.0 };
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&path)
+                        .to_string();
+                    out.push(FileHit {
+                        name,
+                        path,
+                        size,
+                        date,
+                    });
+                }
+            }
+            let _ = rowset.ReleaseRows(
+                obtained,
+                hrow_arr as *const usize,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            CoTaskMemFree(Some(hrow_arr as *const c_void));
+        }
+        let _ = accessor.ReleaseAccessor(hacc, None);
+        Ok(())
+    }
+}
+
+/// File-search worker: own COM STA + one persistent index connection. Drains the
+/// debounced request slot, drops stale generations, writes results + repaints.
+/// Two run side by side on the one request slot, so the newest query starts at
+/// once instead of queueing behind a superseded one still in the index (a
+/// query cannot be abandoned mid-Execute). If the index can't be opened, file
+/// search is silently disabled (apps still work).
+fn filesearch_worker() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // A worker with no session must not take requests: with two workers, a
+        // generation it swallowed would never be answered and the provisional
+        // rows for it would stay up.
+        let Some(search) = FileSearch::new() else {
+            log_debug!("file search: Windows Search index unavailable on this worker");
+            return;
+        };
+        loop {
+            let (gen, q) = {
+                let mut slot = SEARCH_REQ.lock().unwrap();
+                loop {
+                    if let Some(r) = slot.take() {
+                        break r;
+                    }
+                    slot = SEARCH_CV.wait(slot).unwrap();
+                }
+            };
+            // Short debounce to coalesce bursts; CONTAINS is fast (~100ms) so this can
+            // be tight without spamming the index.
+            std::thread::sleep(std::time::Duration::from_millis(45));
+            if SEARCH_GEN.load(Ordering::Relaxed) != gen {
+                continue;
+            }
+            let cfg = UI_CFG
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(Config::defaults);
+            let hits = search.run(&q, &cfg);
+            {
+                let mut st = LAUNCHER_STATE.lock().unwrap();
+                // Cache even a superseded result: it is still the true answer
+                // for `q`, which is what Backspace comes back to.
+                if let Some(key) = file_search_key(&q, &cfg) {
+                    file_cache_put(&mut st.file_cache, key, hits.clone(), FILE_CACHE_CAP);
+                }
+                let cur = SEARCH_GEN.load(Ordering::Relaxed);
+                if !should_store_search(gen, cur, st.search_gen) {
+                    continue; // superseded while the index query ran
+                }
+                st.files = hits;
+                st.search_gen = gen;
+                launcher_refilter(&mut st);
+            }
+            let hl = LAUNCHER_HWND.load(Ordering::Relaxed);
+            if hl != 0 {
+                let _ = InvalidateRect(hwnd_from(hl), None, BOOL(0));
+            }
+        }
+    }
+}
+
+/// Build/rebuild shared popup font after a live configuration change.
+unsafe fn make_launcher_font() {
+    let current = LAUNCHER_FONT.load(Ordering::Acquire);
+    if current != 0 && !POPUP_FONT_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let (name, size, weight) = UI_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| {
+            (
+                c.popup_font_name.clone(),
+                c.popup_font_size,
+                c.popup_font_weight,
+            )
+        })
+        .unwrap_or_else(|| ("Segoe UI".to_string(), 19, 600));
+    let mut wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // Logical point-ish size from the config, scaled to the popup's monitor.
+    let size = dpi_px(size, ui_dpi()).max(8);
+    let f = CreateFontW(
+        -size,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        0,
+        PCWSTR(wname.as_mut_ptr()),
+    );
+    if !f.0.is_null() {
+        let old = LAUNCHER_FONT.swap(f.0 as isize, Ordering::AcqRel);
+        if old != 0 {
+            let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+        }
+    }
+}
+
+/// Center the launcher on the monitor under the cursor and show it (no-activate
+/// — we drive it via the keyboard hook, so it must not steal focus).
+/// Size + center the picker on `wa`, publish its bounds for the mouse hook
+/// (click-outside dismiss + wheel routing), and repaint. `wide` = the Tab column
+/// view; the width is clamped to the work area on small screens.
+unsafe fn launcher_place(h: HWND, wa: RECT, wide: bool) {
+    // Adopt the target monitor's scale BEFORE reading any la_* metric — they
+    // all resolve against it.
+    set_ui_dpi(dpi_at(POINT {
+        x: (wa.left + wa.right) / 2,
+        y: (wa.top + wa.bottom) / 2,
+    }));
+    let want = if wide { la_wide_w() } else { la_w() };
+    let win_w = want.min(wa.right - wa.left - 48).max(320);
+    let x = (wa.left + wa.right) / 2 - win_w / 2;
+    let y = (wa.top + wa.bottom) / 2 - la_h() / 2;
+    let _ = SetWindowPos(h, HWND_TOPMOST, x, y, win_w, la_h(), SWP_NOACTIVATE);
+    shape_popup(h, win_w, la_h());
+    LAUNCHER_RECT_L.store(x, Ordering::Relaxed);
+    LAUNCHER_RECT_T.store(y, Ordering::Relaxed);
+    LAUNCHER_RECT_R.store(x + win_w, Ordering::Relaxed);
+    LAUNCHER_RECT_B.store(y + la_h(), Ordering::Relaxed);
+    let _ = InvalidateRect(h, None, BOOL(0));
+}
+
+unsafe fn launcher_target_work_area() -> RECT {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let monitor = match cfg.launcher_placement.as_str() {
+        "primary_monitor" => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST),
+        "focused_monitor" => {
+            let foreground = GetForegroundWindow();
+            if foreground.0.is_null() {
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
+            }
+        }
+        _ => MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+    };
+    let mut info = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        info.rcWork
+    } else {
+        work_area_at(cursor)
+    }
+}
+
+unsafe fn launcher_show(h: HWND) {
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    launcher_place(h, launcher_target_work_area(), false);
+    // Hover baseline: the popup opens under a possibly-still cursor; only a real
+    // move after this may hover-select.
+    LAUNCHER_LAST_MX.store(pt.x, Ordering::Relaxed);
+    LAUNCHER_LAST_MY.store(pt.y, Ordering::Relaxed);
+    apply_acrylic(h, ACRYLIC_ON.load(Ordering::Relaxed));
+    let _ = ShowWindow(h, SW_SHOWNA);
+}
+
+/// Hide the launcher and reset transient state.
+unsafe fn launcher_close(h: HWND) {
+    let _ = ShowWindow(h, SW_HIDE);
+    LAUNCHER_OPEN.store(false, Ordering::Relaxed);
+    let mut st = LAUNCHER_STATE.lock().unwrap();
+    st.query.clear();
+    st.sel = 0;
+    st.scroll = 0;
+    st.files.clear();
+    // Recent results are for backspacing within one session: kept across a
+    // close they could list, and let Enter open, a file deleted since.
+    st.file_cache.clear();
+    st.calc = None;
+    st.wide = false;
+    st.window_only = false;
+    ALT_SWITCHER_MODE.store(false, Ordering::Relaxed);
+}
+
+/// Launch the selected shortcut/app/file via the shell (resolves target/args/dir).
+unsafe fn launcher_launch(path: &str) {
+    if let Some(command) = path.strip_prefix("cmd:") {
+        launch(command);
+        return;
+    }
+    let path = path.strip_prefix("url:").unwrap_or(path);
+    // Elevated: apps, files, web search and power-menu commands start
+    // unelevated through Explorer (config text, see launch_now).
+    if uac_elevated() {
+        shell_execute_unelevated(path, "", SW_SHOW.0);
+        return;
+    }
+    let mut wpath: Vec<u16> = path.encode_utf16().collect();
+    wpath.push(0);
+    let mut op: Vec<u16> = "open".encode_utf16().collect();
+    op.push(0);
+    ShellExecuteW(
+        HWND(std::ptr::null_mut()),
+        PCWSTR(op.as_ptr()),
+        PCWSTR(wpath.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+        SW_SHOW,
+    );
+}
+
+/// Open Explorer with the file selected (Shift+Enter on a file result).
+unsafe fn launcher_reveal_in_folder(path: &str) {
+    let file: Vec<u16> = "explorer.exe"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params = format!("/select,\"{path}\"");
+    let pw: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    ShellExecuteW(
+        HWND(std::ptr::null_mut()),
+        PCWSTR(op.as_ptr()),
+        PCWSTR(file.as_ptr()),
+        PCWSTR(pw.as_ptr()),
+        PCWSTR::null(),
+        SW_SHOW,
+    );
+}
+
+// --- Launcher list geometry (paint + mouse hit-testing share these) ---------
+
+/// Top of the result list in client coords (below the query row, and below the
+/// column-header row in wide mode).
+fn launcher_list_top(st: &LauncherState) -> i32 {
+    la_header() + 6 + if st.wide { la_colhdr() } else { 0 }
+}
+
+/// Visible list rows for the current mode + client height.
+fn launcher_rows(st: &LauncherState, ht: i32) -> usize {
+    (((ht - 4) - launcher_list_top(st)) / la_row_h()).max(1) as usize
+}
+
+/// Stored scroll clamped so the viewport never runs past the end of the list.
+fn launcher_scroll(st: &LauncherState, rows: usize) -> usize {
+    st.scroll.min(st.filtered.len().saturating_sub(rows))
+}
+
+/// Result-row index under a client-space `y`, or None on chrome/padding/empties.
+fn launcher_row_hit(st: &LauncherState, ht: i32, y: i32) -> Option<usize> {
+    let list_top = launcher_list_top(st);
+    if y < list_top || y >= ht - 4 {
+        return None;
+    }
+    let vis = ((y - list_top) / la_row_h()) as usize;
+    let rows = launcher_rows(st, ht);
+    if vis >= rows {
+        return None;
+    }
+    let idx = launcher_scroll(st, rows) + vis;
+    (idx < st.filtered.len()).then_some(idx)
+}
+
+fn is_builtin_icon(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "app"
+            | "browser"
+            | "calculator"
+            | "clipboard"
+            | "command"
+            | "file"
+            | "folder"
+            | "grid"
+            | "lock"
+            | "media"
+            | "power"
+            | "power-circle"
+            | "reload"
+            | "restart"
+            | "screenshot"
+            | "search"
+            | "settings"
+            | "signout"
+            | "sleep"
+            | "setup"
+            | "terminal"
+            | "wallpaper"
+            | "web"
+            | "window"
+    )
+}
+
+#[inline]
+fn icon_coord(origin: i32, size: i32, value: i32) -> i32 {
+    origin + (value * size + 12) / 24
+}
+
+unsafe fn icon_path(hdc: HDC, x: i32, y: i32, size: i32, points: &[(i32, i32)]) {
+    let Some(&(x0, y0)) = points.first() else {
+        return;
+    };
+    let _ = MoveToEx(hdc, icon_coord(x, size, x0), icon_coord(y, size, y0), None);
+    for &(px, py) in &points[1..] {
+        let _ = LineTo(hdc, icon_coord(x, size, px), icon_coord(y, size, py));
+    }
+}
+
+/// Draw one or more cubic Bezier segments. Lucide paths used here need at most
+/// four segments, so fixed stack storage avoids paint-time allocation.
+unsafe fn icon_bezier(hdc: HDC, x: i32, y: i32, size: i32, points: &[(i32, i32)]) {
+    const MAX_POINTS: usize = 13;
+    let mut scaled = [POINT { x: 0, y: 0 }; MAX_POINTS];
+    if points.len() < 4 || points.len() > MAX_POINTS || !(points.len() - 1).is_multiple_of(3) {
+        return;
+    }
+    for (dst, &(px, py)) in scaled.iter_mut().zip(points) {
+        dst.x = icon_coord(x, size, px);
+        dst.y = icon_coord(y, size, py);
+    }
+    let _ = PolyBezier(hdc, &scaled[..points.len()]);
+}
+
+unsafe fn icon_circle(hdc: HDC, x: i32, y: i32, size: i32, cx: i32, cy: i32, radius: i32) {
+    let _ = Ellipse(
+        hdc,
+        icon_coord(x, size, cx - radius),
+        icon_coord(y, size, cy - radius),
+        icon_coord(x, size, cx + radius),
+        icon_coord(y, size, cy + radius),
+    );
+}
+
+unsafe fn icon_round_rect(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    size: i32,
+    rect: (i32, i32, i32, i32),
+    radius: i32,
+) {
+    let diameter = icon_coord(0, size, radius * 2);
+    let _ = RoundRect(
+        hdc,
+        icon_coord(x, size, rect.0),
+        icon_coord(y, size, rect.1),
+        icon_coord(x, size, rect.2),
+        icon_coord(y, size, rect.3),
+        diameter,
+        diameter,
+    );
+}
+
+/// Lucide 24x24 icon geometry adapted to allocation-free GDI primitives.
+/// Geometric pens preserve Lucide's round caps/joins at small popup sizes.
+unsafe fn draw_builtin_icon(hdc: HDC, name: &str, x: i32, y: i32, size: i32, color: u32) {
+    let s = size.max(12);
+    let pen_width = ((s * 2 + 12) / 24).max(1);
+    let brush = LOGBRUSH {
+        lbStyle: BS_SOLID,
+        lbColor: COLORREF(color),
+        lbHatch: 0,
+    };
+    let pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID, pen_width as u32, &brush, None);
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    match name.trim().to_ascii_lowercase().as_str() {
+        "power-circle" => {
+            icon_circle(hdc, x, y, s, 12, 12, 10);
+            icon_path(hdc, x, y, s, &[(12, 7), (12, 11)]);
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (8, 9),
+                    (5, 12),
+                    (7, 17),
+                    (10, 18),
+                    (13, 20),
+                    (19, 15),
+                    (16, 9),
+                ],
+            );
+        }
+        "power" => {
+            icon_path(hdc, x, y, s, &[(12, 2), (12, 12)]);
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (18, 7),
+                    (22, 11),
+                    (21, 17),
+                    (17, 20),
+                    (12, 23),
+                    (4, 21),
+                    (3, 15),
+                    (2, 11),
+                    (4, 8),
+                    (6, 7),
+                ],
+            );
+        }
+        "lock" => {
+            icon_round_rect(hdc, x, y, s, (3, 11, 21, 22), 2);
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[(7, 11), (7, 5), (9, 2), (12, 2), (15, 2), (17, 5), (17, 11)],
+            );
+        }
+        "sleep" => {
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (21, 13),
+                    (19, 20),
+                    (12, 23),
+                    (6, 19),
+                    (0, 15),
+                    (3, 5),
+                    (12, 3),
+                    (8, 9),
+                    (13, 15),
+                    (21, 13),
+                ],
+            );
+        }
+        "signout" => {
+            icon_path(hdc, x, y, s, &[(16, 17), (21, 12), (16, 7)]);
+            icon_path(hdc, x, y, s, &[(21, 12), (9, 12)]);
+            icon_path(
+                hdc,
+                x,
+                y,
+                s,
+                &[(9, 21), (5, 21), (3, 19), (3, 5), (5, 3), (9, 3)],
+            );
+        }
+        "restart" => {
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (21, 12),
+                    (21, 17),
+                    (17, 21),
+                    (12, 21),
+                    (7, 21),
+                    (3, 17),
+                    (3, 12),
+                    (3, 7),
+                    (7, 3),
+                    (12, 3),
+                    (15, 3),
+                    (17, 4),
+                    (19, 6),
+                ],
+            );
+            icon_path(hdc, x, y, s, &[(19, 6), (21, 8)]);
+            icon_path(hdc, x, y, s, &[(21, 3), (21, 8), (16, 8)]);
+        }
+        "reload" => {
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[(3, 12), (3, 7), (7, 3), (12, 3), (15, 3), (17, 4), (19, 6)],
+            );
+            icon_path(hdc, x, y, s, &[(19, 6), (21, 8)]);
+            icon_path(hdc, x, y, s, &[(21, 3), (21, 8), (16, 8)]);
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (21, 12),
+                    (21, 17),
+                    (17, 21),
+                    (12, 21),
+                    (9, 21),
+                    (7, 20),
+                    (5, 18),
+                ],
+            );
+            icon_path(hdc, x, y, s, &[(5, 18), (3, 16)]);
+            icon_path(hdc, x, y, s, &[(8, 16), (3, 16), (3, 21)]);
+        }
+        "settings" => {
+            icon_path(hdc, x, y, s, &[(14, 17), (5, 17)]);
+            icon_path(hdc, x, y, s, &[(19, 7), (10, 7)]);
+            icon_circle(hdc, x, y, s, 17, 17, 3);
+            icon_circle(hdc, x, y, s, 7, 7, 3);
+        }
+        "setup" => {
+            icon_path(hdc, x, y, s, &[(10, 5), (3, 5)]);
+            icon_path(hdc, x, y, s, &[(21, 5), (14, 5)]);
+            icon_path(hdc, x, y, s, &[(14, 3), (14, 7)]);
+            icon_path(hdc, x, y, s, &[(8, 12), (3, 12)]);
+            icon_path(hdc, x, y, s, &[(21, 12), (12, 12)]);
+            icon_path(hdc, x, y, s, &[(8, 10), (8, 14)]);
+            icon_path(hdc, x, y, s, &[(12, 19), (3, 19)]);
+            icon_path(hdc, x, y, s, &[(21, 19), (16, 19)]);
+            icon_path(hdc, x, y, s, &[(16, 17), (16, 21)]);
+        }
+        "folder" => {
+            icon_path(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (2, 14),
+                    (2, 5),
+                    (4, 3),
+                    (8, 3),
+                    (11, 6),
+                    (18, 6),
+                    (20, 8),
+                    (20, 10),
+                ],
+            );
+            icon_path(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (2, 14),
+                    (6, 14),
+                    (8, 10),
+                    (20, 10),
+                    (22, 12),
+                    (20, 19),
+                    (18, 21),
+                    (4, 21),
+                    (2, 19),
+                    (2, 14),
+                ],
+            );
+        }
+        "screenshot" => {
+            icon_path(hdc, x, y, s, &[(3, 7), (3, 5), (5, 3), (7, 3)]);
+            icon_path(hdc, x, y, s, &[(17, 3), (19, 3), (21, 5), (21, 7)]);
+            icon_path(hdc, x, y, s, &[(21, 17), (21, 19), (19, 21), (17, 21)]);
+            icon_path(hdc, x, y, s, &[(7, 21), (5, 21), (3, 19), (3, 17)]);
+            icon_path(hdc, x, y, s, &[(7, 12), (17, 12)]);
+        }
+        "wallpaper" => {
+            icon_round_rect(hdc, x, y, s, (3, 3, 21, 21), 2);
+            icon_circle(hdc, x, y, s, 9, 9, 2);
+            icon_path(hdc, x, y, s, &[(6, 21), (15, 12), (17, 12), (21, 16)]);
+        }
+        "command" | "terminal" => {
+            icon_round_rect(hdc, x, y, s, (2, 3, 22, 21), 2);
+            icon_path(hdc, x, y, s, &[(6, 8), (10, 12), (6, 16)]);
+            icon_path(hdc, x, y, s, &[(13, 16), (18, 16)]);
+        }
+        "clipboard" => {
+            icon_round_rect(hdc, x, y, s, (5, 4, 19, 22), 2);
+            icon_round_rect(hdc, x, y, s, (8, 2, 16, 6), 1);
+        }
+        "web" | "browser" => {
+            icon_circle(hdc, x, y, s, 12, 12, 10);
+            icon_bezier(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (12, 2),
+                    (7, 6),
+                    (7, 18),
+                    (12, 22),
+                    (17, 18),
+                    (17, 6),
+                    (12, 2),
+                ],
+            );
+            icon_path(hdc, x, y, s, &[(3, 9), (21, 9)]);
+            icon_path(hdc, x, y, s, &[(3, 15), (21, 15)]);
+        }
+        "calculator" => {
+            icon_round_rect(hdc, x, y, s, (4, 2, 20, 22), 2);
+            icon_path(hdc, x, y, s, &[(4, 8), (20, 8)]);
+            icon_path(hdc, x, y, s, &[(8, 12), (8, 18)]);
+            icon_path(hdc, x, y, s, &[(6, 15), (10, 15)]);
+            icon_path(hdc, x, y, s, &[(14, 13), (18, 17)]);
+            icon_path(hdc, x, y, s, &[(18, 13), (14, 17)]);
+        }
+        "file" => {
+            icon_path(hdc, x, y, s, &[(14, 2), (14, 8), (20, 8)]);
+            icon_path(
+                hdc,
+                x,
+                y,
+                s,
+                &[
+                    (14, 2),
+                    (6, 2),
+                    (4, 4),
+                    (4, 20),
+                    (6, 22),
+                    (18, 22),
+                    (20, 20),
+                    (20, 8),
+                    (14, 2),
+                ],
+            );
+        }
+        "window" => {
+            icon_round_rect(hdc, x, y, s, (2, 4, 22, 20), 2);
+            icon_path(hdc, x, y, s, &[(2, 9), (22, 9)]);
+        }
+        "media" => {
+            icon_path(hdc, x, y, s, &[(6, 3), (20, 12), (6, 21), (6, 3)]);
+        }
+        "search" => {
+            icon_circle(hdc, x, y, s, 11, 11, 8);
+            icon_path(hdc, x, y, s, &[(17, 17), (22, 22)]);
+        }
+        "app" | "grid" => {
+            icon_round_rect(hdc, x, y, s, (3, 3, 9, 9), 1);
+            icon_round_rect(hdc, x, y, s, (15, 3, 21, 9), 1);
+            icon_round_rect(hdc, x, y, s, (3, 15, 9, 21), 1);
+            icon_round_rect(hdc, x, y, s, (15, 15, 21, 21), 1);
+        }
+        _ => {
+            icon_circle(hdc, x, y, s, 12, 12, 8);
+        }
+    }
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+/// Physical px of a `logical`-size icon on each connected monitor, deduped.
+unsafe fn icon_sizes(logical: i32) -> Vec<i32> {
+    let mut mons: Vec<(isize, RECT)> = Vec::new();
+    let _ = EnumDisplayMonitors(
+        None,
+        None,
+        Some(bar_mon_enum),
+        LPARAM(&mut mons as *mut _ as isize),
+    );
+    let mut sizes: Vec<i32> = mons
+        .iter()
+        .map(|&(hmon, _)| dpi_px(logical, monitor_dpi(hmon)))
+        .collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
+}
+
+/// Every launcher icon size a connected monitor needs (the popup's own if
+/// none enumerated).
+unsafe fn launcher_icon_sizes() -> Vec<i32> {
+    let sizes = icon_sizes(LA_ICON_CFG.load(Ordering::Relaxed));
+    if sizes.is_empty() {
+        vec![la_icon_px()]
+    } else {
+        sizes
+    }
+}
+
+/// Replace any queued app-icon jobs with one per app at every size in
+/// `sizes` (launcher_icon_sizes). At the popup's own DPI only, the startup
+/// preload ran at 96 (UI_DPI is set only once the popup is placed), so every
+/// icon on a 125%/150% monitor was drawn upscaled from 32 px.
+unsafe fn launcher_queue_app_icons(n: usize, sizes: &[i32]) {
+    let mut q = ICON_QUEUE.lock().unwrap();
+    q.retain(|job| !matches!(job, IconJob::App(..)));
+    for &px in sizes {
+        q.extend((0..n).map(|i| IconJob::App(i, px)));
+    }
+    drop(q);
+    ICON_CV.notify_all();
+}
+
+/// Draw `source`'s icon from `cache` into a `px` box at (x, y). The exact size
+/// is a 1:1 draw (no scaling blur); DrawIconEx composites the icon's own
+/// straight alpha — no premultiply, no halo. Until that size has resolved,
+/// the nearest other cached size is drawn scaled rather than leaving a gap
+/// (a new monitor DPI, a changed icon size), and true is returned so the
+/// caller queues the exact size; the scaled draw lasts one resolve.
+unsafe fn draw_cached_icon(
+    hdc: HDC,
+    cache: &Mutex<IconCache<isize>>,
+    source: &str,
+    stamp: u64,
+    x: i32,
+    y: i32,
+    px: i32,
+) -> bool {
+    let (icon, missing) = {
+        let mut c = cache.lock().unwrap();
+        match c.get(source, px, stamp) {
+            Some(icon) => (icon, false),
+            None => (
+                c.nearest(source, px, stamp, |icon| icon > 1).unwrap_or(0),
+                true,
+            ),
+        }
+    };
+    if icon > 1 {
+        let _ = DrawIconEx(
+            hdc,
+            x,
+            y,
+            HICON(icon as *mut c_void),
+            px,
+            px,
+            0,
+            None,
+            DI_NORMAL,
+        );
+    }
+    missing
+}
+
+unsafe fn launcher_paint(h: HWND) {
+    make_launcher_font();
+    let mut ps = PAINTSTRUCT::default();
+    let win_hdc = BeginPaint(h, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(h, &mut rc);
+    let w = rc.right - rc.left;
+    let ht = rc.bottom - rc.top;
+    // Double buffer: render off-screen, blit once (no bg-wipe flash on scroll).
+    let bb = backbuf_begin(win_hdc, w, ht);
+    let hdc = bb.as_ref().map(|b| b.dc).unwrap_or(win_hdc);
+    let p = pal();
+
+    // Thin 1px frame, then the surface inset inside it (DWM rounds the outer
+    // corners, so this reads as a clean bordered card).
+    let frame = CreateSolidBrush(COLORREF(p.frame));
+    FillRect(hdc, &rc, frame);
+    let _ = DeleteObject(HGDIOBJ(frame.0));
+    let border = popup_border();
+    let inner = RECT {
+        left: rc.left + border,
+        top: rc.top + border,
+        right: rc.right - border,
+        bottom: rc.bottom - border,
+    };
+    let bg = CreateSolidBrush(COLORREF(p.bg));
+    FillRect(hdc, &inner, bg);
+    let _ = DeleteObject(HGDIOBJ(bg.0));
+
+    let font_raw = LAUNCHER_FONT.load(Ordering::Relaxed);
+    let old_font = if font_raw != 0 {
+        Some(SelectObject(hdc, HGDIOBJ(font_raw as *mut c_void)))
+    } else {
+        Some(SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT)))
+    };
+    SetBkMode(hdc, TRANSPARENT);
+
+    let st = LAUNCHER_STATE.lock().unwrap();
+
+    // Query row.
+    let mut qr = RECT {
+        left: la_pad(),
+        top: 0,
+        right: w - la_pad(),
+        bottom: la_header(),
+    };
+    if st.query.is_empty() {
+        SetTextColor(hdc, COLORREF(p.dim));
+        let prompt = if st.window_only {
+            "Switch windows"
+        } else {
+            "Search apps, files and commands…"
+        };
+        let mut v: Vec<u16> = prompt.encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut v,
+            &mut qr,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    } else {
+        SetTextColor(hdc, COLORREF(p.fg));
+        // Trailing caret marks the input (the picker is owner-drawn, no edit ctrl).
+        let mut v: Vec<u16> = format!("{}\u{258f}", st.query).encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut v,
+            &mut qr,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+    // Divider under the query row.
+    let div = RECT {
+        left: la_pad(),
+        top: la_header(),
+        right: w - la_pad(),
+        bottom: la_header() + 1,
+    };
+    let dbrush = CreateSolidBrush(COLORREF(p.divider));
+    FillRect(hdc, &div, dbrush);
+    let _ = DeleteObject(HGDIOBJ(dbrush.0));
+
+    // Result rows: st.scroll drives the viewport (wheel scrolls it; the keyboard
+    // arms keep the selection visible). Wide (Tab) adds Modified/Size/Path columns.
+    let list_top = launcher_list_top(&st);
+    let rows = launcher_rows(&st, ht);
+    let scroll = launcher_scroll(&st, rows);
+    let text_left = la_pad() + 6 + la_icon_px() + 10;
+    // Wide-mode column x's, anchored off the right edge; path gets the big share.
+    let col_path_w = (w as f64 * 0.40) as i32;
+    let path_x = w - la_pad() - 6 - col_path_w;
+    let size_x = path_x - col_size_w();
+    let date_x = size_x - col_date_w();
+    if st.wide {
+        // Dim column headers in the band under the query divider.
+        SetTextColor(hdc, COLORREF(p.dim));
+        let hdr = |x0: i32, x1: i32, label: &str, extra: DRAW_TEXT_FORMAT| {
+            let mut r = RECT {
+                left: x0,
+                top: la_header() + 2,
+                right: x1,
+                bottom: la_header() + 2 + la_colhdr(),
+            };
+            let mut v: Vec<u16> = label.encode_utf16().collect();
+            DrawTextW(
+                hdc,
+                &mut v,
+                &mut r,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | extra,
+            );
+        };
+        hdr(text_left, date_x - 10, "Name", DRAW_TEXT_FORMAT(0));
+        hdr(date_x, size_x - 8, "Modified", DRAW_TEXT_FORMAT(0));
+        hdr(size_x, size_x + col_size_w() - 16, "Size", DT_RIGHT);
+        hdr(path_x, w - la_pad(), "Path", DRAW_TEXT_FORMAT(0));
+    }
+    let mut want: Vec<IconJob> = Vec::new(); // visible app/file icons still missing
+    for vis in 0..rows {
+        let idx = scroll + vis;
+        if idx >= st.filtered.len() {
+            break;
+        }
+        let hit = st.filtered[idx];
+        let top = list_top + vis as i32 * la_row_h();
+        let row = RECT {
+            left: la_pad(),
+            top,
+            right: w - la_pad(),
+            bottom: top + la_row_h(),
+        };
+        if idx == st.sel {
+            // Rounded accent pill, inset from the row edges (omarchy-style).
+            let sel = CreateSolidBrush(COLORREF(p.selbg));
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(p.selbg));
+            let ob = SelectObject(hdc, HGDIOBJ(sel.0));
+            let op = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = RoundRect(
+                hdc,
+                row.left + 4,
+                top + 3,
+                row.right - 4,
+                top + la_row_h() - 3,
+                la_sel_radius(),
+                la_sel_radius(),
+            );
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            let _ = DeleteObject(HGDIOBJ(sel.0));
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            SetTextColor(hdc, COLORREF(p.selfg));
+        } else {
+            SetTextColor(hdc, COLORREF(p.fg));
+        }
+        // Provider-only rows: compact marker/glyph plus one line, no metadata.
+        match hit {
+            Hit::Calc | Hit::Web | Hit::Clipboard(_) | Hit::Emoji(_) => {
+                let keep = if idx == st.sel { p.selfg } else { p.dim };
+                let icon_x = row.left + 6;
+                let icon_y = top + (la_row_h() - la_icon_px()) / 2;
+                if let Hit::Emoji(i) = hit {
+                    let mut gr = RECT {
+                        left: icon_x,
+                        top,
+                        right: icon_x + la_icon_px(),
+                        bottom: top + la_row_h(),
+                    };
+                    SetTextColor(hdc, COLORREF(keep));
+                    let mut glyph: Vec<u16> = st.emoji[i].text.encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        &mut glyph,
+                        &mut gr,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                } else {
+                    let icon = match hit {
+                        Hit::Calc => "calculator",
+                        Hit::Web => "web",
+                        Hit::Clipboard(_) => "clipboard",
+                        _ => "command",
+                    };
+                    draw_builtin_icon(hdc, icon, icon_x, icon_y, la_icon_px(), keep);
+                }
+                let text = match hit {
+                    Hit::Calc => format!("{}   (Enter copies)", st.calc.as_deref().unwrap_or("")),
+                    Hit::Web => format!("Search the web for \u{201c}{}\u{201d}", st.query.trim()),
+                    Hit::Clipboard(i) => st.clipboard[i].replace(['\r', '\n'], " "),
+                    Hit::Emoji(i) => st.emoji[i].name.clone(),
+                    _ => String::new(),
+                };
+                SetTextColor(hdc, COLORREF(if idx == st.sel { p.selfg } else { p.fg }));
+                let mut tr = RECT {
+                    left: text_left,
+                    ..row
+                };
+                let mut v: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut v,
+                    &mut tr,
+                    DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                continue;
+            }
+            _ => {}
+        }
+        // Resolve name + wide-mode meta cells (+ apps' lazy icon).
+        let (name, date_s, size_s, path_s): (&str, String, String, &str) = match hit {
+            Hit::App(i) => {
+                let e = &st.all[i];
+                // App icon, loaded lazily off the UI thread; missing ones queue + pop in.
+                if is_builtin_icon(&e.icon_path) {
+                    let iy = top + (la_row_h() - la_icon_px()) / 2;
+                    draw_builtin_icon(
+                        hdc,
+                        &e.icon_path,
+                        row.left + 6,
+                        iy,
+                        la_icon_px(),
+                        if idx == st.sel { p.selfg } else { p.dim },
+                    );
+                } else {
+                    let iy = top + (la_row_h() - la_icon_px()) / 2;
+                    let px = la_icon_px();
+                    if draw_cached_icon(
+                        hdc,
+                        &ICON_CACHE,
+                        &e.icon_path,
+                        e.stamp,
+                        row.left + 6,
+                        iy,
+                        px,
+                    ) {
+                        want.push(IconJob::App(i, px));
+                    }
+                }
+                (
+                    e.name.as_str(),
+                    String::new(),
+                    String::new(),
+                    e.path.as_str(),
+                )
+            }
+            Hit::Window(i) => {
+                let win = &st.windows[i];
+                // ICON_CACHE by the exe read when the list was built: this
+                // thread is the only one that draws it (so LA_REFRESH can free
+                // it), and a paint no longer opens each row's process.
+                if !win.exe.is_empty() {
+                    let iy = top + (la_row_h() - la_icon_px()) / 2;
+                    let px = la_icon_px();
+                    if draw_cached_icon(hdc, &ICON_CACHE, &win.exe, 0, row.left + 6, iy, px) {
+                        want.push(IconJob::Exe(win.exe.clone(), px));
+                    }
+                }
+                (
+                    win.title.as_str(),
+                    String::new(),
+                    String::new(),
+                    win.exe.as_str(),
+                )
+            }
+            Hit::File(i) => {
+                let f = &st.files[i];
+                let iy = top + (la_row_h() - la_icon_px()) / 2;
+                let px = la_icon_px();
+                if draw_cached_icon(
+                    hdc,
+                    &FILE_ICON_CACHE,
+                    &f.path,
+                    f.stamp(),
+                    row.left + 6,
+                    iy,
+                    px,
+                ) {
+                    want.push(IconJob::File(st.search_gen, i, px));
+                }
+                (
+                    f.name.as_str(),
+                    if f.date > 0.0 {
+                        fmt_oadate(f.date)
+                    } else {
+                        String::new()
+                    },
+                    fmt_size(f.size),
+                    f.path.as_str(),
+                )
+            }
+            // Drawn above (with an early continue).
+            Hit::Calc | Hit::Web | Hit::Clipboard(_) | Hit::Emoji(_) => unreachable!(),
+        };
+        let mut tr = RECT {
+            left: text_left,
+            right: if st.wide { date_x - 10 } else { row.right },
+            ..row
+        };
+        let mut v: Vec<u16> = name.encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut v,
+            &mut tr,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        if st.wide {
+            // Meta cells: dim normally, selection-white on the accent pill.
+            SetTextColor(hdc, COLORREF(if idx == st.sel { p.selfg } else { p.dim }));
+            let cell = |x0: i32, x1: i32, s: &str, extra: DRAW_TEXT_FORMAT| {
+                if s.is_empty() {
+                    return;
+                }
+                let mut r = RECT {
+                    left: x0,
+                    right: x1,
+                    ..row
+                };
+                let mut v: Vec<u16> = s.encode_utf16().collect();
+                DrawTextW(
+                    hdc,
+                    &mut v,
+                    &mut r,
+                    DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | extra,
+                );
+            };
+            cell(date_x, size_x - 8, &date_s, DRAW_TEXT_FORMAT(0));
+            cell(size_x, size_x + col_size_w() - 16, &size_s, DT_RIGHT);
+            cell(path_x, w - la_pad(), path_s, DRAW_TEXT_FORMAT(0));
+        }
+    }
+
+    if let Some(of) = old_font {
+        SelectObject(hdc, of);
+    }
+    // Trim the file-icon LRU here: this is the only thread that draws file
+    // icons and this paint is done with them, and a row still listed (even
+    // scrolled out of view) keeps its icon.
+    {
+        let mut cache = FILE_ICON_CACHE.lock().unwrap();
+        if cache.over_cap() {
+            let listed: std::collections::HashSet<&str> =
+                st.files.iter().map(|f| f.path.as_str()).collect();
+            cache.evict(
+                |src| listed.contains(src),
+                |icon| release_launcher_icon(icon),
+            );
+        }
+    }
+    drop(st);
+    if let Some(b) = bb {
+        backbuf_end(win_hdc, b);
+    }
+    // Queue any visible rows still missing an icon; the icon worker resolves them.
+    if !want.is_empty() {
+        let mut q = ICON_QUEUE.lock().unwrap();
+        for idx in want {
+            if !q.contains(&idx) {
+                q.push_back(idx);
+            }
+        }
+        drop(q);
+        ICON_CV.notify_all();
+    }
+    let _ = EndPaint(h, &ps);
+}
+
+unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_LAUNCHER => {
+            match w.0 {
+                LA_OPEN => {
+                    // Remember what had focus. The picker is NOACTIVATE, but
+                    // hiding it does not synchronously hand foreground back, so
+                    // a paste fired straight after the hide raced focus
+                    // restoration and could land in the wrong window (B-13).
+                    LAUNCHER_PREV_FG.store(GetForegroundWindow().0 as isize, Ordering::Relaxed);
+                    {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        if !st.loaded {
+                            st.all = launcher_enumerate();
+                            st.loaded = true;
+                        }
+                        st.query.clear();
+                        st.sel = 0;
+                        st.scroll = 0;
+                        // A search still in flight from the last session must
+                        // not land under the fresh, empty query.
+                        launcher_cancel_search();
+                        st.files.clear();
+                        let cfg = UI_CFG
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(Config::defaults);
+                        st.windows = if cfg.launcher_source_windows {
+                            launcher_windows()
+                        } else {
+                            Vec::new()
+                        };
+                        st.clipboard = if cfg.launcher_source_clipboard && cfg.clipboard_history {
+                            CLIPBOARD_ITEMS.lock().unwrap().iter().cloned().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        st.emoji = if cfg.launcher_source_emoji && cfg.emoji_picker {
+                            emoji_catalog()
+                        } else {
+                            Vec::new()
+                        };
+                        st.wide = false;
+                        st.window_only = false;
+                        launcher_refilter(&mut st);
+                    }
+                    launcher_show(h);
+                }
+                LA_OPEN_SWITCHER => {
+                    {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        st.query.clear();
+                        launcher_cancel_search();
+                        st.files.clear();
+                        st.windows = launcher_windows();
+                        st.clipboard.clear();
+                        st.emoji.clear();
+                        st.wide = false;
+                        st.window_only = true;
+                        st.scroll = 0;
+                        st.sel = 0;
+                        launcher_refilter(&mut st);
+                        // Row 0 is the window to leave, unless focus is on
+                        // nothing (the #25 sink): then it is the one to go to.
+                        if st.filtered.len() > 1
+                            && GetForegroundWindow().0 as isize
+                                != FOCUS_SINK.load(Ordering::Relaxed)
+                        {
+                            st.sel = 1;
+                        }
+                    }
+                    launcher_show(h);
+                }
+                LA_CLIP_WATCH => clip_watch_sync(h),
+                LA_REFRESH => {
+                    let apps = launcher_enumerate();
+                    let n = apps.len();
+                    let sizes = launcher_icon_sizes();
+                    {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        st.all = apps;
+                        st.loaded = true;
+                        st.sel = 0;
+                        st.scroll = 0;
+                        launcher_refilter(&mut st);
+                        // Free what no row can ask for again: a size no
+                        // monitor uses (launcher_icon_size changed) and an
+                        // app's superseded or removed stamp. Safe here: only
+                        // this thread draws ICON_CACHE, and it is not painting.
+                        // Stamp 0 (UWP ids, switcher exes) goes by size only.
+                        let live: std::collections::HashSet<(&str, u64)> = st
+                            .all
+                            .iter()
+                            .map(|e| (e.icon_path.as_str(), e.stamp))
+                            .collect();
+                        ICON_CACHE.lock().unwrap().retain_live(
+                            |src, px, stamp| {
+                                sizes.contains(&px) && (stamp == 0 || live.contains(&(src, stamp)))
+                            },
+                            |icon| release_launcher_icon(icon),
+                        );
+                    }
+                    // Cached icons are reused (the worker skips hits), so a
+                    // refresh re-extracts only new or changed entries.
+                    launcher_queue_app_icons(n, &sizes);
+                    let _ = InvalidateRect(h, None, BOOL(0));
+                }
+                LA_CHAR => {
+                    // Only the hook's Space arrives here; LA_KEY edits inline.
+                    launcher_edit_query(h, |q| {
+                        if let Some(c) = char::from_u32(l.0 as u32) {
+                            q.push(c);
+                        }
+                    });
+                }
+                LA_KEY => {
+                    // Raw key from the hook: vk | scan<<16 | shift<<32 | caps<<33.
+                    // ToUnicode here (off the hook thread) with a synthetic key
+                    // state, so Shift and CapsLock produce the right character —
+                    // capitals, and the calculator's + * ( ) ^ % symbols.
+                    let vk = (l.0 & 0xFFFF) as u32;
+                    let scan = ((l.0 >> 16) & 0xFFFF) as u32;
+                    let shift = (l.0 >> 32) & 1 != 0;
+                    let caps = (l.0 >> 33) & 1 != 0;
+                    let mut state = [0u8; 256];
+                    if shift {
+                        state[VK_SHIFT.0 as usize] = 0x80;
+                    }
+                    if caps {
+                        state[VK_CAPITAL.0 as usize] = 0x01;
+                    }
+                    // wFlags = 0, not 0x4 (no state change): 0 keeps a pending
+                    // dead key in this thread's buffer, so ´ then e composes é
+                    // on US-Intl / German / French layouts.
+                    let mut buf = [0u16; 8];
+                    let n = ToUnicode(vk, scan, Some(&state), &mut buf, 0);
+                    if n >= 1 {
+                        if let Some(c) = char::decode_utf16(buf[..n as usize].iter().copied())
+                            .next()
+                            .and_then(|r| r.ok())
+                            .filter(|c| *c >= ' ')
+                        {
+                            // Inline, not re-posted as LA_CHAR: a re-post lands
+                            // behind the Space / Backspace / Enter the hook
+                            // already queued, so whenever this thread lagged,
+                            // "cod"+Enter launched the pick for "co".
+                            launcher_edit_query(h, |q| q.push(c));
+                        }
+                    }
+                }
+                LA_BACK => {
+                    launcher_edit_query(h, |q| {
+                        q.pop();
+                    });
+                }
+                LA_UP => {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(h, &mut rc);
+                    {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        if st.sel > 0 {
+                            st.sel -= 1;
+                        }
+                        // Keep the keyboard selection visible in the scrolled viewport.
+                        let rows = launcher_rows(&st, rc.bottom);
+                        if st.sel < launcher_scroll(&st, rows) {
+                            st.scroll = st.sel;
+                        }
+                    }
+                    let _ = InvalidateRect(h, None, BOOL(0));
+                }
+                LA_DOWN => {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(h, &mut rc);
+                    {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        if st.sel + 1 < st.filtered.len() {
+                            st.sel += 1;
+                        }
+                        let rows = launcher_rows(&st, rc.bottom);
+                        if st.sel >= launcher_scroll(&st, rows) + rows {
+                            st.scroll = st.sel + 1 - rows;
+                        }
+                    }
+                    let _ = InvalidateRect(h, None, BOOL(0));
+                }
+                LA_ACTIVATE => {
+                    // Enter: launch the app / open the file / copy the calc result /
+                    // run the web-search fallback.
+                    enum Act {
+                        Open(String),
+                        Copy(String),
+                        Paste(String),
+                        Focus(isize),
+                        Web(String),
+                        None,
+                    }
+                    let action = {
+                        let st = LAUNCHER_STATE.lock().unwrap();
+                        match st.filtered.get(st.sel) {
+                            Some(Hit::App(i)) => st
+                                .all
+                                .get(*i)
+                                .map(|e| {
+                                    launcher_mru_bump(&e.path);
+                                    Act::Open(e.path.clone())
+                                })
+                                .unwrap_or(Act::None),
+                            Some(Hit::File(i)) => st
+                                .files
+                                .get(*i)
+                                .map(|f| {
+                                    launcher_mru_bump(&f.path);
+                                    Act::Open(f.path.clone())
+                                })
+                                .unwrap_or(Act::None),
+                            Some(Hit::Window(i)) => st
+                                .windows
+                                .get(*i)
+                                .map(|win| {
+                                    launcher_mru_bump(&win.exe);
+                                    Act::Focus(win.hwnd)
+                                })
+                                .unwrap_or(Act::None),
+                            Some(Hit::Clipboard(i)) => st
+                                .clipboard
+                                .get(*i)
+                                .cloned()
+                                .map(Act::Paste)
+                                .unwrap_or(Act::None),
+                            Some(Hit::Emoji(i)) => st
+                                .emoji
+                                .get(*i)
+                                .map(|item| Act::Paste(item.text.clone()))
+                                .unwrap_or(Act::None),
+                            Some(Hit::Calc) => st.calc.clone().map(Act::Copy).unwrap_or(Act::None),
+                            Some(Hit::Web) => Act::Web(st.query.trim().to_string()),
+                            None => Act::None,
+                        }
+                    };
+                    // Copy needs the window alive as the clipboard owner; do it
+                    // before closing.
+                    if let Act::Copy(s) = &action {
+                        clipboard_set_text(h, s);
+                    }
+                    launcher_close(h);
+                    match action {
+                        Act::Open(p) => launcher_launch(&p),
+                        Act::Paste(s) => paste_text(h, &s),
+                        Act::Focus(hwnd) => push_cmd(Cmd::ActivateWindow(hwnd)),
+                        Act::Web(q) => launcher_web_search(&q),
+                        _ => {}
+                    }
+                }
+                LA_ACTIVATE_ALT => {
+                    // Shift+Enter on a file: open its containing folder (file selected).
+                    let path = {
+                        let st = LAUNCHER_STATE.lock().unwrap();
+                        match st.filtered.get(st.sel) {
+                            Some(Hit::File(i)) => st.files.get(*i).map(|f| f.path.clone()),
+                            _ => None,
+                        }
+                    };
+                    if let Some(p) = path {
+                        launcher_close(h);
+                        launcher_reveal_in_folder(&p);
+                    }
+                }
+                LA_TAB => {
+                    // Tab toggles the wide column view; resize + recenter in place
+                    // (on the monitor the picker is on) and republish the bounds.
+                    let wide = {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        st.wide = !st.wide;
+                        st.wide
+                    };
+                    let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let wa = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        mi.rcWork
+                    } else {
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: 1920,
+                            bottom: 1080,
+                        }
+                    };
+                    launcher_place(h, wa, wide);
+                }
+                LA_SCROLL => {
+                    // Mouse wheel: scroll the viewport; drag the selection along so
+                    // Enter always acts on a visible row. Skip the repaint entirely
+                    // when nothing changed (short list, or already at either end).
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(h, &mut rc);
+                    let changed = {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        let rows = launcher_rows(&st, rc.bottom);
+                        let maxs = st.filtered.len().saturating_sub(rows);
+                        let cur = launcher_scroll(&st, rows);
+                        let next = if l.0 > 0 {
+                            cur.saturating_sub(1)
+                        } else {
+                            (cur + 1).min(maxs)
+                        };
+                        let old_sel = st.sel;
+                        st.scroll = next;
+                        if !st.filtered.is_empty() {
+                            let last = st.filtered.len() - 1;
+                            st.sel = st.sel.clamp(next, (next + rows - 1).min(last));
+                        }
+                        next != cur || st.sel != old_sel
+                    };
+                    if changed {
+                        let _ = InvalidateRect(h, None, BOOL(0));
+                    }
+                }
+                LA_CLOSE => launcher_close(h),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            // Hover-select. Screen-space move guard: the popup can open (or resize)
+            // under a still cursor, and the synthetic WM_MOUSEMOVE that generates
+            // must not steal the keyboard selection.
+            let mx = (l.0 & 0xFFFF) as i16 as i32;
+            let my = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+            let sx = LAUNCHER_RECT_L.load(Ordering::Relaxed) + mx;
+            let sy = LAUNCHER_RECT_T.load(Ordering::Relaxed) + my;
+            if sx == LAUNCHER_LAST_MX.load(Ordering::Relaxed)
+                && sy == LAUNCHER_LAST_MY.load(Ordering::Relaxed)
+            {
+                return LRESULT(0);
+            }
+            LAUNCHER_LAST_MX.store(sx, Ordering::Relaxed);
+            LAUNCHER_LAST_MY.store(sy, Ordering::Relaxed);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(h, &mut rc);
+            let repaint = {
+                let mut st = LAUNCHER_STATE.lock().unwrap();
+                match launcher_row_hit(&st, rc.bottom, my) {
+                    Some(idx) if idx != st.sel => {
+                        st.sel = idx;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if repaint {
+                let _ = InvalidateRect(h, None, BOOL(0));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            // Click activates the row under the cursor (select, then the same code
+            // path as Enter). Clicks on chrome/padding do nothing.
+            let my = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = GetClientRect(h, &mut rc);
+            let hit = {
+                let mut st = LAUNCHER_STATE.lock().unwrap();
+                match launcher_row_hit(&st, rc.bottom, my) {
+                    Some(idx) => {
+                        st.sel = idx;
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if hit {
+                let _ = PostMessageW(h, WM_LAUNCHER, WPARAM(LA_ACTIVATE), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            clipboard_capture(h);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            launcher_paint(h);
+            LRESULT(0)
+        }
+        // Scale changed under an open popup: re-place it (which re-reads
+        // UI_DPI) and let the next paint rebuild the font.
+        WM_DPICHANGED => {
+            // Two traps here, both hit by the same re-entrancy:
+            //  1. `LAUNCHER_STATE.lock().unwrap().wide` passed as an ARGUMENT
+            //     keeps the guard alive for the whole call. launcher_place ->
+            //     SetWindowPos -> a synchronous WM_DPICHANGED back into this
+            //     arm -> lock() on a std Mutex we already hold = deadlock, on
+            //     the launcher thread, permanently.
+            //  2. Even without that, re-placing from inside the message that
+            //     announced the move recurses. See `request_bar_rebuild` for
+            //     the same problem on the bars.
+            let wide = LAUNCHER_STATE.lock().unwrap().wide;
+            if !POPUP_PLACING.swap(true, Ordering::Relaxed) {
+                launcher_place(h, launcher_target_work_area(), wide);
+                POPUP_PLACING.store(false, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        // Destroyed, it would leave LAUNCHER_OPEN capturing every key.
+        WM_CLOSE => close_to_marker(),
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+/// Launcher thread: registers its class, creates the (hidden) picker window, and
+/// pumps its own message loop. Idle until the hook posts `WM_LAUNCHER`.
+fn launcher_thread() {
+    raise_current_thread(ThreadRole::Launcher);
+    unsafe {
+        let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(launcher_wndproc),
+            hInstance: hinst,
+            hbrBackground: CreateSolidBrush(COLORREF(LAUNCHER_BG)),
+            lpszClassName: w!("astur_launcher"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            w!("astur_launcher"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            la_w(),
+            la_h(),
+            None,
+            None,
+            hinst,
+            None,
+        );
+        let Ok(hwnd) = hwnd else {
+            return;
+        };
+        make_launcher_font();
+        LAUNCHER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        clip_watch_sync(hwnd);
+        // Modern rounded corners on the picker card (Win11; no-op pre-22000).
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+        // COM for the shell enumeration + icon resolution this thread does.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // Enumerate apps now, in the idle window before the first Alt+Space, so the
+        // first open is instant (AppsFolder enumeration can take a beat).
+        {
+            let apps = launcher_enumerate();
+            let n = apps.len();
+            {
+                let mut st = LAUNCHER_STATE.lock().unwrap();
+                st.all = apps;
+                st.loaded = true;
+                launcher_refilter(&mut st);
+            }
+            // Preload every app's icon in the background so the list is fully
+            // iconned before the picker is opened (the parallel icon workers chew
+            // through these while Astur sits idle).
+            launcher_queue_app_icons(n, &launcher_icon_sizes());
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// =========================================================================
+// System / power menu (Alt+Shift+Space): omarchy-style power actions, same
+// hook-driven no-focus model as the launcher. See plan/system-menu.md.
+// =========================================================================
+
+const WM_SYSMENU: u32 = WM_USER + 11;
+const SM_OPEN: usize = 0;
+const SM_UP: usize = 1;
+const SM_DOWN: usize = 2;
+const SM_ACTIVATE: usize = 3;
+const SM_CLOSE: usize = 4;
+const SM_BACK: usize = 5; // up one level (submenu -> root), or close from root
+
+#[inline]
+fn sm_w() -> i32 {
+    dpi_px(SM_W_CFG.load(Ordering::Relaxed), ui_dpi())
+}
+const SYSMENU_HEADER: i32 = 44;
+const SYSMENU_FOOTER: i32 = 34; // hint / confirm banner
+/// Header/footer bands, scaled to the monitor the menu is on.
+#[inline]
+fn sm_header() -> i32 {
+    dpi_px(SYSMENU_HEADER, ui_dpi())
+}
+#[inline]
+fn sm_footer() -> i32 {
+    dpi_px(SYSMENU_FOOTER, ui_dpi())
+}
+
+static SYSMENU_OPEN: AtomicBool = AtomicBool::new(false);
+static SYSMENU_HWND: AtomicIsize = AtomicIsize::new(0);
+// Menu bounds (screen coords), published by sysmenu_layout for the mouse hook's
+// click-outside-dismiss + wheel routing (same scheme as the launcher).
+static SYSMENU_RECT_L: AtomicI32 = AtomicI32::new(0);
+static SYSMENU_RECT_T: AtomicI32 = AtomicI32::new(0);
+static SYSMENU_RECT_R: AtomicI32 = AtomicI32::new(0);
+static SYSMENU_RECT_B: AtomicI32 = AtomicI32::new(0);
+// Hover-select move baseline (see LAUNCHER_LAST_MX).
+static SYSMENU_LAST_MX: AtomicI32 = AtomicI32::new(i32::MIN);
+static SYSMENU_LAST_MY: AtomicI32 = AtomicI32::new(i32::MIN);
+
+#[derive(Clone, PartialEq)]
+enum SysAct {
+    Lock,
+    Sleep,
+    Hibernate,
+    SignOut,
+    Restart,
+    Shutdown,
+    OpenConfig,
+    OpenSettings,
+    Reload,
+    RestartAstur,
+    Screenshot,
+    SetWallpaper(String),
+    Command(String),
+}
+
+#[derive(Clone)]
+enum SysKind {
+    Category(Vec<SysItem>),
+    Action(SysAct, bool),
+}
+
+#[derive(Clone)]
+struct SysItem {
+    label: String,
+    icon: String,
+    kind: SysKind,
+}
+
+fn sys_action(label: &str, icon: &str, act: SysAct, confirm: bool) -> SysItem {
+    SysItem {
+        label: label.to_string(),
+        icon: icon.to_string(),
+        kind: SysKind::Action(act, confirm),
+    }
+}
+
+fn builtin_sys_item(id: &str, wallpaper_dir: &str) -> Option<SysItem> {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "lock" => Some(sys_action("Lock", "lock", SysAct::Lock, false)),
+        "sleep" => Some(sys_action("Sleep", "sleep", SysAct::Sleep, false)),
+        "hibernate" => Some(sys_action("Hibernate", "sleep", SysAct::Hibernate, false)),
+        "sign_out" | "signout" => Some(sys_action("Sign out", "signout", SysAct::SignOut, true)),
+        "restart" => Some(sys_action("Restart", "restart", SysAct::Restart, true)),
+        "shutdown" | "shut_down" => Some(sys_action("Shut down", "power", SysAct::Shutdown, true)),
+        "settings" => Some(sys_action(
+            "Settings",
+            "settings",
+            SysAct::OpenSettings,
+            false,
+        )),
+        "open_config" => Some(sys_action(
+            "Open config folder",
+            "folder",
+            SysAct::OpenConfig,
+            false,
+        )),
+        "reload" => Some(sys_action(
+            "Reload configuration",
+            "reload",
+            SysAct::Reload,
+            false,
+        )),
+        "restart_astur" => Some(sys_action(
+            "Restart Astur",
+            "restart",
+            SysAct::RestartAstur,
+            true,
+        )),
+        "screenshot" => Some(sys_action(
+            "Screenshot",
+            "screenshot",
+            SysAct::Screenshot,
+            false,
+        )),
+        "wallpapers" | "wallpaper" => {
+            let items = wallpaper_items(wallpaper_dir);
+            (!items.is_empty()).then(|| SysItem {
+                label: "Wallpaper".to_string(),
+                icon: "wallpaper".to_string(),
+                kind: SysKind::Category(items),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn wallpaper_items(configured: &str) -> Vec<SysItem> {
+    let dir = if configured.trim().is_empty() {
+        config_path("ASTUR_WALLPAPERS", "wallpapers")
+    } else {
+        std::path::PathBuf::from(configured)
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SysItem> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+            if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp") {
+                return None;
+            }
+            let label = path.file_stem()?.to_string_lossy().into_owned();
+            Some(SysItem {
+                label,
+                icon: path.to_string_lossy().into_owned(),
+                kind: SysKind::Action(
+                    SysAct::SetWallpaper(path.to_string_lossy().into_owned()),
+                    false,
+                ),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
+    out
+}
+
+fn build_system_root() -> Vec<SysItem> {
+    let cfg = UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(Config::defaults);
+    let mut power: Vec<SysItem> = cfg
+        .system_power_items
+        .iter()
+        .filter_map(|id| builtin_sys_item(id, &cfg.wallpaper_dir))
+        .collect();
+    let mut setup: Vec<SysItem> = cfg
+        .system_setup_items
+        .iter()
+        .filter_map(|id| builtin_sys_item(id, &cfg.wallpaper_dir))
+        .collect();
+    let mut extras: Vec<(String, Vec<SysItem>)> = Vec::new();
+    for action in cfg.system_actions {
+        let category = action.category.clone();
+        let item = SysItem {
+            label: action.label,
+            icon: action.icon,
+            kind: SysKind::Action(SysAct::Command(action.target), action.confirm),
+        };
+        if category.eq_ignore_ascii_case("power") {
+            power.push(item);
+        } else if category.eq_ignore_ascii_case("setup") {
+            setup.push(item);
+        } else if let Some((_, items)) = extras
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&category))
+        {
+            items.push(item);
+        } else {
+            extras.push((category, vec![item]));
+        }
+    }
+    let mut root = Vec::new();
+    if !power.is_empty() {
+        root.push(SysItem {
+            label: "Power".to_string(),
+            icon: "power-circle".to_string(),
+            kind: SysKind::Category(power),
+        });
+    }
+    if !setup.is_empty() {
+        root.push(SysItem {
+            label: "Setup".to_string(),
+            icon: "setup".to_string(),
+            kind: SysKind::Category(setup),
+        });
+    }
+    for (label, items) in extras {
+        root.push(SysItem {
+            label,
+            icon: "command".to_string(),
+            kind: SysKind::Category(items),
+        });
+    }
+    root
+}
+
+struct SysMenuState {
+    items: Vec<SysItem>,
+    title: String,
+    sel: usize,
+    confirm: bool,
+    stack: Vec<(String, Vec<SysItem>)>,
+}
+static SYSMENU_STATE: Mutex<SysMenuState> = Mutex::new(SysMenuState {
+    items: Vec::new(),
+    title: String::new(),
+    sel: 0,
+    confirm: false,
+    stack: Vec::new(),
+});
+/// A custom system-menu icon, from SYSMENU_ICON_CACHE keyed by (source, px,
+/// stamp). Keyed on the source alone it kept the first size it resolved at,
+/// so the menu opened on a monitor of another scale drew it rescaled.
+unsafe fn sysmenu_custom_icon(source: &str) -> isize {
+    if source.is_empty()
+        || (!std::path::Path::new(source).exists() && !source.starts_with("shell:"))
+    {
+        return 0;
+    }
+    let px = la_icon_px();
+    let stamp = icon_stamp(source);
+    if let Some(icon) = SYSMENU_ICON_CACHE.lock().unwrap().get(source, px, stamp) {
+        return icon;
+    }
+    // Resolved on this thread, outside the lock, as before.
+    let icon = load_icon(source, px);
+    let sizes = launcher_icon_sizes();
+    // One guard for the rest: re-locking inside a `match` on a lock()
+    // temporary self-deadlocks, since the temporary lives to the match's end.
+    let mut cache = SYSMENU_ICON_CACHE.lock().unwrap();
+    // This source at a size no monitor uses or an older stamp is never asked
+    // for again. Free now: only this thread draws these, and DrawIconEx has
+    // finished with any it drew earlier in this paint.
+    cache.retain_live(
+        |src, p, s| src != source || (s == stamp && sizes.contains(&p)),
+        |old| release_launcher_icon(old),
+    );
+    match cache.insert(source, px, stamp, icon, 0) {
+        Some(dup) => {
+            release_launcher_icon(dup);
+            cache.get(source, px, stamp).unwrap_or(0)
+        }
+        None => icon,
+    }
+}
+/// Enable SeShutdownPrivilege on our token (required by ExitWindowsEx for reboot/
+/// shutdown). Lazy — only when a power action fires, never at startup.
+unsafe fn enable_shutdown_priv() {
+    let mut tok = HANDLE::default();
+    if OpenProcessToken(
+        GetCurrentProcess(),
+        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+        &mut tok,
+    )
+    .is_err()
+    {
+        return;
+    }
+    let mut luid = LUID::default();
+    if LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut luid).is_ok() {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let _ = AdjustTokenPrivileges(tok, BOOL(0), Some(&tp), 0, None, None);
+    }
+    let _ = CloseHandle(tok);
+}
+
+unsafe fn reload_config_now() {
+    match load_config() {
+        Ok(cfg) => apply_config_full(cfg),
+        Err(e) => log_error!("config reload skipped, current settings kept: {e}"),
+    }
+}
+
+/// `cfg` applied to every part of Astur, the bars rebuilt.
+unsafe fn apply_config_full(cfg: Config) {
+    apply_hook_config(&cfg);
+    apply_theme(&cfg);
+    apply_bar_statics(&cfg);
+    let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
+    if launcher != 0 {
+        let _ = PostMessageW(
+            hwnd_from(launcher),
+            WM_LAUNCHER,
+            WPARAM(LA_REFRESH),
+            LPARAM(0),
+        );
+    }
+    // Full, never diffed: an explicit reload (IPC, system menu, extra hotkey)
+    // is the user's recovery tool for windows left mis-styled.
+    push_cmd(Cmd::Reload(Box::new(cfg), true));
+    let hm = MARKER_HWND.load(Ordering::Relaxed);
+    if hm != 0 {
+        let _ = PostMessageW(hwnd_from(hm), WM_RELOAD, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe fn sysmenu_exec(act: SysAct) {
+    match act {
+        SysAct::Lock => {
+            let _ = LockWorkStation();
+        }
+        SysAct::Sleep => {
+            let _ = SetSuspendState(BOOLEAN(0), BOOLEAN(0), BOOLEAN(0));
+        }
+        SysAct::Hibernate => {
+            let _ = SetSuspendState(BOOLEAN(1), BOOLEAN(0), BOOLEAN(0));
+        }
+        SysAct::SignOut => {
+            let _ = ExitWindowsEx(EWX_LOGOFF | EWX_FORCEIFHUNG, SHUTDOWN_REASON(0));
+        }
+        SysAct::Restart => {
+            enable_shutdown_priv();
+            let _ = ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHUTDOWN_REASON(0));
+        }
+        SysAct::Shutdown => {
+            enable_shutdown_priv();
+            let _ = ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCEIFHUNG, SHUTDOWN_REASON(0));
+        }
+        SysAct::OpenSettings => tray_open_settings(),
+        SysAct::OpenConfig => {
+            if let Some(dir) = config_path("ASTUR_CONFIG", "astur.conf").parent() {
+                launcher_launch(&dir.to_string_lossy());
+            }
+        }
+        SysAct::Reload => reload_config_now(),
+        SysAct::RestartAstur => {
+            if let Ok(exe) = std::env::current_exe() {
+                // Explicit hand-off: the replacement waits for this PID to exit
+                // before claiming the single-instance lock, so the two never
+                // manage the same windows at once. Spawned before the restore,
+                // which the exit watchdog may end this process inside (a hung
+                // app): the restart still happens. Its wait (10 s cap) is well
+                // past that bound. No replacement (exe gone, AV block): keep
+                // running rather than leave the desktop with no WM.
+                match std::process::Command::new(&exe)
+                    .arg("--wait-for-pid")
+                    .arg(std::process::id().to_string())
+                    .spawn()
+                {
+                    Ok(_) => {
+                        restore_all_windows();
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        log_error!(
+                            "restart: could not start {}: {e}; still running",
+                            exe.display()
+                        );
+                        // Settings closed on the click, so say so. Its own
+                        // thread: the caller is a UI-thread wndproc, where a
+                        // modal loop must not run.
+                        let text = format!(
+                            "Astur could not restart ({e}) and is still running.\n\n\
+                             A changed config folder is saved; it moves the next time Astur starts."
+                        );
+                        // Not spawn_named: its panic would abort Astur; the
+                        // log above is the fallback.
+                        let _ = std::thread::Builder::new()
+                            .name("restart-failed".to_string())
+                            .spawn(move || unsafe { message_box(&text) });
+                    }
+                }
+            }
+        }
+        SysAct::Screenshot => launcher_launch("ms-screenclip:"),
+        SysAct::SetWallpaper(path) => queue_wallpaper(&path),
+        SysAct::Command(target) => launcher_launch(&target),
+    }
+}
+/// Size + center the menu to the current level's row count, then repaint.
+unsafe fn sysmenu_layout(h: HWND) {
+    let n = SYSMENU_STATE.lock().unwrap().items.len() as i32;
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    // Same rule as the launcher: adopt the monitor's scale before reading any
+    // metric.
+    set_ui_dpi(dpi_at(pt));
+    let wa = work_area_at(pt);
+    let hgt = sm_header() + 6 + n * la_row_h() + sm_footer() + 6;
+    let x = (wa.left + wa.right) / 2 - sm_w() / 2;
+    let y = (wa.top + wa.bottom) / 2 - hgt / 2;
+    let _ = SetWindowPos(h, HWND_TOPMOST, x, y, sm_w(), hgt, SWP_NOACTIVATE);
+    shape_popup(h, sm_w(), hgt);
+    // Publish bounds for the hook's click-outside dismiss + wheel routing, and
+    // re-seed the hover baseline (the menu just moved/resized under the cursor).
+    SYSMENU_RECT_L.store(x, Ordering::Relaxed);
+    SYSMENU_RECT_T.store(y, Ordering::Relaxed);
+    SYSMENU_RECT_R.store(x + sm_w(), Ordering::Relaxed);
+    SYSMENU_RECT_B.store(y + hgt, Ordering::Relaxed);
+    SYSMENU_LAST_MX.store(pt.x, Ordering::Relaxed);
+    SYSMENU_LAST_MY.store(pt.y, Ordering::Relaxed);
+    let _ = InvalidateRect(h, None, BOOL(0));
+}
+
+/// Menu-row index under a client-space `y` (rows sit under the title, fixed pitch).
+fn sysmenu_row_hit(n: usize, y: i32) -> Option<usize> {
+    let top = sm_header() + 6;
+    if y < top {
+        return None;
+    }
+    let i = ((y - top) / la_row_h()) as usize;
+    (i < n).then_some(i)
+}
+
+unsafe fn sysmenu_show(h: HWND) {
+    {
+        let mut st = SYSMENU_STATE.lock().unwrap();
+        st.items = build_system_root();
+        if st.items.is_empty() {
+            st.items.push(sys_action(
+                "Settings",
+                "settings",
+                SysAct::OpenSettings,
+                false,
+            ));
+        }
+        st.title = "System".to_string();
+        st.sel = 0;
+        st.confirm = false;
+        st.stack.clear();
+    }
+    sysmenu_layout(h);
+    apply_acrylic(h, ACRYLIC_ON.load(Ordering::Relaxed));
+    let _ = ShowWindow(h, SW_SHOWNA);
+}
+
+unsafe fn sysmenu_close(h: HWND) {
+    let _ = ShowWindow(h, SW_HIDE);
+    SYSMENU_OPEN.store(false, Ordering::Relaxed);
+    let mut st = SYSMENU_STATE.lock().unwrap();
+    st.items.clear();
+    st.title.clear();
+    st.sel = 0;
+    st.confirm = false;
+    st.stack.clear();
+}
+
+unsafe fn sysmenu_paint(h: HWND) {
+    make_launcher_font();
+    let mut ps = PAINTSTRUCT::default();
+    let win_hdc = BeginPaint(h, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(h, &mut rc);
+    let w = rc.right - rc.left;
+    // Double buffer (see launcher_paint) — no bg-wipe flash on wheel/hover.
+    let bb = backbuf_begin(win_hdc, w, rc.bottom - rc.top);
+    let hdc = bb.as_ref().map(|b| b.dc).unwrap_or(win_hdc);
+    let p = pal();
+
+    let frame = CreateSolidBrush(COLORREF(p.frame));
+    FillRect(hdc, &rc, frame);
+    let _ = DeleteObject(HGDIOBJ(frame.0));
+    let border = popup_border();
+    let inner = RECT {
+        left: rc.left + border,
+        top: rc.top + border,
+        right: rc.right - border,
+        bottom: rc.bottom - border,
+    };
+    let bg = CreateSolidBrush(COLORREF(p.bg));
+    FillRect(hdc, &inner, bg);
+    let _ = DeleteObject(HGDIOBJ(bg.0));
+
+    let font_raw = LAUNCHER_FONT.load(Ordering::Relaxed);
+    let old_font = if font_raw != 0 {
+        Some(SelectObject(hdc, HGDIOBJ(font_raw as *mut c_void)))
+    } else {
+        None
+    };
+    SetBkMode(hdc, TRANSPARENT);
+
+    let st = SYSMENU_STATE.lock().unwrap();
+    SetTextColor(hdc, COLORREF(p.dim));
+    let mut tr = RECT {
+        left: la_pad(),
+        top: 0,
+        right: w - la_pad(),
+        bottom: sm_header(),
+    };
+    let mut tv: Vec<u16> = st.title.encode_utf16().collect();
+    DrawTextW(
+        hdc,
+        &mut tv,
+        &mut tr,
+        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let div = RECT {
+        left: la_pad(),
+        top: sm_header(),
+        right: w - la_pad(),
+        bottom: sm_header() + 1,
+    };
+    let db = CreateSolidBrush(COLORREF(p.divider));
+    FillRect(hdc, &div, db);
+    let _ = DeleteObject(HGDIOBJ(db.0));
+
+    for (i, item) in st.items.iter().enumerate() {
+        let top = sm_header() + 6 + i as i32 * la_row_h();
+        let row = RECT {
+            left: la_pad(),
+            top,
+            right: w - la_pad(),
+            bottom: top + la_row_h(),
+        };
+        if i == st.sel {
+            let sel = CreateSolidBrush(COLORREF(p.selbg));
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(p.selbg));
+            let ob = SelectObject(hdc, HGDIOBJ(sel.0));
+            let op = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = RoundRect(
+                hdc,
+                row.left + 4,
+                top + 3,
+                row.right - 4,
+                top + la_row_h() - 3,
+                la_sel_radius(),
+                la_sel_radius(),
+            );
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            let _ = DeleteObject(HGDIOBJ(sel.0));
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            SetTextColor(hdc, COLORREF(p.selfg));
+        } else {
+            SetTextColor(hdc, COLORREF(p.fg));
+        }
+        let icon_x = row.left + 10;
+        let icon_y = top + (la_row_h() - la_icon_px()) / 2;
+        let icon_color = if i == st.sel { p.selfg } else { p.dim };
+        let custom = sysmenu_custom_icon(&item.icon);
+        if custom > 1 {
+            let _ = DrawIconEx(
+                hdc,
+                icon_x,
+                icon_y,
+                HICON(custom as *mut c_void),
+                la_icon_px(),
+                la_icon_px(),
+                0,
+                None,
+                DI_NORMAL,
+            );
+        } else {
+            draw_builtin_icon(hdc, &item.icon, icon_x, icon_y, la_icon_px(), icon_color);
+        }
+        let mut r = RECT {
+            left: row.left + 20 + la_icon_px(),
+            ..row
+        };
+        let mut v: Vec<u16> = item.label.encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut v,
+            &mut r,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        // Chevron marks a category (drills into a submenu).
+        if matches!(&item.kind, SysKind::Category(_)) {
+            let mut cr = RECT {
+                left: row.left,
+                top,
+                right: row.right - 12,
+                bottom: top + la_row_h(),
+            };
+            let mut cv: Vec<u16> = "\u{203a}".encode_utf16().collect();
+            DrawTextW(
+                hdc,
+                &mut cv,
+                &mut cr,
+                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_RIGHT,
+            );
+        }
+    }
+
+    let fy = rc.bottom - sm_footer();
+    let label = if st.confirm {
+        format!(
+            "Press Enter again to {}  \u{2022}  Esc cancels",
+            st.items[st.sel].label.to_ascii_lowercase()
+        )
+    } else if st.stack.is_empty() {
+        "Up/Down  \u{2022}  Enter open  \u{2022}  Esc close".to_string()
+    } else {
+        "Up/Down  \u{2022}  Enter run  \u{2022}  \u{2190}/Esc back".to_string()
+    };
+    SetTextColor(hdc, COLORREF(if st.confirm { p.selbg } else { p.dim }));
+    let mut fr = RECT {
+        left: la_pad(),
+        top: fy,
+        right: w - la_pad(),
+        bottom: rc.bottom,
+    };
+    let mut fv: Vec<u16> = label.encode_utf16().collect();
+    DrawTextW(
+        hdc,
+        &mut fv,
+        &mut fr,
+        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if let Some(of) = old_font {
+        SelectObject(hdc, of);
+    }
+    drop(st);
+    if let Some(b) = bb {
+        backbuf_end(win_hdc, b);
+    }
+    let _ = EndPaint(h, &ps);
+}
+
+unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_SYSMENU => {
+            match w.0 {
+                SM_OPEN => sysmenu_show(h),
+                SM_UP => {
+                    {
+                        let mut st = SYSMENU_STATE.lock().unwrap();
+                        st.confirm = false;
+                        if st.sel > 0 {
+                            st.sel -= 1;
+                        }
+                    }
+                    let _ = InvalidateRect(h, None, BOOL(0));
+                }
+                SM_DOWN => {
+                    {
+                        let mut st = SYSMENU_STATE.lock().unwrap();
+                        st.confirm = false;
+                        let n = st.items.len();
+                        if st.sel + 1 < n {
+                            st.sel += 1;
+                        }
+                    }
+                    let _ = InvalidateRect(h, None, BOOL(0));
+                }
+                SM_ACTIVATE => {
+                    enum Nav {
+                        Drill,
+                        Confirm,
+                        Run(SysAct),
+                    }
+                    let nav = {
+                        let mut st = SYSMENU_STATE.lock().unwrap();
+                        let Some(item) = st.items.get(st.sel).cloned() else {
+                            return LRESULT(0);
+                        };
+                        match item.kind {
+                            SysKind::Category(sub) => {
+                                let old_title = std::mem::replace(&mut st.title, item.label);
+                                let old_items = std::mem::replace(&mut st.items, sub);
+                                st.stack.push((old_title, old_items));
+                                st.sel = 0;
+                                st.confirm = false;
+                                Nav::Drill
+                            }
+                            SysKind::Action(act, needs_confirm) => {
+                                if needs_confirm && !st.confirm {
+                                    st.confirm = true;
+                                    Nav::Confirm
+                                } else {
+                                    Nav::Run(act)
+                                }
+                            }
+                        }
+                    };
+                    match nav {
+                        Nav::Drill => sysmenu_layout(h),
+                        Nav::Confirm => {
+                            let _ = InvalidateRect(h, None, BOOL(0));
+                        }
+                        Nav::Run(action) => {
+                            sysmenu_close(h);
+                            sysmenu_exec(action);
+                        }
+                    }
+                }
+                SM_BACK => {
+                    enum Back {
+                        Repaint,
+                        Layout,
+                        Close,
+                    }
+                    let action = {
+                        let mut st = SYSMENU_STATE.lock().unwrap();
+                        if st.confirm {
+                            st.confirm = false;
+                            Back::Repaint
+                        } else if let Some((title, items)) = st.stack.pop() {
+                            st.title = title;
+                            st.items = items;
+                            st.sel = 0;
+                            Back::Layout
+                        } else {
+                            Back::Close
+                        }
+                    };
+                    match action {
+                        Back::Repaint => {
+                            let _ = InvalidateRect(h, None, BOOL(0));
+                        }
+                        Back::Layout => sysmenu_layout(h),
+                        Back::Close => sysmenu_close(h),
+                    }
+                }
+                SM_CLOSE => {
+                    let cancel_only = {
+                        let mut st = SYSMENU_STATE.lock().unwrap();
+                        if st.confirm {
+                            st.confirm = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cancel_only {
+                        let _ = InvalidateRect(h, None, BOOL(0));
+                    } else {
+                        sysmenu_close(h);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            // Hover-select (same move guard as the launcher). A selection change
+            // also disarms a pending confirm — confirm belongs to the armed row.
+            let mx = (l.0 & 0xFFFF) as i16 as i32;
+            let my = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+            let sx = SYSMENU_RECT_L.load(Ordering::Relaxed) + mx;
+            let sy = SYSMENU_RECT_T.load(Ordering::Relaxed) + my;
+            if sx == SYSMENU_LAST_MX.load(Ordering::Relaxed)
+                && sy == SYSMENU_LAST_MY.load(Ordering::Relaxed)
+            {
+                return LRESULT(0);
+            }
+            SYSMENU_LAST_MX.store(sx, Ordering::Relaxed);
+            SYSMENU_LAST_MY.store(sy, Ordering::Relaxed);
+            let repaint = {
+                let mut st = SYSMENU_STATE.lock().unwrap();
+                match sysmenu_row_hit(st.items.len(), my) {
+                    Some(i) if i != st.sel => {
+                        st.sel = i;
+                        st.confirm = false;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if repaint {
+                let _ = InvalidateRect(h, None, BOOL(0));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            // Click = select + the same activate path as Enter (drill a category,
+            // arm/execute a confirm-gated action, run a plain action).
+            let my = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+            let hit = {
+                let mut st = SYSMENU_STATE.lock().unwrap();
+                match sysmenu_row_hit(st.items.len(), my) {
+                    Some(i) => {
+                        if i != st.sel {
+                            st.sel = i;
+                            st.confirm = false;
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if hit {
+                let _ = PostMessageW(h, WM_SYSMENU, WPARAM(SM_ACTIVATE), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            sysmenu_paint(h);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            // Same re-entrancy guard as the launcher: sysmenu_layout moves the
+            // window, which can deliver this message again from inside it.
+            if !POPUP_PLACING.swap(true, Ordering::Relaxed) {
+                sysmenu_layout(h);
+                POPUP_PLACING.store(false, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        // Destroyed, it would leave SYSMENU_OPEN capturing every key.
+        WM_CLOSE => close_to_marker(),
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+/// System-menu thread: registers its class, creates the hidden popup, pumps its own
+/// message loop. Idle until the keyboard hook posts `WM_SYSMENU`.
+fn sysmenu_thread() {
+    unsafe {
+        let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(sysmenu_wndproc),
+            hInstance: hinst,
+            hbrBackground: CreateSolidBrush(COLORREF(LAUNCHER_BG)),
+            lpszClassName: w!("astur_sysmenu"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            w!("astur_sysmenu"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            sm_w(),
+            400,
+            None,
+            None,
+            hinst,
+            None,
+        );
+        let Ok(hwnd) = hwnd else {
+            return;
+        };
+        make_launcher_font();
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        SYSMENU_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// #25: Astur's keyboard target while its focus is on nothing
+/// (claim_empty_focus). Hidden, never shown, own thread, so keys and IME
+/// typed into "nothing" never run on the hook (main) thread. 0 until made.
+static FOCUS_SINK: AtomicIsize = AtomicIsize::new(0);
+
+/// Keys die here, which is the point. Alt+F4 (WM_CLOSE) must not destroy it;
+/// F10 / Right Alt (SC_KEYMENU) must not enter menu mode or beep.
+unsafe extern "system" fn sink_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (w.0 & 0xFFF0) as u32 == SC_KEYMENU) {
+        return LRESULT(0);
+    }
+    DefWindowProcW(h, msg, w, l)
+}
+
+fn focus_sink_thread() {
+    unsafe {
+        let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(sink_wndproc),
+            hInstance: hinst,
+            lpszClassName: w!("astur_sink"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        // Not NOACTIVATE: it must take the foreground. TOOLWINDOW: no taskbar
+        // or Alt+Tab entry.
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("astur_sink"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return;
+        };
+        FOCUS_SINK.store(hwnd.0 as isize, Ordering::Relaxed);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// =========================================================================
+// System tray icon (Astur Full): the control surface when there's no console.
+// Left/double-click -> Settings; right-click -> Settings / Quit. Quit restores
+// all managed windows then exits. See plan/editions.md.
+// =========================================================================
+
+const WM_TRAY: u32 = WM_USER + 20;
+const TRAY_SETTINGS: usize = 1;
+const TRAY_QUIT: usize = 2;
+
+// The Astur logo (site favicon, 32x32 transparent), embedded so the tray icon needs
+// no external file or resource compiler.
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
+
+/// Build the tray HICON from the embedded PNG (Win10/11 accept PNG icon bits).
+/// Falls back to the stock application icon if creation fails.
+unsafe fn tray_icon() -> HICON {
+    CreateIconFromResourceEx(TRAY_ICON_PNG, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
+        .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
+}
+
+unsafe fn tray_add(hwnd: HWND) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: tray_icon(),
+        ..Default::default()
+    };
+    for (i, c) in "Astur".encode_utf16().enumerate().take(127) {
+        nid.szTip[i] = c;
+    }
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn tray_remove(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+/// Launch the sibling settings GUI (`astur-settings.exe` next to this exe),
+/// or bring the open one forward: a second instance exits on its
+/// single-instance lock with no window, so with Settings on another
+/// workspace, minimised or behind, the click looked dead. ActivateWindow
+/// switches to its workspace, restores and focuses it. The exe check keeps
+/// a same-titled window (FindWindowW ignores case: the "Astur settings"
+/// error box below) from matching.
+unsafe fn tray_open_settings() {
+    let open = FindWindowW(PCWSTR::null(), w!("Astur Settings")).unwrap_or_default();
+    if !open.0.is_null() && window_exe(open).is_some_and(|e| floats_by_default(&e)) {
+        push_cmd(Cmd::ActivateWindow(open.0 as isize));
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else { return };
+    let path = dir.join("astur-settings.exe");
+    let Err(error) = std::process::Command::new(&path).spawn() else {
+        return;
+    };
+    let message = format!(
+        "Could not open settings GUI.\r\n\r\nExpected:\r\n{}\r\n\r\n{}\r\n\r\nSource build:\r\ncargo build --release",
+        path.display(),
+        error
+    );
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = MessageBoxW(
+        None,
+        PCWSTR(text.as_ptr()),
+        w!("Astur settings"),
+        MB_OK | MB_ICONERROR,
+    );
+}
+
+/// `tray_open_settings` on its own thread. The tray window lives on the main
+/// thread, which pumps the low-level hooks: process creation there (image
+/// load, AV scan; an estimated 5-50 ms, not measured) stalled every mouse and
+/// key event for its duration. The error MessageBox runs its own modal loop,
+/// so it is fine on the worker.
+unsafe fn tray_open_settings_async() {
+    let spawned = std::thread::Builder::new()
+        .name("tray-settings".to_string())
+        .spawn(|| unsafe { tray_open_settings() });
+    if spawned.is_err() {
+        tray_open_settings();
+    }
+}
+
+unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_TRAY {
+        // Classic NOTIFYICON callback: lParam low word = the mouse message.
+        let event = (l.0 as u32) & 0xFFFF;
+        if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+            tray_open_settings_async();
+        } else if event == WM_RBUTTONUP {
+            if let Ok(menu) = CreatePopupMenu() {
+                let s1: Vec<u16> = "Settings\0".encode_utf16().collect();
+                let s2: Vec<u16> = "Quit\0".encode_utf16().collect();
+                let _ = AppendMenuW(menu, MF_STRING, TRAY_SETTINGS, PCWSTR(s1.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, TRAY_QUIT, PCWSTR(s2.as_ptr()));
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                // Required so the menu dismisses when you click elsewhere.
+                let _ = SetForegroundWindow(h);
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    pt.x,
+                    pt.y,
+                    0,
+                    h,
+                    None,
+                );
+                let _ = DestroyMenu(menu);
+                match cmd.0 as usize {
+                    TRAY_SETTINGS => tray_open_settings_async(),
+                    TRAY_QUIT => {
+                        tray_remove(h);
+                        rsb_close();
+                        restore_all_windows();
+                        PostQuitMessage(0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(h, msg, w, l)
+}
+
+/// Register + create the hidden tray window and add the tray icon. Returns its HWND.
+unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(tray_wndproc),
+        hInstance: hinst,
+        lpszClassName: w!("astur_tray"),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        w!("astur_tray"),
+        w!("Okna"),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        hinst,
+        None,
+    )
+    .ok()?;
+    tray_add(hwnd);
+    Some(hwnd)
+}
+
+// =========================================================================
+// Command line
+// =========================================================================
+// Astur is a GUI-subsystem process, so these answer through the console that
+// launched them (when there is one) and, for `--check`, a file as well.
+
+const CLI_HELP: &str = r"Okna - window manager for Windows 10/11
+
+Usage: okna.exe [option]
+
+  (no option)          run the window manager
+  --check              print a diagnostics report (version, DPI awareness,
+                       monitors + their DPI, config paths, log path) and
+                       save it next to the config
+  --version            print the version
+  --help               print this
+  --wait-for-pid <pid> wait for that process to exit, then run (used by the
+                       tray's Restart so two instances never overlap)
+
+Config: okna.conf and navbar.conf in %APPDATA%\Okna, or in the data folder
+        next to okna.exe when okna.portable is present
+Log:    okna.log in the same folder (set log_level in okna.conf)
+";
+
+enum CliAction {
+    Run,
+    Check,
+    Version,
+    Help,
+    WaitForPid(u32),
+}
+
+fn parse_args() -> CliAction {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--check" | "-check" | "/check") => CliAction::Check,
+        Some("--version" | "-V") => CliAction::Version,
+        Some("--help" | "-h" | "-?" | "/?") => CliAction::Help,
+        Some("--wait-for-pid") => match args.next().and_then(|v| v.parse().ok()) {
+            Some(pid) => CliAction::WaitForPid(pid),
+            None => CliAction::Run,
+        },
+        _ => CliAction::Run,
+    }
+}
+
+unsafe fn message_box(message: &str) {
+    let text: Vec<u16> = message
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let _ = MessageBoxW(
+        None,
+        PCWSTR(text.as_ptr()),
+        w!("Okna"),
+        MB_OK | MB_ICONERROR,
+    );
+}
+
+// =========================================================================
+// Single-instance guard
+// =========================================================================
+// Astur ships as a portable exe with no installer, so double-launching it is a
+// normal accident — and two managers is not a degraded experience, it is a
+// broken one: two LL hook chains (every Cmd pushed twice, Alt suppressed
+// twice), two sets of per-monitor bars stacked on each other, two managers
+// issuing conflicting SetWindowPos/SW_HIDE for the same HWNDs, and two crash-
+// rescue files racing on the same path.
+//
+// A named mutex in the Local\ namespace scopes this per user session, which is
+// what we want: two people fast-user-switched on one machine each get their
+// own Astur.
+
+const INSTANCE_MUTEX: PCWSTR = w!(r"Local\okna.instance");
+
+/// Held for the process lifetime by the owning instance. Never released
+/// explicitly — the kernel drops it when the process exits, including on a
+/// crash or a kill, which is exactly the behaviour we want.
+static INSTANCE_LOCK: AtomicIsize = AtomicIsize::new(0);
+
+/// Take the single-instance lock. `false` = another Astur already owns it.
+unsafe fn claim_single_instance() -> bool {
+    let Ok(handle) = CreateMutexW(None, true, INSTANCE_MUTEX) else {
+        return true; // cannot create the mutex: do not block the user's WM
+    };
+    // CreateMutexW succeeds either way; ERROR_ALREADY_EXISTS is how it says
+    // somebody else owns it.
+    if windows::Win32::Foundation::GetLastError()
+        == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
+    {
+        let _ = CloseHandle(handle);
+        return false;
+    }
+    INSTANCE_LOCK.store(handle.0 as isize, Ordering::Relaxed);
+    true
+}
+
+/// Probe without taking it (used by `--check`).
+unsafe fn instance_already_running() -> bool {
+    // If WE hold it, the answer is no. Without this the running WM's own
+    // startup report says "a second Astur is running" and points at itself —
+    // a false alarm in exactly the diagnostic people would paste into a bug
+    // report.
+    if INSTANCE_LOCK.load(Ordering::Relaxed) != 0 {
+        return false;
+    }
+    match OpenMutexW(
+        SYNCHRONIZATION_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0),
+        false,
+        INSTANCE_MUTEX,
+    ) {
+        Ok(h) => {
+            let _ = CloseHandle(h);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Restart hand-off: the replacement waits for the old process to exit before
+/// claiming the instance lock, so the two never overlap. Bounded so a wedged
+/// predecessor cannot stop the restart entirely.
+unsafe fn wait_for_predecessor(pid: u32) {
+    let Ok(handle) = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        false,
+        pid,
+    ) else {
+        return; // already gone
+    };
+    let _ = WaitForSingleObject(handle, 10_000);
+    let _ = CloseHandle(handle);
+}
+
+/// Rename the Astur folder to the one `config_folder` names (#26), whole:
+/// never copy-then-delete. None = nothing to move. A closing Settings still
+/// holds settings.lock in it (access denied / sharing violation), so those
+/// are retried for about 2 s; anything else (another drive) fails at once.
+fn move_config_folder(
+    choice: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf, std::io::Result<()>)> {
+    let (from, to) = config::folder_move(choice)?;
+    // An override inside it would read a missing file after the move and
+    // run on (and write) defaults while the real settings sit in `to`.
+    if let Some(k) = config::pinned_by(&from, |k| std::env::var(k).ok()) {
+        let e = std::io::Error::other(format!("{k} points inside it"));
+        return Some((from, to, Err(e)));
+    }
+    let mut r = std::fs::rename(&from, &to);
+    for _ in 0..20 {
+        match &r {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                r = std::fs::rename(&from, &to);
+            }
+            _ => break,
+        }
+    }
+    Some((from, to, r))
+}
+
+// =========================================================================
+// Diagnostics report  (`astur.exe --check`, and the startup log line)
+// =========================================================================
+// The answer to "how would we find out this is broken, if nobody told us?" for
+// the whole DPI/monitor surface: one paste-ready dump the reporter can attach
+// instead of a video.
+
+unsafe extern "system" fn diag_mon_enum(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let v = &mut *(lparam.0 as *mut Vec<(isize, RECT, RECT, bool, u32)>);
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        v.push((
+            hmon.0 as isize,
+            mi.rcMonitor,
+            mi.rcWork,
+            mi.dwFlags & 1 != 0, // MONITORINFOF_PRIMARY
+            monitor_dpi(hmon.0 as isize),
+        ));
+    }
+    BOOL(1)
+}
+
+/// One line per monitor: handle, full rect, work area, DPI and scale.
+unsafe fn diag_monitors() -> Vec<String> {
+    let mut raw: Vec<(isize, RECT, RECT, bool, u32)> = Vec::new();
+    let _ = EnumDisplayMonitors(
+        None,
+        None,
+        Some(diag_mon_enum),
+        LPARAM(&mut raw as *mut _ as isize),
+    );
+    raw.sort_by_key(|m| m.1.left);
+    raw.iter()
+        .enumerate()
+        .map(|(i, (hmon, rc, wa, primary, dpi))| {
+            format!(
+                "  [{i}] hmon=0x{hmon:x}{} rect={},{} {}x{} work={},{} {}x{} dpi={dpi} ({}%)",
+                if *primary { " PRIMARY" } else { "" },
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                wa.left,
+                wa.top,
+                wa.right - wa.left,
+                wa.bottom - wa.top,
+                dpi * 100 / DPI_BASE,
+            )
+        })
+        .collect()
+}
+
+/// The Windows build number (CurrentBuild in the registry; 0 if unread).
+unsafe fn current_build() -> u32 {
+    let mut buf = [0u16; 32];
+    let mut cb = (buf.len() * 2) as u32;
+    let ok = RegGetValueW(
+        HKEY_LOCAL_MACHINE,
+        w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+        w!("CurrentBuild"),
+        RRF_RT_REG_SZ,
+        None,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        Some(&mut cb),
+    )
+    .is_ok();
+    let n = (cb as usize / 2).saturating_sub(1).min(buf.len());
+    match ok {
+        true => String::from_utf16_lossy(&buf[..n]).parse().unwrap_or(0),
+        false => 0,
+    }
+}
+
+/// Windows build string, straight out of the registry (no deprecated
+/// GetVersionEx shimming).
+unsafe fn windows_build() -> String {
+    let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let read_sz = |name: PCWSTR| -> Option<String> {
+        let mut buf = [0u16; 128];
+        let mut cb = (buf.len() * 2) as u32;
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut cb),
+        )
+        .is_ok()
+        .then(|| {
+            let n = (cb as usize / 2).saturating_sub(1);
+            String::from_utf16_lossy(&buf[..n])
+        })
+    };
+    let read_dword = |name: PCWSTR| -> Option<u32> {
+        let mut v = 0u32;
+        let mut cb = 4u32;
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut c_void),
+            Some(&mut cb),
+        )
+        .is_ok()
+        .then_some(v)
+    };
+    let build = current_build();
+    // The registry still says "Windows 10 Pro" on Windows 11; the build number
+    // is the only honest discriminator (11 starts at 22000).
+    let name = read_sz(w!("ProductName")).unwrap_or_else(|| "Windows".into());
+    let name = if build >= 22000 {
+        name.replace("Windows 10", "Windows 11")
+    } else {
+        name
+    };
+    match read_dword(w!("UBR")) {
+        Some(ubr) => format!("{name} build {build}.{ubr}"),
+        None => format!("{name} build {build}"),
+    }
+}
+
+/// The report shared by `--check` and (at `info`) the startup log.
+/// `live` = produced inside the running WM, so its counters mean something; a
+/// `--check` process has its own, all zero, and prints none.
+unsafe fn diagnostics_report(dpi_aware: bool, live: bool) -> String {
+    let mut out = String::new();
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "?".into());
+    out.push_str(&format!("Okna {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("  exe            : {exe}\n"));
+    out.push_str(&format!("  os             : {}\n", windows_build()));
+    out.push_str(&format!(
+        "  dpi awareness  : {}\n",
+        if dpi_aware {
+            "per-monitor-v2"
+        } else {
+            "FAILED TO SET (tiling will be wrong on scaled displays)"
+        }
+    ));
+    out.push_str(&format!(
+        "  system dpi     : {}\n",
+        dpi_at(POINT { x: 0, y: 0 })
+    ));
+    out.push_str("  monitors       :\n");
+    for line in diag_monitors() {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for (env, name) in [
+        ("ASTUR_CONFIG", "astur.conf"),
+        ("ASTUR_NAVBAR", "navbar.conf"),
+    ] {
+        let path = config_path(env, name);
+        let meta = std::fs::metadata(&path);
+        out.push_str(&format!(
+            "  {name:<14} : {} ({})\n",
+            path.display(),
+            match meta {
+                Ok(m) => format!("{} bytes", m.len()),
+                Err(_) => "missing — defaults in use".to_string(),
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "  log            : {} (log_level = {})\n",
+        log_path().display(),
+        log_level_name(LOG_LEVEL.load(Ordering::Relaxed)),
+    ));
+    match load_config() {
+        Err(e) => {
+            out.push_str(&format!(
+                "  config keys    : UNREADABLE, file left untouched: {e}\n"
+            ));
+        }
+        Ok(cfg) if cfg.unknown_keys.is_empty() => {
+            out.push_str("  config keys    : all understood\n");
+        }
+        Ok(cfg) => {
+            out.push_str(&format!(
+                "  config keys    : {} NOT understood (ignored):\n",
+                cfg.unknown_keys.len()
+            ));
+            for key in &cfg.unknown_keys {
+                out.push_str(&format!("      {key}\n"));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "  hook re-arms   : {}\n",
+        HOOK_REARMS.load(Ordering::Relaxed)
+    ));
+    if live {
+        out.push_str(&format!(
+            "  placement      : {}\n",
+            if ASYNC_WINDOW_POS.load(Ordering::Relaxed) {
+                "posted (async_window_pos = true)"
+            } else {
+                "synchronous (async_window_pos = false)"
+            }
+        ));
+        out.push_str(&format!("  counters       : {}\n", counters_line()));
+    }
+    out.push_str(&format!(
+        "  other instance : {}\n",
+        if instance_already_running() {
+            "YES — a second Astur is running; they will fight over your windows"
+        } else {
+            "no"
+        }
+    ));
+    out
+}
+
+/// Log the environment once at startup. This is the line that turns "it looks
+/// wrong on my laptop" into a diagnosable report.
+unsafe fn log_startup_environment(dpi_aware: bool) {
+    if !dpi_aware {
+        log_error!("SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) failed; tiling will be wrong on scaled displays");
+    }
+    if !log_on(LOG_INFO) {
+        return;
+    }
+    for line in diagnostics_report(dpi_aware, true).lines() {
+        log_info!("{}", line.trim_end());
+    }
+}
+
+/// Write `--check` output to the parent console when there is one, and always
+/// to a file, so a GUI-subsystem process can still be asked what it sees.
+unsafe fn run_check() -> i32 {
+    let report = diagnostics_report(true, false);
+    let path = config_path("ASTUR_CHECK", "astur-check.txt");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let saved = std::fs::write(&path, report.replace('\n', "\r\n")).is_ok();
+    console_write(&report);
+    if saved {
+        console_write(&format!("\nSaved to {}\n", path.display()));
+    }
+    0
+}
+
+/// Write to stdout without `println!`. Release builds are the "windows"
+/// subsystem, so stdout may not exist at all; `println!` panics in that case
+/// and this must not.
+unsafe fn console_write(text: &str) {
+    let handle = match GetStdHandle(STD_OUTPUT_HANDLE) {
+        Ok(h) if !h.is_invalid() && !h.0.is_null() => h,
+        _ => return,
+    };
+    let bytes = text.as_bytes();
+    let mut written = 0u32;
+    let _ = WriteFile(handle, Some(bytes), Some(&mut written), None);
+}
+
+/// Attach to the console that launched us, if any, so `--check` / `--version`
+/// can answer in the terminal the user typed them into. No AllocConsole: a
+/// double-clicked exe should not flash a window that vanishes on exit.
+unsafe fn attach_parent_console() {
+    let already =
+        matches!(GetStdHandle(STD_OUTPUT_HANDLE), Ok(h) if !h.is_invalid() && !h.0.is_null());
+    if already {
+        return; // redirected to a file or pipe: leave it alone
+    }
+    let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+}
+
+// --- foreground lock (system-wide setting; saved and restored) --------------
+
+/// Previous SPI_SETFOREGROUNDLOCKTIMEOUT value, +1 so that 0 means "we never
+/// changed it" and the restore path is a no-op on every other exit route.
+static FOREGROUND_LOCK_PREV: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn disable_foreground_lock() {
+    let mut prev: u32 = 0;
+    let read = SystemParametersInfoW(
+        SPI_GETFOREGROUNDLOCKTIMEOUT,
+        0,
+        Some(&mut prev as *mut u32 as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok();
+    if read && prev == 0 {
+        return; // already off; nothing to change and nothing to restore
+    }
+    // pvParam carries the new timeout BY VALUE (a UINT in a PVOID), and the
+    // call wants SPIF_SENDCHANGE — without it Windows can report failure even
+    // though the docs read as if uiParam alone were enough. The old code passed
+    // a null pvParam with no flags and had its result discarded, so this had
+    // most likely never worked; nobody could tell, which is the point of the
+    // logging work.
+    let ok = SystemParametersInfoW(
+        SPI_SETFOREGROUNDLOCKTIMEOUT,
+        0,
+        Some(core::ptr::null_mut()),
+        SPIF_SENDCHANGE,
+    )
+    .is_ok();
+    if !ok {
+        // Advisory, not fatal: focus changes still work, they can occasionally
+        // flash in the taskbar instead of taking. Not an ERROR.
+        log_info!("foreground lock timeout unchanged (SystemParametersInfoW refused it)");
+        return;
+    }
+    if read {
+        FOREGROUND_LOCK_PREV.store(prev.saturating_add(1), Ordering::Relaxed);
+        log_info!("foreground lock timeout {prev} -> 0 (restored on exit)");
+    }
+}
+
+/// Put the system setting back. Safe to call more than once and from any exit
+/// path; a hard kill obviously cannot run it, which is why the value is only
+/// ever set to what the user already had.
+unsafe fn restore_foreground_lock() {
+    let saved = FOREGROUND_LOCK_PREV.swap(0, Ordering::Relaxed);
+    if saved == 0 {
+        return;
+    }
+    let value = saved - 1;
+    // By value, like the disable path: pvParam IS the timeout. This used to pass
+    // a pointer to `value`, which set the timeout to the low bits of a stack
+    // address on every graceful exit instead of the user's original value.
+    let _ = SystemParametersInfoW(
+        SPI_SETFOREGROUNDLOCKTIMEOUT,
+        0,
+        Some(value as usize as *mut c_void),
+        SPIF_SENDCHANGE,
+    );
+    let mut now: u32 = 0;
+    let read = SystemParametersInfoW(
+        SPI_GETFOREGROUNDLOCKTIMEOUT,
+        0,
+        Some(&mut now as *mut u32 as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok();
+    if read && now != value {
+        log_error!("foreground lock timeout restore failed: wanted {value}, system has {now}");
+    }
+}
+
+/// When `okna.portable` sits beside the executable, keep every mutable file
+/// below the sibling `data` directory. Setting the existing path overrides
+/// here also covers rescue, state, launcher history, logs and diagnostics.
+/// The write probe runs before the hooks are installed, so a read-only folder
+/// cannot leave windows hidden behind an error.
+fn setup_portable_data() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate Okna.exe: {e}"))?;
+    let Some(root) = exe.parent() else {
+        return Err("the executable has no parent folder".into());
+    };
+    let portable = root.join("okna.portable").is_file();
+    let data = if portable {
+        root.join("data")
+    } else if let Some(appdata) = std::env::var_os("APPDATA") {
+        std::path::PathBuf::from(appdata).join("Okna")
+    } else {
+        let profile = std::env::var_os("USERPROFILE")
+            .ok_or_else(|| "neither APPDATA nor USERPROFILE is available".to_string())?;
+        std::path::PathBuf::from(profile).join(".okna")
+    };
+    std::fs::create_dir_all(&data)
+        .map_err(|e| format!("cannot create {}: {e}", data.display()))?;
+    let probe = data.join(format!(".write-check-{}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"Okna write check"))
+        .map_err(|e| format!("cannot write to {}: {e}", data.display()))?;
+    std::fs::remove_file(&probe)
+        .map_err(|e| format!("cannot clean up the write check in {}: {e}", data.display()))?;
+    std::env::set_var("OKNA_DATA_DIR", &data);
+
+    for (key, name) in [
+        ("ASTUR_CONFIG", "okna.conf"),
+        ("ASTUR_NAVBAR", "navbar.conf"),
+        ("ASTUR_RESCUE", "rescue.lst"),
+        ("ASTUR_STATE", "state.conf"),
+        ("ASTUR_MRU", "launcher-mru.conf"),
+        ("ASTUR_LOG", "okna.log"),
+        ("ASTUR_WALLPAPERS", "wallpapers"),
+        ("ASTUR_CHECK", "okna-check.txt"),
+    ] {
+        std::env::set_var(key, data.join(name));
+    }
+    if portable {
+        std::env::set_var("OKNA_PORTABLE", "1");
+    } else {
+        std::env::remove_var("OKNA_PORTABLE");
+    }
+    Ok(())
+}
+
+fn main() {
+    let portable_setup_error = setup_portable_data().err();
+    // Reveal every managed window if any thread panics. `panic = "abort"` skips
+    // destructors and a process kill skips the console handler, so without this a
+    // window hidden on an inactive workspace would be left invisible. The hook
+    // runs before the abort.
+    std::panic::set_hook(Box::new(|info| {
+        // Written synchronously: `panic = "abort"` gives the log worker no
+        // chance to drain its queue, and a panic is the one event that must
+        // never be lost. First: the restore arms the exit watchdog, which can
+        // end the process while an app is busy, before the restore returns.
+        log_sync(&format!("PANIC {info}"));
+        restore_on_panic();
+        // Release aborts after this anyway (panic = "abort"). A dev build
+        // would unwind only the panicking thread and keep running with
+        // EXITING set, a manager that drops every command: end it the same.
+        std::process::abort();
+    }));
+    unsafe {
+        // MUST be the first Win32 call: it has to happen before any window, DC
+        // or monitor query, and it cannot be changed afterwards. From here on
+        // GetMonitorInfoW returns physical pixels and SetWindowPos takes them,
+        // on every monitor at every scale. Without it Windows virtualises the
+        // desktop to 96 DPI and tiles land in the top-left 1/scale of a scaled
+        // screen (GitHub #5) — 80% at 125%, 66% at 150%.
+        let dpi_aware = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        if let Some(error) = portable_setup_error.as_deref() {
+            message_box(&format!(
+                "Okna could not prepare its data folder.\n\n{error}\n\nNo windows were hidden."
+            ));
+            std::process::exit(1);
+        }
+
+        // Command line, before anything is created. `--check`/`--version`/
+        // `--help` answer and exit; `--wait-for-pid` is the restart hand-off.
+        match parse_args() {
+            CliAction::Check => {
+                attach_parent_console();
+                // An unreadable file is reported by the check itself.
+                let cfg = load_config().unwrap_or_else(|_| config::default_config());
+                LOG_LEVEL.store(log_level_from_str(&cfg.log_level), Ordering::Relaxed);
+                std::process::exit(run_check());
+            }
+            CliAction::Version => {
+                attach_parent_console();
+            console_write(&format!("Okna {}\n", env!("CARGO_PKG_VERSION")));
+                std::process::exit(0);
+            }
+            CliAction::Help => {
+                attach_parent_console();
+                console_write(CLI_HELP);
+                std::process::exit(0);
+            }
+            CliAction::WaitForPid(pid) => wait_for_predecessor(pid),
+            CliAction::Run => {}
+        }
+
+        // One manager per session. Two would fight over the same windows.
+        if !claim_single_instance() {
+            attach_parent_console();
+            console_write("Okna is already running.\n");
+            message_box(
+                "Okna is already running.\n\nUse the tray icon to quit it.",
+            );
+            std::process::exit(0);
+        }
+
+        // 1ms timer resolution so the animation worker's frame sleeps are precise
+        // (the default ~15.6ms granularity is the main cause of choppy motion).
+        let _ = windows::Win32::Media::timeBeginPeriod(1);
+
+        let hmod = GetModuleHandleW(None).expect("GetModuleHandleW failed");
+        let hinst = HINSTANCE(hmod.0);
+
+        // Load config once here so the bars (main thread) and the manager thread
+        // share the exact same settings.
+        let (cfg, cfg_err) = load_config_for_startup();
+        // Okna selects a separate data path before argument parsing. Keep the
+        // legacy folder migration only for a non-Okna caller of this code.
+        let moved = if cfg_err.is_none() && std::env::var_os("OKNA_DATA_DIR").is_none() {
+            move_config_folder(&cfg.config_folder)
+        } else {
+            None
+        };
+        let cfg_unread = cfg_err.is_some();
+        apply_hook_config(&cfg); // also applies log_level, so log after this
+        if let Some(e) = cfg_err {
+            log_error!("running on built-in defaults, config file left untouched: {e}");
+        }
+        match moved {
+            Some((from, to, Ok(()))) => {
+                log_info!(
+                    "config folder moved: {} -> {}",
+                    from.display(),
+                    to.display()
+                )
+            }
+            Some((from, to, Err(e))) => log_error!(
+                "config folder not moved to {} ({e}); still using {}",
+                to.display(),
+                from.display()
+            ),
+            None => {}
+        }
+        log_startup_environment(dpi_aware.is_ok());
+        if cfg.persist_state {
+            load_launcher_mru();
+        }
+        BAR_HINST.store(hinst.0 as isize, Ordering::Relaxed);
+        apply_bar_statics(&cfg);
+        apply_theme(&cfg);
+        // Seed the bar snapshot from the config before any bar exists (BAR-23):
+        // the bars used to paint BarData::new()'s hard-coded dark defaults with
+        // no widgets until the manager had adopted, retiled and styled every
+        // window, a dark flash for light-theme users. Here, before the manager
+        // thread is spawned, so it can never overwrite the manager's first
+        // snapshot. `mons` stays empty: seeded pill slots or an active index
+        // that the first real update then changes would start a spurious pill
+        // slide or flash a label.
+        *BAR.lock().unwrap() = bar_data_from(
+            &cfg,
+            THEME_LIGHT.load(Ordering::Relaxed),
+            cfg.start_tiled,
+            Vec::new(),
+        );
+
+        // Red, click-through, topmost corner-marker overlay.
+        let brush = CreateSolidBrush(COLORREF(0x000000FF)); // 0x00BBGGRR -> red
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(marker_wndproc),
+            hInstance: hinst,
+            hbrBackground: brush,
+            lpszClassName: w!("astur_marker"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        // Workspace-slide overlay class (black background; the slide paints
+        // captured screen bitmaps onto it with GDI, no DWM thumbnails).
+        let slide_wc = WNDCLASSW {
+            lpfnWndProc: Some(slide_wndproc),
+            hInstance: hinst,
+            hbrBackground: CreateSolidBrush(COLORREF(0)),
+            lpszClassName: SLIDE_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&slide_wc);
+
+        // Tab bars of the scrolling layout's tabbed columns (tab_bars_sync).
+        // Whether or not the status bar is on, and before the manager starts
+        // publishing them. No class brush: the paint is buffered and covers
+        // the window before it is first shown (UpdateWindow in the sync).
+        let tabs_wc = WNDCLASSW {
+            lpfnWndProc: Some(tab_wndproc),
+            hInstance: hinst,
+            lpszClassName: w!("astur_tabs"),
+            ..Default::default()
+        };
+        RegisterClassW(&tabs_wc);
+
+        let marker = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("astur_marker"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            MARK_LEN,
+            MARK_LEN,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .expect("CreateWindowExW failed");
+        let _ = SetLayeredWindowAttributes(marker, COLORREF(0), 200, LWA_ALPHA);
+        MARKER_HWND.store(marker.0 as isize, Ordering::Relaxed);
+        // Explorer broadcasts "TaskbarCreated" when it (re)starts; the marker
+        // resets the wallpaper source cache on it. It is a registered message
+        // above WM_USER, so UIPI drops it from medium-IL Explorer to an
+        // elevated Astur unless explicitly allowed (ChangeWindowMessageFilter
+        // remarks). Allowed only when elevated: that is the only case needing it.
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Relaxed);
+        RESTART_MSG.store(
+            RegisterWindowMessageW(w!("AsturRestart")),
+            Ordering::Relaxed,
+        );
+        if taskbar_created != 0 && process_elevated() {
+            let _ = ChangeWindowMessageFilterEx(marker, taskbar_created, MSGFLT_ALLOW, None);
+        }
+
+        // Seed per-monitor fullscreen state before first bar placement so apps
+        // already maximized/fullscreen when Astur starts never get covered.
+        seed_fullscreen_windows();
+
+        // Status bar on every monitor (waybar-style). Register the class once,
+        // with the bar off too (a reload can turn it on), then create a bar
+        // window per monitor. Class brush is a first-frame fallback only.
+        let bar_brush = CreateSolidBrush(COLORREF(themed_bar_colors(&cfg).0));
+        let bwc = WNDCLASSW {
+            lpfnWndProc: Some(bar_wndproc),
+            hInstance: hinst,
+            hbrBackground: bar_brush,
+            lpszClassName: w!("astur_bar"),
+            ..Default::default()
+        };
+        RegisterClassW(&bwc);
+        if legacy_bar(&cfg) && cfg.bar_height > 0 {
+            // Fonts are built lazily per monitor DPI on first paint.
+            ensure_bars();
+        }
+
+        // This thread runs the LL hooks and WinEvents from here on: raise it
+        // before they exist (see the thread scheduling notes).
+        raise_current_thread(ThreadRole::Main);
+        // Without these Astur is inert, but `panic = "abort"` would turn an
+        // .expect() here into a silent process death with no window and no
+        // message (review W-03). Say why, then leave cleanly.
+        if !install_hooks(hinst) {
+            log_error!("SetWindowsHookExW failed; cannot run");
+            message_box(
+                "Astur could not install its keyboard/mouse hooks.
+
+                 Another program may be blocking them, or Astur may need to be 
+                 run at the same privilege level as the apps you want to manage.",
+            );
+            // Nothing is managed or styled yet and the foreground lock is
+            // untouched, so there is nothing to restore; but a previous
+            // session's rescue.lst is unread. restore_all_windows deleted it
+            // here, losing those hidden windows for good.
+            rescue_orphans();
+            std::process::exit(1);
+        }
+
+        // Reveal all managed windows on Ctrl+C / console close so none are left
+        // hidden on another workspace when Astur exits.
+        let _ = SetConsoleCtrlHandler(Some(console_handler), BOOL(1));
+
+        // Reduce the foreground lock so the manager can focus windows reliably.
+        // This is SYSTEM-WIDE, affecting every application, so remember the old
+        // value and put it back on a graceful exit (review S-03) — leaving the
+        // machine in a changed state after quitting is not ours to do.
+        if cfg.foreground_lock_disable {
+            disable_foreground_lock();
+        }
+
+        // React to windows opening/closing/focusing for tiling. Out-of-context
+        // callbacks run on this thread's message loop; own-process events
+        // skipped. One hook per range in WINEVENT_RANGES, each checked: every
+        // result used to be dropped, so a failed one failed silently.
+        for (i, &(min, max, name)) in WINEVENT_RANGES.iter().enumerate() {
+            let hook = SetWinEventHook(
+                min,
+                max,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if hook.0.is_null() {
+                WINEVENT_HOOKS_FAILED.fetch_or(1 << i, Ordering::Relaxed);
+                log_error!("SetWinEventHook({name}) failed; those window events are not seen");
+            }
+        }
+        if WINEVENT_HOOKS_FAILED.load(Ordering::Relaxed) & 1 != 0 {
+            // Without DESTROY..HIDE Astur neither adopts shown windows nor
+            // untracks closed ones, and nothing on screen would say why.
+            message_box(
+                "Astur could not subscribe to window show / hide / close events.\n\n\
+                 New windows will not be tiled and closed windows will leave gaps \
+                 until Astur is restarted.",
+            );
+        }
+
+        // System tray icon — the control surface for Astur Full (no console in
+        // release): left/double-click opens Settings, right-click menu = Settings/Quit.
+        let tray = setup_tray(hinst);
+
+        // Focus-follows-mouse poll loop (no-op unless enabled in config).
+        spawn_named("focus-follow", focus_follow_worker);
+        // CPU/RAM/battery poll loop (idles unless a stats widget is enabled).
+        spawn_named("stats", stats_worker);
+        // Disk space and the custom command (idle unless those widgets are
+        // listed): either can block, so not on the stats worker.
+        spawn_named("slow-stats", slow_worker);
+        // Wallpaper/state/rescue writes can involve disk/shell I/O; keep them off
+        // manager/hooks.
+        spawn_named("wallpaper", wallpaper_worker);
+        spawn_named("state", state_worker);
+        spawn_named("mru", mru_worker);
+        spawn_named("rescue", rescue_worker);
+        // Workspace-slide compositor (owns its overlay + message pump; idle on a
+        // condvar until the manager dispatches a slide).
+        spawn_named("transition", transition_worker);
+        // Window motion compositor (move/open/close/re-tile/scroll; DWM
+        // thumbnails). Own overlay + pump; idle on a condvar until the manager
+        // dispatches a motion, which it re-aims while it runs.
+        spawn_named("glide", glide_worker);
+        // Wallpaper renders for both compositors (PrintWindow of the
+        // wallpaper window only; see the wallpaper cache notes). Normal
+        // priority, idle on a condvar.
+        spawn_named("wallpaper-capture", wallpaper_capture_worker);
+        // Snapshots of cold parked windows for the motion compositor (the
+        // only PrintWindow of app windows: a hung app blocks this thread
+        // alone). Normal priority, idle on a condvar.
+        spawn_named("cold-snapshot", cold_worker);
+        // App launcher (Alt+Space): owns its picker window + message pump, idle
+        // until the keyboard hook posts an open/key message.
+        spawn_named("launcher", launcher_thread);
+        // Resolve launcher app icons to HBITMAPs off the UI thread, in parallel so
+        // the whole list is iconned fast (each worker is a COM STA; they idle on a
+        // condvar once the queue drains). Count is a speed/RAM trade — see
+        // plan/optimization.md. RAM is no longer the constraint, so one per core
+        // from 3 up to 8: preload and new-DPI bursts finish sooner, unless the
+        // shell serialises extraction internally (not measured).
+        let icon_workers = std::thread::available_parallelism()
+            .map_or(3, |n| n.get())
+            .clamp(3, 8);
+        for i in 0..icon_workers {
+            spawn_named(&format!("icon-{i}"), icon_worker);
+        }
+        // File search against the Windows Search index (debounced, own COM STA
+        // each). Two, so the newest query never waits on a superseded one.
+        for i in 0..2 {
+            spawn_named(&format!("filesearch-{i}"), filesearch_worker);
+        }
+        // System / power menu (Alt+Shift+Space): owns its popup + message pump.
+        spawn_named("sysmenu", sysmenu_thread);
+        // Hidden window that holds the keyboard when focus is on nothing (#25).
+        spawn_named("focus-sink", focus_sink_thread);
+        // Hot-reload config files on save.
+        spawn_named("config-watcher", move || config_watcher(cfg_unread));
+        // Put the input hooks back if Windows silently drops them.
+        spawn_named("hook-watchdog", hook_watchdog);
+        // Optional local-only named-pipe command API; blocks on its own worker.
+        spawn_named("ipc", ipc_worker);
+        spawn_named("yasb", yasb::worker);
+        // RSB, the bar, while status_bar = rsb.
+        spawn_named("rsb", rsb_worker);
+        // Crash rescue: un-hide anything a previous (killed) instance left hidden
+        // BEFORE the manager adopts windows. The shows are posted, so a window
+        // whose show lands after the startup scan is adopted by its SHOW event.
+        rescue_orphans();
+        // Owns all tiling/workspace state; hooks only enqueue commands to it.
+        spawn_named("manager", move || manager_loop(cfg));
+
+        println!("Astur running.");
+        println!("  Alt below = the main key: Left Alt unless main_key in astur.conf");
+        println!("  says win, alt, ctrl+win or capslock.");
+        println!("  Alt + left-drag  = move window (drops back into the tiling)");
+        println!("  Alt + right-drag = resize nearest corner (red bracket)");
+        println!("  --- tiling ---");
+        println!("  Alt+T          = toggle tiling on/off (keeps workspaces)");
+        println!("  Alt+J / Alt+K  = focus next / previous window");
+        println!("  Alt+Shift+J/K  = swap window order in the stack");
+        println!("  Alt+arrows     = focus window by direction (cursor follows)");
+        println!("  Alt+Shift+arr  = move window by direction (across monitors)");
+        println!("  Alt+M          = promote focused window to master");
+        println!("  Alt+H / Alt+L  = shrink / grow the master area");
+        println!("  Alt+F          = toggle float for focused window");
+        println!("  Alt+W          = close focused window");
+        println!("  Alt+Space      = app launcher (type to filter, Enter to run)");
+        println!("  Alt+Enter      = launch terminal");
+        println!("  Alt+Shift+Enter= launch default browser");
+        println!("  Alt+1..9,0     = switch workspace (or click a bar pill)");
+        println!("  Alt+Shift+1..0 = move focused window to workspace");
+        println!("  Per-monitor status bars, focus-follows-mouse, window rules:");
+        println!("  all configurable in astur.conf (see comments in that file).");
+        println!("  Alt+Tab still works. With Left Alt, use RIGHT ALT for app Alt keys.");
+        println!("  --- config ---");
+        println!("  Default 'shared' mode spreads workspaces across monitors:");
+        println!("  ws1=mon1, ws2=mon2, ws3=mon3, ws4=mon1 (2nd), and so on.");
+        println!(
+            "  Edit {} then restart.",
+            config_path("ASTUR_CONFIG", "astur.conf").display()
+        );
+        println!("  workspace_mode = shared | per_monitor; set terminal/browser too.");
+        println!("Press Ctrl+C in this window to quit (windows are restored).");
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Every quit that ends this loop already did this in its exit restore
+        // (unhook_input); a no-op then.
+        unhook_input();
+        // A marker exit (taskkill, a script's WM_CLOSE) left the icon until
+        // hovered; tray Quit already removed it, a repeat is a no-op. The exit
+        // watchdog bounds it like everything else here.
+        if let Some(t) = tray {
+            tray_remove(t);
+        }
+        let _ = windows::Win32::Media::timeEndPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_session_that_really_ends_runs_the_exit_restore() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_QUERYENDSESSION;
+        assert!(exit_restore_msg(WM_CLOSE, 0));
+        assert!(exit_restore_msg(WM_ENDSESSION, 1));
+        // Cancellable: Astur keeps running after these.
+        assert!(!exit_restore_msg(WM_QUERYENDSESSION, 0));
+        assert!(!exit_restore_msg(WM_ENDSESSION, 0));
+    }
+
+    #[test]
+    fn a_popup_refused_for_the_other_leaves_its_flag_clear() {
+        // The only test that touches LAUNCHER_OPEN / SYSMENU_OPEN (#23).
+        LAUNCHER_OPEN.store(true, Ordering::Relaxed);
+        SYSMENU_OPEN.store(false, Ordering::Relaxed);
+        unsafe { open_system_popup() };
+        assert!(!SYSMENU_OPEN.load(Ordering::Relaxed));
+        LAUNCHER_OPEN.store(false, Ordering::Relaxed);
+        SYSMENU_OPEN.store(true, Ordering::Relaxed);
+        unsafe { open_launcher_popup() };
+        assert!(!LAUNCHER_OPEN.load(Ordering::Relaxed));
+        SYSMENU_OPEN.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn focus_never_lands_on_the_hidden_scratchpad() {
+        // The only test that touches SCRATCHPAD_HWND / SCRATCHPAD_HIDDEN (#22).
+        // Fake handles: IsWindowVisible is false for them, as when hidden.
+        let (a, s, b) = (0x5C_0A01, 0x5C_0A03, 0x5C_0A05);
+        SCRATCHPAD_HWND.store(s, Ordering::Relaxed);
+        SCRATCHPAD_HIDDEN.store(true, Ordering::Relaxed);
+        let mut ws = Workspace::new();
+        ws.windows = vec![a, s, b];
+        ws.focused = a;
+        assert_eq!(focus_step(&ws, 1), Some(b));
+        assert_eq!(focus_step(&ws, -1), Some(b));
+        // Bar pills and YASB do not count it as occupying its workspace.
+        assert_eq!(shown_windows(&ws).collect::<Vec<_>>(), vec![a, b]);
+        ws.focused = s; // stale
+        assert_eq!(focus_target(&ws), a);
+        ws.windows = vec![s];
+        assert_eq!(focus_step(&ws, 1), None);
+        assert_eq!(focus_target(&ws), 0);
+        assert_eq!(shown_windows(&ws).next(), None); // pill reads empty
+        SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
+        assert_eq!(focus_target(&ws), s); // toggled back: an ordinary window
+        assert_eq!(shown_windows(&ws).next(), Some(s));
+        SCRATCHPAD_HWND.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn focus_never_lands_on_a_minimised_window() {
+        // Never shown, so nothing appears on screen; WS_MINIMIZE makes it iconic.
+        let m = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | windows::Win32::UI::WindowsAndMessaging::WS_MINIMIZE,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        assert!(unsafe { IsIconic(m) }.as_bool());
+        let (a, m, b) = (0x5C_0B01, m.0 as isize, 0x5C_0B05);
+        let mut ws = Workspace::new();
+        ws.windows = vec![a, m, b];
+        ws.focused = a;
+        assert_eq!(focus_step(&ws, 1), Some(b));
+        assert_eq!(focus_step(&ws, -1), Some(b));
+        ws.focused = m; // minimised while focused
+        assert_eq!(focus_target(&ws), a);
+        assert_eq!(focus_step(&ws, 1), Some(b));
+        ws.windows = vec![m];
+        assert_eq!(focus_step(&ws, 1), None);
+        assert_eq!(focus_target(&ws), 0);
+        unsafe {
+            let _ = DestroyWindow(hwnd_from(m));
+        }
+    }
+
+    #[test]
+    fn hook_delay_keeps_the_worst_and_ignores_future_stamps() {
+        // The only test that touches HOOK_DELAY_MAX.
+        HOOK_DELAY_MAX.store(0, Ordering::Relaxed);
+        let now = unsafe { GetTickCount() };
+        hook_delay_note(now.wrapping_sub(40));
+        hook_delay_note(now.wrapping_sub(20));
+        let worst = HOOK_DELAY_MAX.load(Ordering::Relaxed);
+        assert!((40..1_000).contains(&worst), "worst = {worst}");
+        // A stamp ahead of our tick read must not wrap to ~49 days.
+        hook_delay_note(now.wrapping_add(10_000));
+        assert_eq!(HOOK_DELAY_MAX.load(Ordering::Relaxed), worst);
+    }
+
+    #[test]
+    fn frame_stats_are_upper_median_and_max() {
+        assert_eq!(p50_max(&mut []), (0, 0));
+        assert_eq!(p50_max(&mut [7]), (7, 7));
+        assert_eq!(p50_max(&mut [9, 1, 5]), (5, 9));
+        // Even count: the upper of the two middle values.
+        assert_eq!(p50_max(&mut [4, 1, 3, 2]), (3, 4));
+    }
+
+    #[test]
+    fn show_event_adds_untracked_windows_even_mid_retile() {
+        // An app opening a window while the manager holds SUPPRESS for a
+        // retile must still be adopted (the 1-of-4 burst bug).
+        assert!(show_needs_add(true, false));
+        assert!(show_needs_add(false, false));
+        // Tracked + not ours: Add runs the follow-to-workspace logic.
+        assert!(show_needs_add(false, true));
+        // Tracked + SUPPRESS: echo of our own show, skip.
+        assert!(!show_needs_add(true, true));
+    }
+
+    // ---- drag drops (batch 17, INPUT-9 / INPUT-5) -----------------------------
+
+    #[test]
+    fn placement_rects_shift_by_the_work_area_inset_not_its_origin() {
+        let r = RECT {
+            left: 2100,
+            top: 60,
+            right: 2740,
+            bottom: 540,
+        };
+        // A secondary monitor with no toolbar: workspace == screen.
+        assert_eq!(placement_to_workspace(r, (0, 0), false), r);
+        // A top taskbar 48 px tall on that monitor.
+        let w = placement_to_workspace(r, (0, 48), false);
+        assert_eq!((w.left, w.top, w.right, w.bottom), (2100, 12, 2740, 492));
+        // Tool windows use screen coordinates.
+        assert_eq!(placement_to_workspace(r, (0, 48), true), r);
+    }
+
+    // ---- thread scheduling (batch 11, EVENTS-12) ------------------------------
+
+    #[test]
+    fn raised_threads_never_go_below_normal_and_the_manager_leads_the_compositors() {
+        use windows::Win32::System::Threading::{
+            THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let roles = [
+            ThreadRole::Main,
+            ThreadRole::Manager,
+            ThreadRole::Compositor,
+            ThreadRole::Launcher,
+        ];
+        for r in roles {
+            let p = role_priority(r).0;
+            assert!(p >= THREAD_PRIORITY_NORMAL.0, "{r:?} below normal");
+            assert!(p < THREAD_PRIORITY_TIME_CRITICAL.0, "{r:?} time-critical");
+        }
+        assert!(role_priority(ThreadRole::Manager).0 >= role_priority(ThreadRole::Compositor).0);
+        assert!(role_priority(ThreadRole::Main).0 <= THREAD_PRIORITY_HIGHEST.0);
+    }
+
+    // ---- posted placement (batch 10, TILE-1) ----------------------------------
+
+    #[test]
+    fn foreign_swp_flags_adds_only_the_async_bit_and_only_when_on() {
+        let base = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING;
+        assert_eq!(foreign_swp_flags(base, false), base);
+        assert_eq!(foreign_swp_flags(base, true), base | SWP_ASYNCWINDOWPOS);
+        let park = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+        assert_eq!(
+            foreign_swp_flags(park, true).0 & !SWP_ASYNCWINDOWPOS.0,
+            park.0
+        );
+    }
+
+    #[test]
+    fn border_insets_outside_a_plausible_frame_are_rejected() {
+        assert_eq!(bounded_insets(7, 0, 7, 7, 16), Some((7, 0, 7, 7)));
+        assert_eq!(bounded_insets(0, 0, 0, 0, 16), Some((0, 0, 0, 0)));
+        assert_eq!(bounded_insets(16, 16, 16, 16, 16), Some((16, 16, 16, 16)));
+        // A pair read across a landing: the "inset" is the move distance.
+        assert_eq!(bounded_insets(412, 7, -405, 7, 16), None);
+        assert_eq!(bounded_insets(7, -1, 7, 7, 16), None);
+        assert_eq!(bounded_insets(7, 0, 17, 7, 16), None);
+    }
+
+    // ---- event intake (batch 8) ---------------------------------------------
+
+    #[test]
+    fn a_minimize_retiles_only_its_own_tiled_monitor() {
+        let active = |mi: usize| [0usize, 2][mi];
+        let never = |_: usize, _: usize| false;
+        assert_eq!(retile_for_target(Some((1, 2)), active, never), Some(1));
+        assert_eq!(retile_for_target(Some((0, 0)), active, never), Some(0));
+        // Untracked, on a hidden workspace, or floating: nothing to re-tile.
+        assert_eq!(retile_for_target(None, active, never), None);
+        assert_eq!(retile_for_target(Some((1, 0)), active, never), None);
+        assert_eq!(retile_for_target(Some((1, 2)), active, |_, _| true), None);
+    }
+
+    #[test]
+    fn the_show_prefilter_rejects_exactly_the_app_surface_style_bits() {
+        let (child, tool, noact) = (WS_CHILD.0, WS_EX_TOOLWINDOW.0, WS_EX_NOACTIVATE.0);
+        assert!(show_rejected_by_style(child, 0));
+        assert!(show_rejected_by_style(0, tool));
+        assert!(show_rejected_by_style(0, noact));
+        // An ordinary app window: overlapped, with the usual extended bits.
+        let overlapped = 0x00CF_0000; // WS_OVERLAPPEDWINDOW
+        let ex_app = 0x0000_0100 | 0x0000_0200 | WS_EX_LAYERED.0; // WINDOWEDGE | CLIENTEDGE
+        assert!(!show_rejected_by_style(overlapped, ex_app));
+        assert!(!show_rejected_by_style(
+            0,
+            WS_EX_TOPMOST.0 | WS_EX_TRANSPARENT.0
+        ));
+    }
+
+    #[test]
+    fn only_windows_above_our_integrity_level_are_out_of_reach() {
+        let (low, medium, high, system) = (0x1000, 0x2000, INTEGRITY_HIGH, 0x4000);
+        // Readable: UIPI compares levels; equal or lower is ours to place.
+        assert!(integrity_out_of_reach(Some(high), medium));
+        assert!(!integrity_out_of_reach(Some(medium), medium));
+        assert!(!integrity_out_of_reach(Some(low), medium));
+        assert!(!integrity_out_of_reach(Some(high), high));
+        assert!(integrity_out_of_reach(Some(system), high));
+        // Unreadable (another account, a protected process): above a medium
+        // Astur, below an admin one.
+        assert!(integrity_out_of_reach(None, medium));
+        assert!(!integrity_out_of_reach(None, high));
+        // Our own level unreadable: the check is off, as before it existed.
+        assert!(!integrity_out_of_reach(Some(system), u32::MAX));
+        assert!(!integrity_out_of_reach(None, u32::MAX));
+    }
+
+    /// Both IPC pipe SDDLs parse: a typo would make owner_only_security_descriptor
+    /// fall back to the default DACL silently. Only the elevated one is labelled.
+    #[test]
+    fn ipc_pipe_sddl_parses_with_and_without_the_high_label() {
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        for elevated in [false, true] {
+            let sddl = pipe_sddl(sid, elevated);
+            assert_eq!(sddl.contains("S:(ML;;NWNR;;;HI)"), elevated, "{sddl}");
+            let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+            let mut psd = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut psd,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{sddl}: {e}"));
+                let _ = LocalFree(HLOCAL(psd.0));
+            }
+        }
+    }
+
+    #[test]
+    fn winevent_ranges_cover_show_once_and_never_create_or_reorder() {
+        let covers = |e: u32| {
+            WINEVENT_RANGES
+                .iter()
+                .filter(|&&(lo, hi, _)| (lo..=hi).contains(&e))
+                .count()
+        };
+        assert_eq!(covers(EVENT_OBJECT_SHOW), 1);
+        assert_eq!(covers(0x8000), 0, "EVENT_OBJECT_CREATE");
+        assert_eq!(covers(0x8004), 0, "EVENT_OBJECT_REORDER");
+        assert_eq!(covers(0x8019), 0, "EVENT_OBJECT_LIVEREGIONCHANGED");
+        for e in [
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            EVENT_SYSTEM_MOVESIZEEND,
+            // #16: without it a window shown while cloaked is never managed.
+            EVENT_OBJECT_UNCLOAKED,
+            // Without it a Left Alt released on the secure desktop stays held.
+            windows::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_DESKTOPSWITCH,
+        ] {
+            assert_eq!(covers(e), 1, "event {e:#x}");
+        }
+        // The failure mask has a bit per range.
+        assert!(WINEVENT_RANGES.len() <= 32);
+    }
+
+    #[test]
+    fn at_most_one_bar_refresh_is_queued_until_the_manager_takes_it() {
+        let q = AtomicBool::new(false);
+        assert!(bar_refresh_gate(&q));
+        assert!(!bar_refresh_gate(&q));
+        assert!(!bar_refresh_gate(&q));
+        bar_refresh_clear(&q);
+        assert!(bar_refresh_gate(&q), "a clear re-enables the next push");
+        assert!(!bar_refresh_gate(&q));
+    }
+
+    // ---- switch commit ------------------------------------------------------
+
+    #[test]
+    fn the_foreground_is_hidden_last_and_only_when_it_is_outgoing() {
+        let order = |ws: &[isize], fg: isize| hide_order(ws, fg).collect::<Vec<_>>();
+        assert_eq!(order(&[1, 2, 3], 1), vec![2, 3, 1]);
+        assert_eq!(order(&[1, 2, 3], 2), vec![1, 3, 2]);
+        assert_eq!(order(&[1, 2, 3], 3), vec![1, 2, 3]);
+        // Foreground elsewhere (another monitor, an owned dialog, nothing):
+        // list order, nothing dropped or added.
+        assert_eq!(order(&[1, 2, 3], 9), vec![1, 2, 3]);
+        assert_eq!(order(&[1, 2, 3], 0), vec![1, 2, 3]);
+        assert!(order(&[], 1).is_empty());
+    }
+
+    #[test]
+    fn a_focus_event_is_followed_only_while_it_owns_the_foreground() {
+        assert!(focused_follow_allowed(0xA, 0xA));
+        // Stale: the foreground moved on (to the switch's own target).
+        assert!(!focused_follow_allowed(0xB, 0xA));
+        // No foreground at all is not ownership.
+        assert!(!focused_follow_allowed(0, 0xA));
+        assert!(!focused_follow_allowed(0, 0));
+    }
+
+    #[test]
+    fn alpha_is_resent_unless_the_window_already_has_it() {
+        let alpha = LWA_ALPHA.0;
+        assert!(!alpha_set_needed(true, alpha, 204, 204));
+        assert!(alpha_set_needed(true, alpha, 255, 204));
+        // Failed read (never set through SLWA): set it.
+        assert!(alpha_set_needed(false, alpha, 204, 204));
+        // Colour key or no flags: not ours, set it.
+        assert!(alpha_set_needed(true, 0, 204, 204));
+        assert!(alpha_set_needed(true, alpha | 1, 204, 204));
+    }
+
+    #[test]
+    fn short_animations_let_clicks_through_their_overlays() {
+        let blocking = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        let through = blocking | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        assert_eq!(overlay_ex_style(140), through); // the default
+        assert_eq!(overlay_ex_style(0), through);
+        assert_eq!(overlay_ex_style(CLICK_THROUGH_MAX_MS), through);
+        // Long animations keep blocking input: a click would land on a layout
+        // the user has not seen yet.
+        assert_eq!(overlay_ex_style(CLICK_THROUGH_MAX_MS + 1), blocking);
+        assert_eq!(overlay_ex_style(2000), blocking);
+    }
+
+    #[test]
+    fn focus_follows_mouse_waits_out_the_settle_window() {
+        assert!(!focus_mouse_allowed(100, 300));
+        assert!(!focus_mouse_allowed(299, 300));
+        assert!(focus_mouse_allowed(300, 300));
+        assert!(focus_mouse_allowed(301, 300));
+        assert!(focus_mouse_allowed(5, 0), "never settled");
+    }
+
+    // ---- wallpaper cache ----------------------------------------------------
+
+    #[test]
+    fn wallpaper_is_rendered_only_when_an_animation_reads_it() {
+        // Animations off: never, whatever the styles say.
+        assert!(!wallpaper_needed(false, WsAnim::Slide, "glide"));
+        // Fade and off never read it; only a glide would.
+        assert!(!wallpaper_needed(true, WsAnim::Fade, "off"));
+        assert!(!wallpaper_needed(true, WsAnim::Off, "off"));
+        assert!(wallpaper_needed(true, WsAnim::Fade, "glide"));
+        assert!(wallpaper_needed(true, WsAnim::Off, "glide"));
+        assert!(wallpaper_needed(true, WsAnim::Off, "spring")); // = glide
+                                                                // Moving slide frames read it with or without the glide.
+        assert!(wallpaper_needed(true, WsAnim::Slide, "off"));
+    }
+
+    #[test]
+    fn only_moving_slides_take_a_wallpaper() {
+        assert!(slide_wants_wallpaper(WsAnim::Slide, true));
+        // Fade blends whole captures; a first visit holds frame 0.
+        assert!(!slide_wants_wallpaper(WsAnim::Fade, true));
+        assert!(!slide_wants_wallpaper(WsAnim::Slide, false));
+        assert!(!slide_wants_wallpaper(WsAnim::Fade, false));
+    }
+
+    #[test]
+    fn a_wallpaper_crop_is_used_only_on_an_exact_match() {
+        let wa = RECT {
+            left: 0,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(wp_entry_usable(7, 7, 0x10, wa, 0x10, wa));
+        // Stale gen: a different wallpaper, never blitted.
+        assert!(!wp_entry_usable(6, 7, 0x10, wa, 0x10, wa));
+        // Another monitor.
+        assert!(!wp_entry_usable(7, 7, 0x11, wa, 0x10, wa));
+        // Same monitor, different work area (bar or resolution change).
+        let taller = RECT { top: 0, ..wa };
+        assert!(!wp_entry_usable(7, 7, 0x10, taller, 0x10, wa));
+        let wider = RECT { right: 1921, ..wa };
+        assert!(!wp_entry_usable(7, 7, 0x10, wa, 0x10, wider));
+    }
+
+    // ---- window motion ------------------------------------------------------
+
+    #[test]
+    fn native_drag_moves_preserve_size_and_resizes_change_real_geometry() {
+        unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if msg == WM_CLOSE {
+                let _ = DestroyWindow(h);
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            DefWindowProcW(h, msg, w, l)
+        }
+        // Hidden, owned test window: exercise Win32 placement without changing
+        // any user's windows, focus, or desktop layout. A separate input queue
+        // exercises SWP_ASYNCWINDOWPOS, not its synchronous same-thread fallback.
+        let (send, recv) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || unsafe {
+            let hinst = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let class = w!("astur_drag_geometry_test");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst,
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                w!(""),
+                WS_POPUP,
+                100,
+                100,
+                320,
+                240,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+            send.send(hwnd.0 as isize).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        });
+        let h = recv
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        unsafe {
+            let wait_for = |expected: RECT| {
+                let deadline = Instant::now() + std::time::Duration::from_secs(1);
+                loop {
+                    let live = window_rect_of(h);
+                    if live == expected || Instant::now() >= deadline {
+                        break live;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            let moved = place_drag(DragFrame {
+                hwnd: h,
+                rect: rc(200, 150, 1000, 750),
+                resize: false,
+            });
+            let after_move = wait_for(rc(200, 150, 520, 390));
+            let resized = place_drag(DragFrame {
+                hwnd: h,
+                rect: rc(220, 170, 820, 570),
+                resize: true,
+            });
+            let after_resize = wait_for(rc(220, 170, 820, 570));
+            // Posted intermediate samples cannot overwrite the final tile.
+            let _ = place_drag(DragFrame {
+                hwnd: h,
+                rect: rc(250, 200, 850, 600),
+                resize: false,
+            });
+            let _ = place_drag(DragFrame {
+                hwnd: h,
+                rect: rc(270, 210, 870, 610),
+                resize: false,
+            });
+            set_pos_raw(h, rc(300, 250, 1000, 750));
+            let final_rect = wait_for(rc(300, 250, 1000, 750));
+            let visible = IsWindowVisible(hwnd_from(h)).as_bool();
+            let _ = PostMessageW(hwnd_from(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            owner.join().unwrap();
+            assert!(moved && resized);
+            assert_eq!(after_move, rc(200, 150, 520, 390));
+            assert_eq!(after_resize, rc(220, 170, 820, 570));
+            assert_eq!(final_rect, rc(300, 250, 1000, 750));
+            assert!(!visible);
+        }
+    }
+
+    #[test]
+    fn drag_samples_coalesce_motion_and_stop_at_release() {
+        let mut drag = Drag::new();
+        drag.mode = Mode::Move;
+        drag.hwnd = 7;
+        drag.cur_w = 640;
+        drag.cur_h = 480;
+        let first = drag_frame(&drag, None, 0).unwrap();
+        // A 1000 Hz input burst leaves only the newest sample to place.
+        for x in 1..=1000 {
+            drag.cur_x = x;
+        }
+        let latest = drag_frame(&drag, Some(first), 0).unwrap();
+        assert_eq!(latest.rect, rc(1000, 0, 1640, 480));
+        assert!(!latest.resize);
+        assert_eq!(drag_frame(&drag, Some(latest), 0), None);
+        drag.mode = Mode::Resize;
+        drag.cur_w = 800;
+        let resized = drag_frame(&drag, Some(latest), 0).unwrap();
+        assert!(resized.resize);
+        assert_eq!(resized.rect.right, 1800);
+        drag.mode = Mode::None;
+        assert_eq!(drag_frame(&drag, Some(resized), 0), None);
+        // A fresh drag at the same coordinates still belongs to a new window.
+        drag.mode = Mode::Resize;
+        drag.hwnd = 8;
+        assert_eq!(drag_frame(&drag, Some(resized), 0).unwrap().hwnd, 8);
+        // A newer drag must wait for its own queued start, even for the same HWND.
+        drag.generation = 1;
+        drag.cur_x = 2000;
+        assert_eq!(drag_frame(&drag, None, 0), None);
+        assert_eq!(drag_frame(&drag, None, 1).unwrap().rect.left, 2000);
+        // Busy apps hold their old geometry; constrained-but-processed requests
+        // can land at a different rectangle. Pure moves ignore DPI size changes.
+        let before = rc(0, 0, 640, 480);
+        assert!(drag_placement_pending(before, before, latest));
+        assert!(!drag_placement_pending(before, latest.rect, latest));
+        assert!(!drag_placement_pending(
+            before,
+            rc(1000, 0, 1800, 600),
+            latest
+        ));
+        assert!(!drag_placement_pending(before, rc(0, 0, 700, 500), resized));
+    }
+
+    #[test]
+    fn glide_still_is_the_two_pixel_jitter_band() {
+        let a = RECT {
+            left: 10,
+            top: 10,
+            right: 500,
+            bottom: 400,
+        };
+        assert!(glide_still(&a, &a));
+        let jitter = RECT {
+            left: 12,
+            top: 8,
+            right: 502,
+            bottom: 398,
+        };
+        assert!(glide_still(&a, &jitter));
+        assert!(!glide_still(&a, &RECT { left: 13, ..a }));
+        assert!(!glide_still(&a, &RECT { bottom: 403, ..a }));
+    }
+
+    fn rc(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn glide_damage_covers_only_what_moves_plus_the_shadow() {
+        // 1920x1040 work area. Left window static (1 px jitter), right column
+        // split: the top one grows down over a closed sibling's slot.
+        let items = [
+            (rc(8, 8, 956, 1032), rc(9, 8, 956, 1032)),
+            (rc(964, 8, 1912, 516), rc(964, 8, 1912, 1032)),
+        ];
+        // Union over the moving item only, grown by 32 and clamped.
         assert_eq!(
             glide_damage(&items, &[], 32, 1920, 1040),
             Some(rc(932, 0, 1920, 1040))
