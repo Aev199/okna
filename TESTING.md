@@ -14,6 +14,7 @@
 workspace_mode = shared
 workspace_anchor = right
 workspaces = 8
+status_bar = legacy
 workspace_keys = 1 6 2 7 3 8 4 9
 cursor_follows_focus = false
 ```
