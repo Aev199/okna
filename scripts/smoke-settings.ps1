@@ -76,7 +76,7 @@ workspace_anchor = primary
 workspaces = 4
 start_tiled = true
 cursor_follows_focus = true
-status_bar = off
+status_bar = none
 launcher_enabled = false
 outer_gap = 17
 '@)

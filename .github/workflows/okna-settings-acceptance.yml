@@ -1,3 +1,4 @@
+# Run with the corrected pre-existing disabled-panel fixture.
 name: Okna Windows settings acceptance checks
 'on':
   push:
