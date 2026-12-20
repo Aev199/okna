@@ -4990,7 +4990,7 @@ enum SwitchStep {
 struct Manager {
     monitors: Vec<Monitor>,
     focused_mon: usize,
-    primary: usize, // actual Windows primary display
+    primary: usize,          // actual Windows primary display
     workspace_anchor: usize, // monitor where shared workspace numbering starts
     tiling: bool,
     cfg: Config,
@@ -5892,12 +5892,7 @@ unsafe fn primary_index(monitors: &[Monitor]) -> usize {
 /// `total` workspaces; in shared mode `total` is the GLOBAL number, distributed
 /// round-robin from the selected anchor outward (so it's a total, not per-screen).
 /// Existing workspaces (and their windows) are preserved.
-fn distribute_workspaces(
-    monitors: &mut [Monitor],
-    anchor: usize,
-    total: usize,
-    per_monitor: bool,
-) {
+fn distribute_workspaces(monitors: &mut [Monitor], anchor: usize, total: usize, per_monitor: bool) {
     let n = monitors.len().max(1);
     for (idx, m) in monitors.iter_mut().enumerate() {
         let count = if per_monitor {
@@ -26196,8 +26191,7 @@ fn setup_portable_data() -> Result<(), String> {
             .ok_or_else(|| "neither APPDATA nor USERPROFILE is available".to_string())?;
         std::path::PathBuf::from(profile).join(".okna")
     };
-    std::fs::create_dir_all(&data)
-        .map_err(|e| format!("cannot create {}: {e}", data.display()))?;
+    std::fs::create_dir_all(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
     let probe = data.join(format!(".write-check-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
@@ -26275,7 +26269,7 @@ fn main() {
             }
             CliAction::Version => {
                 attach_parent_console();
-            console_write(&format!("Okna {}\n", env!("CARGO_PKG_VERSION")));
+                console_write(&format!("Okna {}\n", env!("CARGO_PKG_VERSION")));
                 std::process::exit(0);
             }
             CliAction::Help => {
@@ -28403,11 +28397,7 @@ mod tests {
         let mut mgr = test_manager(2, 2);
         mgr.primary = 0;
         assert_eq!(
-            config::workspace_anchor_index(
-                mgr.monitors.len(),
-                1,
-                config::WorkspaceAnchor::Primary,
-            ),
+            config::workspace_anchor_index(mgr.monitors.len(), 1, config::WorkspaceAnchor::Primary,)
             1
         );
         mgr.workspace_anchor = config::workspace_anchor_index(
