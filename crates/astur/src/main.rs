@@ -95,7 +95,7 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Power::{PBT_APMRESUMEAUTOMATIC, SetSuspendState};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
@@ -197,6 +197,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETFOREGROUNDLOCKTIMEOUT, SPI_SETWORKAREA, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_POWERBROADCAST,
     WM_ENDSESSION, WM_ERASEBKGND, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WM_USER, WS_CAPTION,
     WS_CHILD,
 };
@@ -1634,6 +1635,13 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
             restore_all_windows();
         }
         PostQuitMessage(0);
+        return LRESULT(0);
+    }
+    if msg == WM_POWERBROADCAST && w.0 == PBT_APMRESUMEAUTOMATIC as usize {
+        // A dock or monitor may be re-enumerated after sleep without a separate
+        // display-change message reaching this window. Reuse the deferred,
+        // coalesced rebuild path used for display and DPI changes.
+        request_bar_rebuild(true);
         return LRESULT(0);
     }
     if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
