@@ -25,12 +25,15 @@ use std::sync::atomic::{
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
+mod launcher_search;
 mod layout;
+mod settings_ui;
 mod yasb;
 // Config now lives in the shared `astur-config` crate (the settings GUI parses the
 // same model). Aliased to `config` so the rest of this file is unchanged.
 use astur_config as config;
 use config::{config_path, load_config, Config, HotkeyDef, WindowRule};
+use launcher_search::{decoded_text, fuzzy_score};
 use layout::{
     clamp_offset, classify, columns_layout, drag_width, dwindle_layout, edge_inset, grid_layout,
     master_stack, monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout, mosaic_pick,
@@ -114,11 +117,11 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetLastInputInfo, SendInput, ToUnicode, TrackMouseEvent, INPUT,
-    INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    LASTINPUTINFO, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL,
-    VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RBUTTON,
-    VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, SendInput, ToUnicodeEx,
+    TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CAPITAL,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_MENU,
+    VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
@@ -1877,6 +1880,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let vk = kb.vkCode;
                 if !is_modifier_vk(vk) {
                     if down {
+                        // Keep the standard Windows layout switch available;
+                        // otherwise Win+Space adds a space to the query.
+                        if vk == VK_SPACE.0 as u32 && (vk_down(VK_LWIN) || vk_down(VK_RWIN)) {
+                            return CallNextHookEx(None, code, wparam, lparam);
+                        }
                         let hl = LAUNCHER_HWND.load(Ordering::Relaxed);
                         if hl != 0 {
                             let hwnd = hwnd_from(hl);
@@ -1911,7 +1919,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 post(LA_CHAR, ' ' as isize);
                             } else {
                                 // Pack vk + scancode + Shift/CapsLock; the launcher
-                                // thread runs ToUnicode (honours Shift — capitals and
+                                // thread runs ToUnicodeEx (honours Shift — capitals and
                                 // calculator symbols like + * ( ) — which
                                 // MAPVK_VK_TO_CHAR did not). No conversion on the hook.
                                 let shift = vk_down(VK_SHIFT);
@@ -13150,7 +13158,7 @@ unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, su
         "storage_settings" => settings("storagesense"),
         "display_settings" => settings("display"),
         "windows_settings" => settings(""),
-        "astur_settings" => tray_open_settings_async(),
+        "astur_settings" => tray_open_settings(),
         // An existing path: launch runs `start "" "C:\"`, which opens it in
         // File Explorer.
         "task_manager" | "open_drive" => {
@@ -21964,7 +21972,7 @@ fn collect_shortcuts(dir: &std::path::Path, out: &mut std::collections::HashMap<
             if ext == "lnk" || ext == "url" {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                     let name = stem.to_string();
-                    let key = name.to_ascii_lowercase();
+                    let key = name.to_lowercase();
                     out.entry(key.clone()).or_insert(AppEntry {
                         name,
                         name_lc: key,
@@ -22022,7 +22030,7 @@ unsafe fn enumerate_appsfolder(out: &mut std::collections::HashMap<String, AppEn
         if child.is_empty() {
             continue;
         }
-        let key = name.to_ascii_lowercase();
+        let key = name.to_lowercase();
         if !out.contains_key(&key) {
             // The AppsFolder id is usually an AUMID (UWP, e.g. `Microsoft.Windows
             // Notepad_...!App`) — launch via `shell:AppsFolder\<aumid>`. Some Win32
@@ -22071,7 +22079,7 @@ fn launcher_enumerate() -> Vec<AppEntry> {
         unsafe { enumerate_appsfolder(&mut map) };
     }
     for entry in cfg.launcher_entries {
-        let key = entry.label.to_ascii_lowercase();
+        let key = entry.label.to_lowercase();
         let icon_path = if entry.icon.is_empty() || entry.icon.eq_ignore_ascii_case("auto") {
             entry.target.clone()
         } else {
@@ -22312,9 +22320,6 @@ fn icon_worker() {
     }
 }
 
-/// Fuzzy subsequence score for `query` against `cand` (both lowercase). None if
-/// not all query chars appear in order. Higher = better: contiguous runs,
-/// word-boundary starts, and earlier/shorter matches score up.
 unsafe fn launcher_windows() -> Vec<WindowHit> {
     let mut out = Vec::new();
     // A copy: the loop does OpenProcess and title reads per window, and the
@@ -22426,44 +22431,6 @@ fn prefixed_query<'a>(query: &'a str, prefix: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-fn fuzzy_score(query: &str, cand: &str) -> Option<i32> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    let cb = cand.as_bytes();
-    let mut qi = query.chars();
-    let mut want = qi.next();
-    let mut score = 0i32;
-    let mut run = 0i32;
-    let mut matched_first = false;
-    for (i, &c) in cb.iter().enumerate() {
-        let Some(w) = want else { break };
-        let is_boundary = i == 0 || cb[i - 1] == b' ' || cb[i - 1] == b'-' || cb[i - 1] == b'_';
-        if (c as char).eq_ignore_ascii_case(&w) {
-            if i == 0 {
-                matched_first = true;
-            }
-            run += 1;
-            score += 8 + run * 4; // reward contiguous runs
-            if is_boundary {
-                score += 12; // reward start-of-word matches
-            }
-            score -= (i as i32) / 4; // earlier matches slightly better
-            want = qi.next();
-        } else {
-            run = 0;
-        }
-    }
-    if want.is_some() {
-        return None; // ran out of candidate before matching all query chars
-    }
-    score -= cand.len() as i32 / 8; // shorter targets slightly better
-    if matched_first {
-        score += 10;
-    }
-    Some(score)
-}
-
 /// Recompute `filtered` (and clamp `sel`) for the current query.
 fn launcher_refilter(st: &mut LauncherState) {
     let cfg = UI_CFG
@@ -22500,32 +22467,28 @@ fn launcher_refilter(st: &mut LauncherState) {
     let mut filtered: Vec<Hit> = Vec::new();
 
     if let Some(q) = clip_q {
-        let q = q.to_ascii_lowercase();
         let mut scored: Vec<(i32, usize)> = st
             .clipboard
             .iter()
             .enumerate()
             .filter_map(|(i, text)| {
-                fuzzy_score(&q, &text.replace(['\r', '\n'], " ").to_ascii_lowercase())
-                    .map(|score| (score, i))
+                fuzzy_score(q, &text.replace(['\r', '\n'], " ")).map(|score| (score, i))
             })
             .collect();
         scored.sort_by_key(|r| std::cmp::Reverse(r.0));
         filtered.extend(scored.into_iter().map(|(_, i)| Hit::Clipboard(i)));
         st.calc = None;
     } else if let Some(q) = emoji_q {
-        let q = q.to_ascii_lowercase();
         let mut scored: Vec<(i32, usize)> = st
             .emoji
             .iter()
             .enumerate()
-            .filter_map(|(i, item)| fuzzy_score(&q, &item.name_lc).map(|score| (score, i)))
+            .filter_map(|(i, item)| fuzzy_score(q, &item.name_lc).map(|score| (score, i)))
             .collect();
         scored.sort_by_key(|r| std::cmp::Reverse(r.0));
         filtered.extend(scored.into_iter().map(|(_, i)| Hit::Emoji(i)));
         st.calc = None;
     } else {
-        let q = query.to_ascii_lowercase();
         st.calc = cfg
             .launcher_source_calc
             .then(|| calc_eval(query))
@@ -22539,7 +22502,7 @@ fn launcher_refilter(st: &mut LauncherState) {
             .iter()
             .enumerate()
             .filter_map(|(i, entry)| {
-                fuzzy_score(&q, &entry.name_lc).map(|score| {
+                fuzzy_score(query, &entry.name_lc).map(|score| {
                     let boost = if cfg.launcher_mru {
                         launcher_mru_score(&entry.path)
                     } else {
@@ -22558,7 +22521,7 @@ fn launcher_refilter(st: &mut LauncherState) {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, win)| {
-                    fuzzy_score(&q, &win.title_lc).map(|score| {
+                    fuzzy_score(query, &win.title_lc).map(|score| {
                         let boost = if cfg.launcher_mru {
                             launcher_mru_score(&win.exe)
                         } else {
@@ -24208,7 +24171,7 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                 }
                 LA_KEY => {
                     // Raw key from the hook: vk | scan<<16 | shift<<32 | caps<<33.
-                    // ToUnicode here (off the hook thread) with a synthetic key
+                    // Translate here (off the hook thread) with a synthetic key
                     // state, so Shift and CapsLock produce the right character —
                     // capitals, and the calculator's + * ( ) ^ % symbols.
                     let vk = (l.0 & 0xFFFF) as u32;
@@ -24222,22 +24185,26 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                     if caps {
                         state[VK_CAPITAL.0 as usize] = 0x01;
                     }
+                    if !LAUNCHER_OPEN.load(Ordering::Relaxed) {
+                        return LRESULT(0);
+                    }
+                    // This popup never takes foreground focus. Use the input
+                    // layout of the active window, not the picker's own thread.
+                    let foreground = GetForegroundWindow();
+                    let layout = GetKeyboardLayout(GetWindowThreadProcessId(foreground, None));
                     // wFlags = 0, not 0x4 (no state change): 0 keeps a pending
                     // dead key in this thread's buffer, so ´ then e composes é
                     // on US-Intl / German / French layouts.
                     let mut buf = [0u16; 8];
-                    let n = ToUnicode(vk, scan, Some(&state), &mut buf, 0);
-                    if n >= 1 {
-                        if let Some(c) = char::decode_utf16(buf[..n as usize].iter().copied())
-                            .next()
-                            .and_then(|r| r.ok())
-                            .filter(|c| *c >= ' ')
-                        {
+                    let n = ToUnicodeEx(vk, scan, &state, &mut buf, 0, layout);
+                    if n > 0 {
+                        let mut text = decoded_text(&buf[..(n as usize).min(buf.len())]).peekable();
+                        if text.peek().is_some() {
                             // Inline, not re-posted as LA_CHAR: a re-post lands
                             // behind the Space / Backspace / Enter the hook
                             // already queued, so whenever this thread lagged,
                             // "cod"+Enter launched the pick for "co".
-                            launcher_edit_query(h, |q| q.push(c));
+                            launcher_edit_query(h, |q| q.extend(text));
                         }
                     }
                 }
@@ -25536,7 +25503,7 @@ unsafe fn tray_add(hwnd: HWND) {
         hIcon: tray_icon(),
         ..Default::default()
     };
-    for (i, c) in "Astur".encode_utf16().enumerate().take(127) {
+    for (i, c) in "Okna".encode_utf16().enumerate().take(127) {
         nid.szTip[i] = c;
     }
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -25552,53 +25519,8 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-/// Launch the sibling settings GUI (`astur-settings.exe` next to this exe),
-/// or bring the open one forward: a second instance exits on its
-/// single-instance lock with no window, so with Settings on another
-/// workspace, minimised or behind, the click looked dead. ActivateWindow
-/// switches to its workspace, restores and focuses it. The exe check keeps
-/// a same-titled window (FindWindowW ignores case: the "Astur settings"
-/// error box below) from matching.
-unsafe fn tray_open_settings() {
-    let open = FindWindowW(PCWSTR::null(), w!("Astur Settings")).unwrap_or_default();
-    if !open.0.is_null() && window_exe(open).is_some_and(|e| floats_by_default(&e)) {
-        push_cmd(Cmd::ActivateWindow(open.0 as isize));
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else { return };
-    let path = dir.join("astur-settings.exe");
-    let Err(error) = std::process::Command::new(&path).spawn() else {
-        return;
-    };
-    let message = format!(
-        "Could not open settings GUI.\r\n\r\nExpected:\r\n{}\r\n\r\n{}\r\n\r\nSource build:\r\ncargo build --release",
-        path.display(),
-        error
-    );
-    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = MessageBoxW(
-        None,
-        PCWSTR(text.as_ptr()),
-        w!("Astur settings"),
-        MB_OK | MB_ICONERROR,
-    );
-}
-
-/// `tray_open_settings` on its own thread. The tray window lives on the main
-/// thread, which pumps the low-level hooks: process creation there (image
-/// load, AV scan; an estimated 5-50 ms, not measured) stalled every mouse and
-/// key event for its duration. The error MessageBox runs its own modal loop,
-/// so it is fine on the worker.
-unsafe fn tray_open_settings_async() {
-    let spawned = std::thread::Builder::new()
-        .name("tray-settings".to_string())
-        .spawn(|| unsafe { tray_open_settings() });
-    if spawned.is_err() {
-        tray_open_settings();
-    }
+fn tray_open_settings() {
+    settings_ui::open_from_tray();
 }
 
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -25606,13 +25528,11 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         // Classic NOTIFYICON callback: lParam low word = the mouse message.
         let event = (l.0 as u32) & 0xFFFF;
         if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
-            tray_open_settings_async();
+            tray_open_settings();
         } else if event == WM_RBUTTONUP {
             if let Ok(menu) = CreatePopupMenu() {
-                let s1: Vec<u16> = "Settings\0".encode_utf16().collect();
-                let s2: Vec<u16> = "Quit\0".encode_utf16().collect();
-                let _ = AppendMenuW(menu, MF_STRING, TRAY_SETTINGS, PCWSTR(s1.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, TRAY_QUIT, PCWSTR(s2.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, TRAY_SETTINGS, w!("Настройки…"));
+                let _ = AppendMenuW(menu, MF_STRING, TRAY_QUIT, w!("Выход"));
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 // Required so the menu dismisses when you click elsewhere.
@@ -25628,7 +25548,7 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 );
                 let _ = DestroyMenu(menu);
                 match cmd.0 as usize {
-                    TRAY_SETTINGS => tray_open_settings_async(),
+                    TRAY_SETTINGS => tray_open_settings(),
                     TRAY_QUIT => {
                         tray_remove(h);
                         rsb_close();
@@ -25686,6 +25606,7 @@ Usage: okna.exe [option]
   --check              print a diagnostics report (version, DPI awareness,
                        monitors + their DPI, config paths, log path) and
                        save it next to the config
+  --settings           open settings without managing any windows
   --version            print the version
   --help               print this
   --wait-for-pid <pid> wait for that process to exit, then run (used by the
@@ -25699,6 +25620,7 @@ Log:    okna.log in the same folder (set log_level in okna.conf)
 enum CliAction {
     Run,
     Check,
+    Settings,
     Version,
     Help,
     WaitForPid(u32),
@@ -25708,6 +25630,7 @@ fn parse_args() -> CliAction {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("--check" | "-check" | "/check") => CliAction::Check,
+        Some("--settings") => CliAction::Settings,
         Some("--version" | "-V") => CliAction::Version,
         Some("--help" | "-h" | "-?" | "/?") => CliAction::Help,
         Some("--wait-for-pid") => match args.next().and_then(|v| v.parse().ok()) {
@@ -26276,8 +26199,8 @@ fn main() {
             std::process::exit(1);
         }
 
-        // Command line, before anything is created. `--check`/`--version`/
-        // `--help` answer and exit; `--wait-for-pid` is the restart hand-off.
+        // Handle diagnostics and settings before the manager installs hooks.
+        // Wait-for-PID is the separate manager restart hand-off.
         match parse_args() {
             CliAction::Check => {
                 attach_parent_console();
@@ -26285,6 +26208,9 @@ fn main() {
                 let cfg = load_config().unwrap_or_else(|_| config::default_config());
                 LOG_LEVEL.store(log_level_from_str(&cfg.log_level), Ordering::Relaxed);
                 std::process::exit(run_check());
+            }
+            CliAction::Settings => {
+                std::process::exit(i32::from(!settings_ui::run()));
             }
             CliAction::Version => {
                 attach_parent_console();
@@ -28880,6 +28806,46 @@ mod tests {
             mon,
             Some(full)
         ));
+    }
+
+    #[test]
+    fn launcher_finds_a_cyrillic_shortcut_from_unicode_keyboard_text() {
+        let folder = std::env::temp_dir().join(format!("okna-launcher-ru-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["Съёмка экрана.lnk", "Калькулятор.lnk"] {
+            std::fs::write(folder.join(name), []).unwrap();
+        }
+        let mut apps = HashMap::new();
+        collect_shortcuts(&folder, &mut apps);
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        let typed: Vec<u16> = "СЪЕМКА".encode_utf16().collect();
+        let mut st = LauncherState {
+            query: decoded_text(&typed).collect(),
+            all: apps.into_values().collect(),
+            files: Vec::new(),
+            windows: Vec::new(),
+            clipboard: Vec::new(),
+            emoji: Vec::new(),
+            filtered: Vec::new(),
+            calc: None,
+            sel: 0,
+            scroll: 0,
+            loaded: true,
+            wide: false,
+            window_only: false,
+            search_gen: 0,
+            file_cache: VecDeque::new(),
+        };
+        launcher_refilter(&mut st);
+        let [Hit::App(index)] = st.filtered.as_slice() else {
+            panic!("expected one app to match the typed query");
+        };
+        assert_eq!(st.all[*index].name, "Съёмка экрана");
+        assert_eq!(
+            std::path::Path::new(&st.all[*index].path).file_name(),
+            Some(std::ffi::OsStr::new("Съёмка экрана.lnk")),
+        );
     }
 
     // ---- launcher file search (batch 9, LAUNCH-10 / LAUNCH-11) ------------------

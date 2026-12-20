@@ -37,3 +37,42 @@ BEGIN
         VALUE "Translation", 0x409, 1200
     END
 END
+
+// Native, keyboard-accessible first-use settings, kept in okna.exe.
+// IDs are shared with src/settings_ui.rs and the portable smoke test.
+#include <windows.h>
+#pragma code_page(65001)
+
+101 DIALOGEX 0, 0, 333, 273
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_TOOLWINDOW
+CAPTION "Настройки Okna"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    LTEXT "Для двух мониторов можно выбрать готовый пресет.", -1, 9, 8, 315, 11
+    PUSHBUTTON "Два независимых экрана", 2010, 9, 23, 125, 16
+    PUSHBUTTON "Как начать?", 2011, 140, 23, 84, 16
+
+    LTEXT "Режим пространств", -1, 9, 48, 113, 10
+    COMBOBOX 2001, 126, 45, 198, 77, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Начинать нумерацию с", -1, 9, 67, 113, 10
+    COMBOBOX 2002, 126, 64, 198, 91, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Число пространств (1–20)", -1, 9, 86, 113, 10
+    EDITTEXT 2003, 126, 83, 45, 14, ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Клавиши по порядку", -1, 9, 105, 113, 10
+    EDITTEXT 2004, 126, 102, 198, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Основной модификатор", -1, 9, 124, 113, 10
+    COMBOBOX 2005, 126, 121, 198, 109, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Панель пространств", -1, 9, 143, 113, 10
+    COMBOBOX 2006, 126, 140, 198, 95, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    AUTOCHECKBOX "Автоматически раскладывать окна при запуске", 2007, 9, 160, 315, 12, WS_TABSTOP
+    AUTOCHECKBOX "Перемещать курсор за фокусом", 2008, 9, 175, 315, 12, WS_TABSTOP
+    AUTOCHECKBOX "Включить поиск приложений (модификатор + пробел)", 2009, 9, 190, 315, 12, WS_TABSTOP
+
+    LTEXT "Файл", -1, 9, 210, 29, 10
+    EDITTEXT 2012, 42, 207, 282, 14, ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "", 2013, 9, 225, 315, 23
+    DEFPUSHBUTTON "Сохранить", IDOK, 176, 248, 71, 16
+    PUSHBUTTON "Отмена", IDCANCEL, 253, 248, 71, 16
+END

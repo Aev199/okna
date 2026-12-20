@@ -34,6 +34,8 @@ pub struct WindowRule {
     pub monitor: Option<usize>,
 }
 
+pub mod first_run;
+
 /// Extra configurable key binding. Chords use names such as ALT+Q,
 /// ALT+SHIFT+F2. `action` is resolved by the WM onto its command queue.
 #[derive(Clone, PartialEq, Debug)]
@@ -5224,7 +5226,7 @@ outer_gap = 4
     }
 
     #[test]
-    fn shared_active_workspace_keeps_papka_visible_when_right_monitor_is_unplugged() {
+    fn shared_active_workspace_keeps_left_context_when_right_monitor_is_unplugged() {
         let right_anchor = workspace_anchor_index(2, 0, WorkspaceAnchor::Right);
         let global = shared_workspace_to_global(0, 0, 2, right_anchor);
         assert_eq!(global, 1); // Alt+6 in the two-monitor setup.
