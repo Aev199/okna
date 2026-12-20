@@ -1,0 +1,44 @@
+name: Astur baseline on Windows MSVC
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    name: Build and test pinned Astur baseline
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the pinned Astur revision
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: Page011/Astur
+          ref: 04e043342eca65ca0903e3c69e671c843399a8f8
+          path: baseline
+
+      - name: Install stable Rust for the Windows MSVC host
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Record toolchain versions
+        run: |
+          rustc -vV
+          cargo --version
+
+      - name: Build the Astur release binary
+        working-directory: baseline
+        run: cargo build --release -p astur
+
+      - name: Test the root Cargo workspace
+        working-directory: baseline
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --workspace
+
+      - name: Test the separate RSB workspace
+        working-directory: baseline/rsb
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test
