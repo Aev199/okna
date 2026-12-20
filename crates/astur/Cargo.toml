@@ -1,0 +1,65 @@
+[package]
+name = "okna"
+version = "0.1.0-alpha.1"
+edition = "2021"
+description = "Independent multi-monitor workspaces for Windows"
+license = "Apache-2.0"
+homepage = "https://astur.app"
+repository = "https://github.com/Page011/Astur"
+keywords = ["windows", "tiling", "window-manager", "alt-drag"]
+categories = ["os::windows-apis"]
+
+[[bin]]
+name = "okna"
+path = "src/main.rs"
+
+[build-dependencies]
+# Embeds the app icon (assets/astur.ico) into the exe so Explorer, the taskbar,
+# Alt+Tab, and shortcuts show the Astur hawk instead of the default exe icon.
+embed-resource = "2"
+
+[dependencies]
+astur-config = { path = "../astur-config" }
+serde_json = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Power",
+    "Win32_Media",
+    "Win32_Storage_Xps",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Controls",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    # IShellBrowser / IShellView for shell_execute_unelevated.
+    "Win32_System_Ole",
+    "Win32_System_Search",
+    "Win32_System_Shutdown",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Registry",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+]

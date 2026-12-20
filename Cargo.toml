@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/astur",          # the window manager (the binary users run)
+    "crates/astur-config",   # shared config parsing (WM + settings GUI)
+]
+
+# Release profile applies workspace-wide. The WM still ships tiny: LTO, strip,
+# panic=abort, single codegen unit.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Release plus line tables, for WPA / ETW sampling. It inherits every codegen
+# setting from release, so a trace measures the code that ships:
+#   cargo build --profile profiling -p okna   ->  target/profiling/okna.exe
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
