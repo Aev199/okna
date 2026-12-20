@@ -73,18 +73,18 @@ pub fn workspace_anchor_index(
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
-    pub per_monitor: bool,         // true: Alt+1..9 switches focused monitor only
+    pub per_monitor: bool, // true: Alt+1..9 switches focused monitor only
     pub workspace_anchor: WorkspaceAnchor, // shared mode: where workspace 1 starts
-    pub start_tiled: bool,         // tile automatically on launch
-    pub outer_gap: i32,            // gap between windows and screen edge (the smallest edge's)
+    pub start_tiled: bool, // tile automatically on launch
+    pub outer_gap: i32,    // gap between windows and screen edge (the smallest edge's)
     pub outer_gap_extra: [i32; 4], // per edge above outer_gap: top, right, bottom, left
-    pub inner_gap: i32,            // gap between adjacent windows
-    pub master_ratio: f32,         // fraction of width given to the master window
-    pub workspaces: usize,         // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
-    pub workspace_keys: Vec<u32>,  // VK code per workspace; Alt+key switches, +Shift moves
+    pub inner_gap: i32,    // gap between adjacent windows
+    pub master_ratio: f32, // fraction of width given to the master window
+    pub workspaces: usize, // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
+    pub workspace_keys: Vec<u32>, // VK code per workspace; Alt+key switches, +Shift moves
     pub workspace_names: Vec<String>, // optional display names, in workspace order
     pub workspace_icons: Vec<String>, // optional short labels/icons, in workspace order
-    pub layout: String,            // default layout: one of LAYOUTS
+    pub layout: String,    // default layout: one of LAYOUTS
     pub layout_cycle: Vec<String>, // what next / previous step through, in order; empty = LAYOUTS
     pub monitor_layouts: Vec<String>, // per monitor (1st entry = monitor 1); "" = `layout`
     pub workspace_layouts: Vec<String>, // per workspace number; "" = its monitor's layout
@@ -92,23 +92,23 @@ pub struct Config {
     pub scroll_default_width: f32, // scrolling: new column width, fraction of the view
     pub scroll_width_presets: Vec<f32>, // scrolling: column widths Alt+R cycles
     pub scroll_height_presets: Vec<f32>, // scrolling: tile heights Alt+Shift+R cycles
-    pub scroll_center: String,     // scrolling viewport: never | always | on-overflow
-    pub scroll_peek: i32,          // scrolling: sliver of the next column per edge, logical px
-    pub scroll_move: String,       // scrolling: what move-column moves: column | stack
-    pub tab_bar_height: i32,       // tabbed-column tab bar, logical px
-    pub terminal: String,          // command launched by Alt+Enter
-    pub browser: String,           // Alt+Shift+Enter; empty = default browser
-    pub unfocused_opacity: f32,    // 0.0-1.0 alpha for unfocused windows (1.0 = off)
-    pub border_enabled: bool,      // draw coloured DWM borders (Windows 11)
-    pub focused_border: u32,       // COLORREF for the focused window border
-    pub unfocused_border: u32,     // COLORREF for unfocused window borders
+    pub scroll_center: String, // scrolling viewport: never | always | on-overflow
+    pub scroll_peek: i32,  // scrolling: sliver of the next column per edge, logical px
+    pub scroll_move: String, // scrolling: what move-column moves: column | stack
+    pub tab_bar_height: i32, // tabbed-column tab bar, logical px
+    pub terminal: String,  // command launched by Alt+Enter
+    pub browser: String,   // Alt+Shift+Enter; empty = default browser
+    pub unfocused_opacity: f32, // 0.0-1.0 alpha for unfocused windows (1.0 = off)
+    pub border_enabled: bool, // draw coloured DWM borders (Windows 11)
+    pub focused_border: u32, // COLORREF for the focused window border
+    pub unfocused_border: u32, // COLORREF for unfocused window borders
     pub cursor_follows_focus: bool, // warp the mouse to the focused window
     pub focus_follows_mouse: bool, // hovering a window focuses it (focus follows mouse)
-    pub animations: bool,          // animate tiling moves + workspace slides
-    pub animation_ms: i32,         // animation duration in ms (0 disables; clamp 0..2000)
-    pub workspace_slide: bool,     // back-compat: false forces workspace_anim = off
-    pub workspace_anim: String,    // workspace-switch style: off | slide | fade
-    pub window_anim: String,       // window move/open/close/resize: off | glide
+    pub animations: bool,  // animate tiling moves + workspace slides
+    pub animation_ms: i32, // animation duration in ms (0 disables; clamp 0..2000)
+    pub workspace_slide: bool, // back-compat: false forces workspace_anim = off
+    pub workspace_anim: String, // workspace-switch style: off | slide | fade
+    pub window_anim: String, // window move/open/close/resize: off | glide
     pub popup_font_name: String,
     pub popup_font_size: i32,
     pub popup_font_weight: i32,
