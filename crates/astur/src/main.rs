@@ -25687,7 +25687,7 @@ unsafe fn message_box(message: &str) {
 // =========================================================================
 // Single-instance guard
 // =========================================================================
-// Astur ships as a portable exe with no installer, so double-launching it is a
+// Okna ships as a portable exe with no installer, so double-launching it is a
 // normal accident — and two managers is not a degraded experience, it is a
 // broken one: two LL hook chains (every Cmd pushed twice, Alt suppressed
 // twice), two sets of per-monitor bars stacked on each other, two managers
@@ -25696,16 +25696,17 @@ unsafe fn message_box(message: &str) {
 //
 // A named mutex in the Local\ namespace scopes this per user session, which is
 // what we want: two people fast-user-switched on one machine each get their
-// own Astur.
+// own window manager, while Astur and Okna cannot manage the same session.
 
-const INSTANCE_MUTEX: PCWSTR = w!(r"Local\okna.instance");
+// Shared with Astur so only one fork can capture the desktop's global hotkeys.
+const INSTANCE_MUTEX: PCWSTR = w!(r"Local\astur.instance");
 
 /// Held for the process lifetime by the owning instance. Never released
 /// explicitly — the kernel drops it when the process exits, including on a
 /// crash or a kill, which is exactly the behaviour we want.
 static INSTANCE_LOCK: AtomicIsize = AtomicIsize::new(0);
 
-/// Take the single-instance lock. `false` = another Astur already owns it.
+/// Take the shared Astur/Okna lock. `false` = another manager owns it.
 unsafe fn claim_single_instance() -> bool {
     let Ok(handle) = CreateMutexW(None, true, INSTANCE_MUTEX) else {
         return true; // cannot create the mutex: do not block the user's WM
@@ -25725,7 +25726,7 @@ unsafe fn claim_single_instance() -> bool {
 /// Probe without taking it (used by `--check`).
 unsafe fn instance_already_running() -> bool {
     // If WE hold it, the answer is no. Without this the running WM's own
-    // startup report says "a second Astur is running" and points at itself —
+    // startup report says "a second manager is running" and points at itself —
     // a false alarm in exactly the diagnostic people would paste into a bug
     // report.
     if INSTANCE_LOCK.load(Ordering::Relaxed) != 0 {
@@ -26004,7 +26005,7 @@ unsafe fn diagnostics_report(dpi_aware: bool, live: bool) -> String {
     out.push_str(&format!(
         "  other instance : {}\n",
         if instance_already_running() {
-            "YES — a second Astur is running; they will fight over your windows"
+            "YES — Astur or Okna is already running in this session"
         } else {
             "no"
         }
@@ -26255,10 +26256,12 @@ fn main() {
         // One manager per session. Two would fight over the same windows.
         if !claim_single_instance() {
             attach_parent_console();
-            console_write("Okna is already running.\n");
-            message_box(
-                "Okna is already running.\n\nUse the tray icon to quit it.",
+            let message = concat!(
+                "Astur or Okna is already running in this session.\n\n",
+                "Only one can manage the same windows and global hotkeys. Close the other manager first.",
             );
+            console_write(&format!("{message}\n"));
+            message_box(message);
             std::process::exit(0);
         }
 
