@@ -703,6 +703,7 @@ mod tests {
                 .map(|i| super::super::Monitor::new(0x1000 + i, super::super::RECT::default(), 3))
                 .collect(),
             primary: 1,
+            workspace_anchor: 1,
             focused_mon: 1,
             tiling: true,
             cfg: super::super::Config::defaults(),
