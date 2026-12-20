@@ -14084,7 +14084,9 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 return;
             }
             let free = !mgr.tiling
-                || mgr.monitors[from_mi].workspaces[from_a].floating.contains(&h)
+                || mgr.monitors[from_mi].workspaces[from_a]
+                    .floating
+                    .contains(&h)
                 || mgr.layout(to_mi, to_local) == "floating";
             cancel_glide();
             if free && from_mi != to_mi && !move_free_window(h, &mgr.monitors[to_mi]) {

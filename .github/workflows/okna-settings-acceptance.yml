@@ -2,7 +2,7 @@ name: Okna Windows alpha 2 acceptance checks
 'on':
   push:
     branches: ['codex/okna-settings-acceptance-20261220', 'main']
-    paths: ['.github/workflows/okna-settings-acceptance.yml']
+    paths: ['.github/workflows/okna-settings-acceptance.yml', 'crates/**']
 permissions:
   contents: read
 jobs:
