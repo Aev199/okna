@@ -28500,7 +28500,9 @@ mod tests {
             add(&mut mgr, 0, 1, h, false);
             style_window(w, false, &mgr.cfg);
             assert_eq!(shown_alpha(w), 127);
-            mgr.cfg.opaque_apps.push(name.to_string_lossy().into_owned());
+            mgr.cfg
+                .opaque_apps
+                .push(name.to_string_lossy().into_owned());
             unstyle_window(w);
             for focused in [true, false] {
                 style_window(w, focused, &mgr.cfg);

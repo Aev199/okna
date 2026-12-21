@@ -21,7 +21,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust install failed' }
           rustup override set 1.98.1-x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain selection failed' }
-      - name: Verify packaged candidate on Windows
+      - name: Verify opacity, monitor routing and portable archive on Windows
         shell: pwsh
         run: ./scripts/check-portable.ps1
       - name: Upload Windows test ZIP
