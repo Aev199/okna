@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/astur-settings",
     "crates/astur",          # the window manager (the binary users run)
     "crates/astur-config",   # shared config parsing (WM + settings GUI)
 ]

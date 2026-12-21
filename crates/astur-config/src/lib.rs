@@ -36,6 +36,54 @@ pub struct WindowRule {
 
 pub mod first_run;
 
+// Both executables resolve the same profile before opening files or starting threads.
+pub fn setup_portable_data() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate Okna.exe: {e}"))?;
+    let Some(root) = exe.parent() else {
+        return Err("the executable has no parent folder".into());
+    };
+    let portable = root.join("okna.portable").is_file();
+    let data = if portable {
+        root.join("data")
+    } else if let Some(appdata) = std::env::var_os("APPDATA") {
+        std::path::PathBuf::from(appdata).join("Okna")
+    } else {
+        let profile = std::env::var_os("USERPROFILE")
+            .ok_or_else(|| "neither APPDATA nor USERPROFILE is available".to_string())?;
+        std::path::PathBuf::from(profile).join(".okna")
+    };
+    std::fs::create_dir_all(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
+    let probe = data.join(format!(".write-check-{}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"Okna write check"))
+        .map_err(|e| format!("cannot write to {}: {e}", data.display()))?;
+    std::fs::remove_file(&probe)
+        .map_err(|e| format!("cannot clean up the write check in {}: {e}", data.display()))?;
+    std::env::set_var("OKNA_DATA_DIR", &data);
+
+    for (key, name) in [
+        ("ASTUR_CONFIG", "okna.conf"),
+        ("ASTUR_NAVBAR", "navbar.conf"),
+        ("ASTUR_RESCUE", "rescue.lst"),
+        ("ASTUR_STATE", "state.conf"),
+        ("ASTUR_MRU", "launcher-mru.conf"),
+        ("ASTUR_LOG", "okna.log"),
+        ("ASTUR_WALLPAPERS", "wallpapers"),
+        ("ASTUR_CHECK", "okna-check.txt"),
+    ] {
+        std::env::set_var(key, data.join(name));
+    }
+    if portable {
+        std::env::set_var("OKNA_PORTABLE", "1");
+    } else {
+        std::env::remove_var("OKNA_PORTABLE");
+    }
+    Ok(())
+}
+
 /// Extra configurable key binding. Chords use names such as ALT+Q,
 /// ALT+SHIFT+F2. `action` is resolved by the WM onto its command queue.
 #[derive(Clone, PartialEq, Debug)]
