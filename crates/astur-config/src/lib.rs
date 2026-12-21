@@ -2547,7 +2547,10 @@ pub fn parse_bool(v: &str) -> bool {
 /// Exact executable basename, independent of the install directory.
 pub fn app_list_contains(apps: &[String], path: &str) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
-    !name.is_empty() && apps.iter().any(|app| app.eq_ignore_ascii_case(name) || app.to_lowercase() == name.to_lowercase())
+    !name.is_empty()
+        && apps
+            .iter()
+            .any(|app| app.eq_ignore_ascii_case(name) || app.to_lowercase() == name.to_lowercase())
 }
 
 fn parse_list(v: &str) -> Vec<String> {

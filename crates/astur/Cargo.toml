@@ -1,6 +1,6 @@
 [package]
 name = "okna"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 edition = "2021"
 description = "Independent multi-monitor workspaces for Windows"
 license = "Apache-2.0"

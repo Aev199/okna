@@ -307,7 +307,7 @@ unsafe extern "system" fn dialog_proc(
             put_text(
                 hwnd,
                 STATUS,
-                "Смена начального экрана применяется после перезапуска Okna.",
+                "Изменения схемы экранов применяются сразу после сохранения настроек.",
             );
             move_near_pointer(hwnd);
             GUI_WINDOW.store(hwnd.0 as isize, Ordering::Release);

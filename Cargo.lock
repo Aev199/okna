@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "okna"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "astur-config",
  "embed-resource",
@@ -2285,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "okna-settings"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "astur-config",
  "eframe",

@@ -1754,9 +1754,22 @@ impl App {
                 ui.label("При уменьшении числа пространств окна из лишних пространств перейдут в первое.");
             }
             ui.horizontal_wrapped(|ui| {
-                for (anchor, title) in [(astur_config::WorkspaceAnchor::Left, "1–4 слева · 6–9 справа"), (astur_config::WorkspaceAnchor::Right, "1–4 справа · 6–9 слева")] {
-                    let preset = astur_config::first_run::FirstRunSettings::two_independent_displays();
-                    let active = !c.per_monitor && c.workspace_anchor == anchor && c.workspaces == preset.workspaces && c.workspace_keys == preset.keys;
+                for (anchor, title) in [
+                    (
+                        astur_config::WorkspaceAnchor::Left,
+                        "1–4 слева · 6–9 справа",
+                    ),
+                    (
+                        astur_config::WorkspaceAnchor::Right,
+                        "1–4 справа · 6–9 слева",
+                    ),
+                ] {
+                    let preset =
+                        astur_config::first_run::FirstRunSettings::two_independent_displays();
+                    let active = !c.per_monitor
+                        && c.workspace_anchor == anchor
+                        && c.workspaces == preset.workspaces
+                        && c.workspace_keys == preset.keys;
                     if ui.selectable_label(active, title).clicked() {
                         c.per_monitor = false;
                         c.workspace_anchor = anchor;
@@ -3892,13 +3905,14 @@ fn exception_name(input: &str) -> Option<String> {
     if name.is_empty() || name.contains([',', ';', '*', '?', '|', '"', ':', '#', '\n', '\r']) {
         return None;
     }
-    let exe = if name.eq_ignore_ascii_case("telegram desktop") || name.eq_ignore_ascii_case("telegram") {
-        "Telegram.exe".to_owned()
-    } else if name.to_ascii_lowercase().ends_with(".exe") && name.len() > 4 {
-        name.to_owned()
-    } else {
-        return None;
-    };
+    let exe =
+        if name.eq_ignore_ascii_case("telegram desktop") || name.eq_ignore_ascii_case("telegram") {
+            "Telegram.exe".to_owned()
+        } else if name.to_ascii_lowercase().ends_with(".exe") && name.len() > 4 {
+            name.to_owned()
+        } else {
+            return None;
+        };
     Some(exe)
 }
 
@@ -3924,15 +3938,23 @@ fn app_exceptions(ui: &mut Ui, f: &mut Find, c: &mut Config, input: &mut String)
             if ui.button("Telegram Desktop").clicked() {
                 *input = "Telegram.exe".into();
             }
-            ui.add(egui::TextEdit::singleline(input).desired_width(175.0).hint_text("Имя файла .exe"));
+            ui.add(
+                egui::TextEdit::singleline(input)
+                    .desired_width(175.0)
+                    .hint_text("Имя файла .exe"),
+            );
         });
         let name = exception_name(input);
         if !input.is_empty() && name.is_none() {
             ui.label("Укажите имя программы с расширением .exe без масок.");
         }
         ui.horizontal_wrapped(|ui| {
-            for (label, opaque) in [("Не управлять", false), ("Не затемнять", true)] {
-                if ui.add_enabled(name.is_some(), egui::Button::new(label)).clicked() {
+            for (label, opaque) in [("Не управлять", false), ("Не затемнять", true)]
+            {
+                if ui
+                    .add_enabled(name.is_some(), egui::Button::new(label))
+                    .clicked()
+                {
                     if let Some(name) = &name {
                         set_exception(c, name, Some(opaque));
                         input.clear();
@@ -3945,7 +3967,11 @@ fn app_exceptions(ui: &mut Ui, f: &mut Find, c: &mut Config, input: &mut String)
             for app in apps {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(app);
-                    ui.label(if opaque { "Не затемнять" } else { "Не управлять" });
+                    ui.label(if opaque {
+                        "Не затемнять"
+                    } else {
+                        "Не управлять"
+                    });
                     if ui.small_button("Сменить режим").clicked() {
                         change = Some((app.clone(), Some(!opaque)));
                     }

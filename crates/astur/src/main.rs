@@ -5430,6 +5430,13 @@ unsafe fn match_window_rule(hwnd: HWND) -> Option<RulePlacement> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&exe_path);
+    if config::app_list_contains(&EXCLUDED_APPS.lock().unwrap(), exe_name) {
+        return Some(RulePlacement {
+            action: RuleAction::Ignore,
+            workspace: None,
+            monitor: None,
+        });
+    }
     WINDOW_RULES.lock().unwrap().iter().find_map(|rule| {
         let exe_value = if rule.exe.contains('\\') || rule.exe.contains('/') {
             exe_path.as_str()
@@ -5602,11 +5609,6 @@ unsafe fn manage_reject(hwnd: HWND) -> Option<&'static str> {
         .any(|c| c.eq_ignore_ascii_case(&class))
     {
         return Some("ignore_classes");
-    }
-    if !EXCLUDED_APPS.lock().unwrap().is_empty()
-        && window_exe(hwnd).is_some_and(|exe| config::app_list_contains(&EXCLUDED_APPS.lock().unwrap(), &exe))
-    {
-        return Some("excluded_apps");
     }
     match_window_rule(hwnd)
         .is_some_and(|r| r.action == RuleAction::Ignore)
@@ -8389,7 +8391,9 @@ fn styled_alpha(focused: bool, unfocused_opacity: f32) -> Option<u8> {
 // Keep the same alpha target for normal styling and the motion compositor.
 // None leaves the application's own transparency mechanism untouched.
 unsafe fn window_alpha(hwnd: HWND, focused: bool, cfg: &Config) -> Option<u8> {
-    if !cfg.opaque_apps.is_empty() && tracked_exe(hwnd).is_some_and(|exe| config::app_list_contains(&cfg.opaque_apps, &exe)) {
+    if !cfg.opaque_apps.is_empty()
+        && tracked_exe(hwnd).is_some_and(|exe| config::app_list_contains(&cfg.opaque_apps, &exe))
+    {
         return None;
     }
     styled_alpha(focused, cfg.unfocused_opacity)
@@ -8422,10 +8426,7 @@ unsafe fn shown_alpha(hwnd: HWND) -> u8 {
 /// style_window leaves it at when it ends `focused` or not).
 unsafe fn motion_dims(hwnd: HWND, focused: bool, cfg: &Config) -> (u8, u8) {
     let now = shown_alpha(hwnd);
-    (
-        now,
-        window_alpha(hwnd, focused, cfg).unwrap_or(now),
-    )
+    (now, window_alpha(hwnd, focused, cfg).unwrap_or(now))
 }
 
 /// Apply opacity + border colour to a single window based on focus state.
@@ -8512,10 +8513,12 @@ fn focus_mouse_allowed(now: u64, settle_deadline: u64) -> bool {
 // In the two-screen preset the global index interleaves both displays.
 // A numeric bar label should match the digit the user actually presses.
 fn workspace_mark_number(cfg: &Config, global: usize) -> usize {
-    if !cfg.per_monitor && cfg.workspace_anchor != config::WorkspaceAnchor::Primary {
-        if let Some(key @ 49..=57) = cfg.workspace_keys.get(global).copied() {
-            return (key - 48) as usize;
-        }
+    if !cfg.per_monitor
+        && cfg.workspaces == 8
+        && cfg.workspace_keys == [49, 54, 50, 55, 51, 56, 52, 57]
+        && global < 8
+    {
+        return (cfg.workspace_keys[global] - 48) as usize;
     }
     global + 1
 }
@@ -13507,7 +13510,9 @@ unsafe fn refresh_exclusions(mgr: &mut Manager, excluded: &[String]) {
     for mon in &mgr.monitors {
         for ws in &mon.workspaces {
             for &h in &ws.windows {
-                if window_exe(hwnd_from(h)).is_some_and(|exe| config::app_list_contains(excluded, &exe)) {
+                if window_exe(hwnd_from(h))
+                    .is_some_and(|exe| config::app_list_contains(excluded, &exe))
+                {
                     release.push(h);
                 }
             }
@@ -13527,11 +13532,17 @@ unsafe fn refresh_exclusions(mgr: &mut Manager, excluded: &[String]) {
     }
     // Re-adopt only windows from the old list now allowed by every filter.
     let mut visible: Vec<isize> = Vec::new();
-    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut visible as *mut Vec<isize> as isize));
+    let _ = EnumWindows(
+        Some(enum_proc),
+        LPARAM(&mut visible as *mut Vec<isize> as isize),
+    );
     for h in visible {
-        if mgr.locate(h).is_none() && window_exe(hwnd_from(h)).is_some_and(|exe| {
-            config::app_list_contains(&mgr.cfg.excluded_apps, &exe) && !config::app_list_contains(excluded, &exe)
-        }) {
+        if mgr.locate(h).is_none()
+            && window_exe(hwnd_from(h)).is_some_and(|exe| {
+                config::app_list_contains(&mgr.cfg.excluded_apps, &exe)
+                    && !config::app_list_contains(excluded, &exe)
+            })
+        {
             push_cmd(Cmd::Add(h, EVENT_OBJECT_SHOW));
         }
     }
@@ -28476,6 +28487,39 @@ mod tests {
     }
 
     #[test]
+    fn opacity_exception_follows_focus_and_exclusion_releases_hidden_window() {
+        unsafe {
+            let w = test_window(100, 100);
+            let h = w.0 as isize;
+            let path = window_exe(w).unwrap();
+            let name = std::path::Path::new(&path).file_name().unwrap();
+            let mut mgr = test_manager(1, 2);
+            mgr.tiling = false;
+            mgr.cfg.border_enabled = false;
+            mgr.cfg.unfocused_opacity = 0.5;
+            add(&mut mgr, 0, 1, h, false);
+            style_window(w, false, &mgr.cfg);
+            assert_eq!(shown_alpha(w), 127);
+            mgr.cfg.opaque_apps.push(name.to_string_lossy().into_owned());
+            unstyle_window(w);
+            for focused in [true, false] {
+                style_window(w, focused, &mgr.cfg);
+                assert_eq!(shown_alpha(w), 255);
+                assert_eq!(motion_dims(w, focused, &mgr.cfg), (255, 255));
+            }
+            mgr.cfg.opaque_apps.clear();
+            style_window(w, false, &mgr.cfg);
+            assert_eq!(shown_alpha(w), 127);
+            mark_hidden_by_us(h);
+            refresh_exclusions(&mut mgr, &[name.to_string_lossy().into_owned()]);
+            assert_eq!(mgr.locate(h), None);
+            assert!(!was_hidden_by_us(h));
+            assert_eq!(shown_alpha(w), 255);
+            let _ = DestroyWindow(w);
+        }
+    }
+
+    #[test]
     fn right_primary_uses_selected_side_for_all_switch_and_move_keys_on_reload() {
         let mut mgr = test_manager(2, 4);
         mgr.primary = 1;
@@ -28487,16 +28531,32 @@ mod tests {
             let map = config::compile_keys(&mgr.cfg);
             for focus in 0..2 {
                 mgr.focused_mon = focus;
-                for digit in [1usize,2,3,4,6,7,8,9] {
-                    let target = if digit < 5 { (side, digit - 1) } else { (1 - side, digit - 6) };
+                for digit in [1usize, 2, 3, 4, 6, 7, 8, 9] {
+                    let target = if digit < 5 {
+                        (side, digit - 1)
+                    } else {
+                        (1 - side, digit - 6)
+                    };
                     for extra in [0, config::MOD_SHIFT] {
-                        let key = map.binds.iter().find(|k| k.vk == 48 + digit as u32 && k.mods == (mgr.cfg.main_key.bits() | extra)).unwrap();
+                        let key = map
+                            .binds
+                            .iter()
+                            .find(|k| {
+                                k.vk == 48 + digit as u32
+                                    && k.mods == (mgr.cfg.main_key.bits() | extra)
+                            })
+                            .unwrap();
                         let (action, arg) = config::decode_bind(key.entry()).unwrap();
                         match bind_cmd(action, arg).unwrap() {
                             Cmd::Switch(i) if extra == 0 => {
-                                assert_eq!(mgr.fold_switches(&Cmd::Switch(i), &mut VecDeque::new()).0, Some(target));
+                                assert_eq!(
+                                    mgr.fold_switches(&Cmd::Switch(i), &mut VecDeque::new()).0,
+                                    Some(target)
+                                );
                             }
-                            Cmd::MoveToWs(i) if extra != 0 => assert_eq!(mgr.global_to_ml(i), target),
+                            Cmd::MoveToWs(i) if extra != 0 => {
+                                assert_eq!(mgr.global_to_ml(i), target)
+                            }
                             _ => panic!("wrong command for {digit}"),
                         }
                         assert_eq!(mgr.ml_to_global(target.0, target.1), usize::from(arg));
