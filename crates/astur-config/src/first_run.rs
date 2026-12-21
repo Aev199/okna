@@ -115,7 +115,7 @@ impl SettingsSnapshot {
     /// Save only changed controls, leaving advanced settings and the navbar
     /// file alone. Return false when nothing changed (no file write).
     pub fn save(&self, desired: &FirstRunSettings) -> Result<bool, String> {
-        if desired == &self.settings {
+        if desired == &self.settings && self.wm.is_some() {
             return Ok(false);
         }
         if !(1..=MAX_WORKSPACES).contains(&desired.workspaces) {

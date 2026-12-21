@@ -1,4 +1,4 @@
-// Okna Settings — the GUI for okna.conf / navbar.conf.
+// Настройки Okna — the GUI for okna.conf / navbar.conf.
 //
 // Runs as a SEPARATE process from the window manager (a GUI crash must never
 // touch the input hooks or the manager). It edits the same two config files the
@@ -12,6 +12,8 @@
 // No console in release (launched from the WM's tray; a console window would
 // flash and could briefly be tiled).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod guide;
 
 use astur_config::{
     apply_updates, chord_label, color_to_hex, compile_keys, config_path, default_config_text,
@@ -85,15 +87,20 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([760.0, 480.0])
-            .with_title("Okna Settings"),
+            .with_title("Настройки Okna"),
         ..Default::default()
     };
     let run = eframe::run_native(
-        "Okna Settings",
+        "Настройки Okna",
         options,
         Box::new(|cc| {
             setup_look(&cc.egui_ctx);
-            Ok(Box::new(App::load(paths)))
+            let mut app = App::load(paths);
+            let startup = std::env::args_os().any(|arg| arg == "--first-run");
+            if startup || !app.paths[0].exists() {
+                app.start_guide(startup);
+            }
+            Ok(Box::new(app))
         }),
     );
     // The window is gone: RSB changes still queued go out now, and what the
@@ -127,7 +134,7 @@ enum Page {
 /// Navigation, in order: (page, title, Segoe Fluent / MDL2 icon, group heading
 /// drawn above the page; empty = same group).
 const NAV: &[(Page, &str, char, &str)] = &[
-    (Page::Home, "Home", '\u{E80F}', ""),
+    (Page::Home, "Главная", '\u{E80F}', ""),
     (Page::Shortcuts, "Shortcuts", '\u{E765}', "Core"),
     (Page::Layout, "Layout", '\u{ECA5}', ""),
     (Page::Workspaces, "Workspaces", '\u{E7C4}', ""),
@@ -456,6 +463,7 @@ impl Find {
 }
 
 struct App {
+    guide: Option<guide::Guide>,
     /// okna.conf, navbar.conf.
     paths: [PathBuf; 2],
     /// What the widgets edit. Differs from `applied` only mid-edit.
@@ -500,6 +508,7 @@ impl App {
         let state = (disk.clone(), Mirrors::from(&disk));
         let def = Config::defaults();
         App {
+            guide: None,
             paths,
             cfg: state.0.clone(),
             mir: state.1.clone(),
@@ -979,13 +988,13 @@ impl App {
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new("Okna Settings").size(13.0).color(sub(ui)));
+            ui.label(RichText::new("Настройки Okna").size(13.0).color(sub(ui)));
         });
         ui.add_space(10.0);
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .id(search_id())
-                .hint_text("Find a setting  (Ctrl+F)")
+                .hint_text("Поиск настроек  (Ctrl+F)")
                 .desired_width(f32::INFINITY)
                 .margin(Margin::symmetric(10, 6)),
         );
@@ -1220,6 +1229,10 @@ impl App {
         if self.find.on() {
             return;
         }
+        if ui.add_enabled(self.trial.is_none(), egui::Button::new("Мастер первой настройки  →")).clicked() {
+            self.start_guide(false);
+        }
+        ui.label("Изменения в редакторе применяются автоматически. Для отмены нажмите Ctrl+Z.");
         let unknown = self.disk.unknown_keys.len();
         let (ok, text) = match &self.read_error {
             Some(e) => (false, format!("Read-only: {e}")),
@@ -1231,7 +1244,7 @@ impl App {
                     if unknown == 1 { "it does" } else { "they do" }
                 ),
             ),
-            None => (true, "Both config files OK".to_string()),
+            None => (true, "Оба файла настроек прочитаны".to_string()),
         };
         let mut review = false;
         card(ui, |ui| {
@@ -1735,7 +1748,7 @@ impl App {
         pick(
             ui,
             f,
-            ("With several monitors", "Shared: one numbered set, spread across the monitors from the main one outward. Each monitor has its own: every monitor has workspaces 1 to N, and the keys act on the monitor you are on.", "workspace_mode"),
+            ("With several monitors", "Shared: one numbered set, spread across the monitors from the selected screen. Each monitor has its own: every monitor has workspaces 1 to N, and the keys act on the monitor you are on.", "workspace_mode"),
             &mut mode,
             "shared",
             &[
@@ -1744,6 +1757,16 @@ impl App {
             ],
         );
         c.per_monitor = mode == "per_monitor";
+        if !c.per_monitor {
+            let mut anchor = anchor_name(c.workspace_anchor).to_owned();
+            pick(ui, f, ("Начинать нумерацию с", "После изменения перезапустите Okna.", "workspace_anchor"),
+                &mut anchor, "primary", &[("primary", "Основного экрана"), ("left", "Левого экрана"), ("right", "Правого экрана")]);
+            c.workspace_anchor = match anchor.as_str() {
+                "left" => astur_config::WorkspaceAnchor::Left,
+                "right" => astur_config::WorkspaceAnchor::Right,
+                _ => astur_config::WorkspaceAnchor::Primary,
+            };
+        }
         let keys = (compile_keys(c).issues, held(c));
         let defs = (dm.rows.ws.as_slice(), d.workspaces);
         let keys = (keys.0.as_slice(), keys.1.as_str());
@@ -3174,7 +3197,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(path.display().to_string()).monospace());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Open in editor").clicked() {
+                            if ui.button("Открыть файл").clicked() {
                                 let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
                             }
                         });
@@ -3183,13 +3206,13 @@ impl App {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Open folder").clicked() {
+                if ui.button("Открыть папку").clicked() {
                     if let Some(dir) = self.paths[0].parent() {
                         let _ = std::process::Command::new("explorer").arg(dir).spawn();
                     }
                 }
                 reload = ui
-                    .button("Reload from disk")
+                    .button("Перечитать файлы")
                     .on_hover_text("Take the files as they are now (after editing them by hand)")
                     .clicked();
             });
@@ -3230,7 +3253,7 @@ impl App {
         }
         card(ui, |ui| {
             ui.label(
-                RichText::new(format!("Okna Settings {}", env!("CARGO_PKG_VERSION")))
+                RichText::new(format!("Настройки Okna {}", env!("CARGO_PKG_VERSION")))
                     .family(semibold()),
             );
             ui.label("Edits okna.conf and navbar.conf. Changes apply as you make them and Okna reloads them live; Undo (Ctrl+Z) takes them back. Comments and hand edits in the files are kept.");
@@ -6472,6 +6495,14 @@ fn diff(new: &Config, old: &Config) -> (Pairs, Pairs) {
     (changed(wm, old_wm), changed(nav, old_nav))
 }
 
+fn anchor_name(anchor: astur_config::WorkspaceAnchor) -> &'static str {
+    match anchor {
+        astur_config::WorkspaceAnchor::Left => "left",
+        astur_config::WorkspaceAnchor::Right => "right",
+        astur_config::WorkspaceAnchor::Primary => "primary",
+    }
+}
+
 /// Every key the GUI edits as conf text: (okna.conf, navbar.conf).
 fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
     let b = |v: bool| if v { "true" } else { "false" }.to_string();
@@ -6486,6 +6517,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
             }
             .to_string(),
         ),
+        ("workspace_anchor", anchor_name(c.workspace_anchor).to_owned()),
         ("workspaces", c.workspaces.to_string()),
         ("workspace_keys", ws_keys.join(" ")),
         ("workspace_names", c.workspace_names.join(", ")),
@@ -7551,7 +7583,7 @@ fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
     } else if reply["error"]["code"] == "elevated" {
         // RSB's own words blame the bar, which runs without admin rights:
         // it is this window, opened by an Okna running as administrator.
-        Err("Okna Settings runs as administrator here (it was opened by Okna running as administrator), and RSB takes no changes from an administrator. Change them in RSB's files (Open RSB folder), or run Okna without administrator rights.".into())
+        Err("Настройки Okna runs as administrator here (it was opened by Okna running as administrator), and RSB takes no changes from an administrator. Change them in RSB's files (Open RSB folder), or run Okna without administrator rights.".into())
     } else {
         let message = reply["error"]["message"].as_str();
         Err(message.unwrap_or("RSB refused the change.").to_string())
@@ -10316,7 +10348,7 @@ mod sys {
             MessageBoxW(
                 HWND::default(),
                 &HSTRING::from(text),
-                windows::core::w!("Okna Settings"),
+                windows::core::w!("Настройки Okna"),
                 MB_OK | MB_ICONWARNING,
             )
         };
@@ -10655,7 +10687,11 @@ mod sys {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.ui(ctx);
+        if self.guide.is_some() {
+            self.draw_guide(ctx);
+        } else {
+            self.ui(ctx);
+        }
     }
 }
 
@@ -10675,6 +10711,21 @@ mod tests {
         std::fs::write(&paths[0], wm).unwrap();
         std::fs::write(&paths[1], nav).unwrap();
         paths
+    }
+
+    #[test]
+    fn guide_drafts_do_not_write_until_saved() {
+        let paths = temp_paths("guide", "# custom\nouter_gap = 33\n", "# my panel\n");
+        let mut app = App::load(paths.clone());
+        app.start_guide(false);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| app.draw_guide(ctx));
+        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "# custom\nouter_gap = 33\n");
+        let mut cfg = app.disk.clone();
+        cfg.workspace_anchor = astur_config::WorkspaceAnchor::Right;
+        let (updates, _) = diff(&cfg, &app.disk);
+        let text = apply_updates("# keep\n", &updates);
+        assert_eq!(parse_text(&text).workspace_anchor, cfg.workspace_anchor);
     }
 
     #[test]

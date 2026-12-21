@@ -5772,7 +5772,9 @@ fn floats_by_default(exe_path: &str) -> bool {
     std::path::Path::new(exe_path)
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("astur-settings.exe"))
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("astur-settings.exe") || n.eq_ignore_ascii_case("okna-settings.exe")
+        })
 }
 
 /// Compute the visible-frame correction: Win32 GetWindowRect includes an
@@ -25593,7 +25595,17 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+fn settings_exe() -> Option<std::path::PathBuf> {
+    let path = std::env::current_exe().ok()?.with_file_name("okna-settings.exe");
+    path.is_file().then_some(path)
+}
+
 fn tray_open_settings() {
+    if let Some(path) = settings_exe() {
+        if std::process::Command::new(path).spawn().is_ok() {
+            return;
+        }
+    }
     settings_ui::open_from_tray();
 }
 
@@ -26237,6 +26249,11 @@ fn main() {
                 std::process::exit(run_check());
             }
             CliAction::Settings => {
+                if let Some(path) = settings_exe() {
+                    if let Ok(status) = std::process::Command::new(path).status() {
+                        std::process::exit(status.code().unwrap_or(1));
+                    }
+                }
                 std::process::exit(i32::from(!settings_ui::run()));
             }
             CliAction::Version => {
@@ -26250,7 +26267,23 @@ fn main() {
                 std::process::exit(0);
             }
             CliAction::WaitForPid(pid) => wait_for_predecessor(pid),
-            CliAction::Run => {}
+            CliAction::Run => {
+                // Never install hooks while a new profile is being configured.
+                let config = config::config_path("ASTUR_CONFIG", "okna.conf");
+                if !config.exists() {
+                    if let Some(path) = settings_exe() {
+                        let result = std::process::Command::new(path).arg("--first-run").status();
+                        match result {
+                            Ok(status) if status.success() && config.is_file() => {}
+                            Ok(status) if status.success() => return,
+                            _ => {
+                                message_box("Не удалось запустить мастер. Управление окнами отключено.");
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // One manager per session. Two would fight over the same windows.
@@ -29264,6 +29297,7 @@ mod tests {
 
     #[test]
     fn the_settings_window_floats_by_default() {
+        assert!(floats_by_default(r"C:\Окна\OKNA-SETTINGS.EXE"));
         assert!(floats_by_default(
             r"C:\Program Files\Astur\astur-settings.exe"
         ));

@@ -25,4 +25,7 @@ jobs:
         shell: pwsh
         run: |
           cargo fmt --all
+          git -c core.quotepath=false diff --no-color --unified=2
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo test --workspace --locked
