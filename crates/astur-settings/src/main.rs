@@ -464,6 +464,7 @@ impl Find {
 
 struct App {
     guide: Option<guide::Guide>,
+    exception_input: String,
     /// okna.conf, navbar.conf.
     paths: [PathBuf; 2],
     /// What the widgets edit. Differs from `applied` only mid-edit.
@@ -509,6 +510,7 @@ impl App {
         let def = Config::defaults();
         App {
             guide: None,
+            exception_input: String::new(),
             paths,
             cfg: state.0.clone(),
             mir: state.1.clone(),
@@ -1744,7 +1746,27 @@ impl App {
     fn workspaces(&mut self, ui: &mut Ui) {
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
         let (m, dm) = (&mut self.mir, &self.def_mir);
-        section(ui, f, "Workspaces");
+        section(ui, f, "Пространства");
+        if !f.on() {
+            ui.strong("Клавиши для двух экранов");
+            ui.label("8 пространств. Схема меняет привязку клавиш и экранов, сохраняя остальные настройки.");
+            if c.workspaces > 8 {
+                ui.label("При уменьшении числа пространств окна из лишних пространств перейдут в первое.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (anchor, title) in [(astur_config::WorkspaceAnchor::Left, "1–4 слева · 6–9 справа"), (astur_config::WorkspaceAnchor::Right, "1–4 справа · 6–9 слева")] {
+                    let preset = astur_config::first_run::FirstRunSettings::two_independent_displays();
+                    let active = !c.per_monitor && c.workspace_anchor == anchor && c.workspaces == preset.workspaces && c.workspace_keys == preset.keys;
+                    if ui.selectable_label(active, title).clicked() {
+                        c.per_monitor = false;
+                        c.workspace_anchor = anchor;
+                        c.workspaces = preset.workspaces;
+                        c.workspace_keys = preset.keys;
+                        m.rows.ws = Rows::from(c).ws;
+                    }
+                }
+            });
+        }
         let mut mode = if c.per_monitor {
             "per_monitor"
         } else {
@@ -1770,7 +1792,7 @@ impl App {
                 f,
                 (
                     "Начинать нумерацию с",
-                    "После изменения перезапустите Okna.",
+                    "Применяется сразу. Для групп клавиш 1–4 и 6–9 выберите схему выше.",
                     "workspace_anchor",
                 ),
                 &mut anchor,
@@ -1798,6 +1820,8 @@ impl App {
     fn windows(&mut self, ui: &mut Ui) {
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
         let (m, dm) = (&mut self.mir, &self.def_mir);
+        section(ui, f, "Исключения приложений");
+        app_exceptions(ui, f, c, &mut self.exception_input);
         section(ui, f, "Behaviour");
         let tile = tile_hint(c);
         toggle(
@@ -3863,14 +3887,91 @@ fn shares_row(
     }
 }
 
+fn exception_name(input: &str) -> Option<String> {
+    let name = file_name(input.trim().trim_matches('"')).trim();
+    if name.is_empty() || name.contains([',', ';', '*', '?', '|', '"', ':', '#', '\n', '\r']) {
+        return None;
+    }
+    let exe = if name.eq_ignore_ascii_case("telegram desktop") || name.eq_ignore_ascii_case("telegram") {
+        "Telegram.exe".to_owned()
+    } else if name.to_ascii_lowercase().ends_with(".exe") && name.len() > 4 {
+        name.to_owned()
+    } else {
+        return None;
+    };
+    Some(exe)
+}
+
+fn set_exception(c: &mut Config, name: &str, opaque: Option<bool>) {
+    let key = name.to_lowercase();
+    c.excluded_apps.retain(|v| v.to_lowercase() != key);
+    c.opaque_apps.retain(|v| v.to_lowercase() != key);
+    match opaque {
+        Some(true) => c.opaque_apps.push(name.to_owned()),
+        Some(false) => c.excluded_apps.push(name.to_owned()),
+        None => {}
+    }
+}
+
+fn app_exceptions(ui: &mut Ui, f: &mut Find, c: &mut Config, input: &mut String) {
+    let meta = ("Исключения приложений", "Не управлять — окно остаётся на экране при смене пространств. Не затемнять — окно остаётся в своём пространстве и сохраняет непрозрачность при потере фокуса.", "excluded_apps, opaque_apps");
+    let modified = !c.excluded_apps.is_empty() || !c.opaque_apps.is_empty();
+    if row_core(ui, f, meta, modified, true, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(w) = window_picker(ui) {
+                *input = file_name(&w.exe).to_owned();
+            }
+            if ui.button("Telegram Desktop").clicked() {
+                *input = "Telegram.exe".into();
+            }
+            ui.add(egui::TextEdit::singleline(input).desired_width(175.0).hint_text("Имя файла .exe"));
+        });
+        let name = exception_name(input);
+        if !input.is_empty() && name.is_none() {
+            ui.label("Укажите имя программы с расширением .exe без масок.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (label, opaque) in [("Не управлять", false), ("Не затемнять", true)] {
+                if ui.add_enabled(name.is_some(), egui::Button::new(label)).clicked() {
+                    if let Some(name) = &name {
+                        set_exception(c, name, Some(opaque));
+                        input.clear();
+                    }
+                }
+            }
+        });
+        let mut change = None;
+        for (apps, opaque) in [(&c.excluded_apps, false), (&c.opaque_apps, true)] {
+            for app in apps {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(app);
+                    ui.label(if opaque { "Не затемнять" } else { "Не управлять" });
+                    if ui.small_button("Сменить режим").clicked() {
+                        change = Some((app.clone(), Some(!opaque)));
+                    }
+                    if ui.small_button("Удалить").clicked() {
+                        change = Some((app.clone(), None));
+                    }
+                });
+            }
+        }
+        if let Some((app, mode)) = change {
+            set_exception(c, &app, mode);
+        }
+    }) {
+        c.excluded_apps.clear();
+        c.opaque_apps.clear();
+    }
+}
+
 /// "Pick an open window": a menu of the app windows open now (title, then
 /// the app's file name). Returns the one clicked.
 fn window_picker(ui: &mut Ui) -> Option<OpenWindow> {
     let mut picked = None;
-    ui.menu_button("Pick an open window", |ui| {
+    ui.menu_button("Выбрать окно", |ui| {
         let list = window_list(ui.ctx());
         if list.is_empty() {
-            ui.label("No app windows are open.");
+            ui.label("Нет открытых окон.");
         }
         egui::ScrollArea::vertical()
             .max_height(360.0)
@@ -3885,7 +3986,7 @@ fn window_picker(ui: &mut Ui) -> Option<OpenWindow> {
             });
     })
     .response
-    .on_hover_text("Choose one of the windows open right now");
+    .on_hover_text("Выберите приложение из открытых окон");
     picked
 }
 
@@ -6595,6 +6696,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("border_enabled", b(c.border_enabled)),
         ("focused_border", color_to_hex(c.focused_border)),
         ("unfocused_border", color_to_hex(c.unfocused_border)),
+        ("excluded_apps", c.excluded_apps.join(", ")),
+        ("opaque_apps", c.opaque_apps.join(", ")),
         ("ignore_classes", c.ignore_classes.join(", ")),
         ("float_classes", c.float_classes.join(", ")),
         ("window_rules", format_window_rules(&c.window_rules)),
@@ -10738,6 +10841,26 @@ mod tests {
         std::fs::write(&paths[0], wm).unwrap();
         std::fs::write(&paths[1], nav).unwrap();
         paths
+    }
+
+    #[test]
+    fn exceptions_round_trip_without_duplicates_or_rule_changes() {
+        let mut c = parse_text("window_rules = float|other.exe||||");
+        let old = c.clone();
+        let name = exception_name("Telegram Desktop").unwrap();
+        assert_eq!(name, "Telegram.exe");
+        assert_eq!(exception_name(r"C:\Apps\Telegram.exe"), Some(name.clone()));
+        assert!(exception_name("*.exe").is_none());
+        set_exception(&mut c, &name, Some(false));
+        set_exception(&mut c, "TELEGRAM.EXE", Some(true));
+        set_exception(&mut c, "Viewer.exe", Some(false));
+        let (wm, _) = diff(&c, &old);
+        let loaded = parse_text(&apply_updates("window_rules = float|other.exe||||", &wm));
+        assert_eq!(loaded.excluded_apps, vec!["Viewer.exe"]);
+        assert_eq!(loaded.opaque_apps, vec!["TELEGRAM.EXE"]);
+        assert_eq!(loaded.window_rules, old.window_rules);
+        set_exception(&mut c, &name, None);
+        assert!(c.opaque_apps.is_empty());
     }
 
     #[test]

@@ -2878,6 +2878,7 @@ static LAST_FG: AtomicIsize = AtomicIsize::new(0);
 static LAST_FG_MS: AtomicU64 = AtomicU64::new(0);
 // Config-driven window-class filters, populated once at startup so the hooks and
 // is_manageable can read them without threading the whole Config through.
+static EXCLUDED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static IGNORE_CLASSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static FLOAT_CLASSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static WINDOW_RULES: Mutex<Vec<WindowRule>> = Mutex::new(Vec::new());
@@ -2916,6 +2917,7 @@ fn apply_hook_config(cfg: &Config) {
         },
         cfg.async_window_pos
     );
+    *EXCLUDED_APPS.lock().unwrap() = cfg.excluded_apps.clone();
     *IGNORE_CLASSES.lock().unwrap() = cfg.ignore_classes.clone();
     *FLOAT_CLASSES.lock().unwrap() = cfg.float_classes.clone();
     *WINDOW_RULES.lock().unwrap() = cfg.window_rules.clone();
@@ -5332,6 +5334,20 @@ impl Manager {
         ((mi, wi) != (to, slot)).then_some((to, slot))
     }
 
+    fn refresh_workspace_routing(&mut self) {
+        self.workspace_anchor = config::workspace_anchor_index(
+            self.monitors.len(),
+            self.primary,
+            self.cfg.workspace_anchor,
+        );
+        distribute_workspaces(
+            &mut self.monitors,
+            self.workspace_anchor,
+            self.cfg.workspaces,
+            self.cfg.per_monitor,
+        );
+    }
+
     /// The scrolling monitor whose full rect holds (x, y): the strip an
     /// Alt+wheel there scrolls (Cmd::ScrollWheel).
     fn scroll_mon_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -5586,6 +5602,11 @@ unsafe fn manage_reject(hwnd: HWND) -> Option<&'static str> {
         .any(|c| c.eq_ignore_ascii_case(&class))
     {
         return Some("ignore_classes");
+    }
+    if !EXCLUDED_APPS.lock().unwrap().is_empty()
+        && window_exe(hwnd).is_some_and(|exe| config::app_list_contains(&EXCLUDED_APPS.lock().unwrap(), &exe))
+    {
+        return Some("excluded_apps");
     }
     match_window_rule(hwnd)
         .is_some_and(|r| r.action == RuleAction::Ignore)
@@ -8365,6 +8386,15 @@ fn styled_alpha(focused: bool, unfocused_opacity: f32) -> Option<u8> {
     (unfocused_opacity < 0.999).then_some(alpha)
 }
 
+// Keep the same alpha target for normal styling and the motion compositor.
+// None leaves the application's own transparency mechanism untouched.
+unsafe fn window_alpha(hwnd: HWND, focused: bool, cfg: &Config) -> Option<u8> {
+    if !cfg.opaque_apps.is_empty() && tracked_exe(hwnd).is_some_and(|exe| config::app_list_contains(&cfg.opaque_apps, &exe)) {
+        return None;
+    }
+    styled_alpha(focused, cfg.unfocused_opacity)
+}
+
 /// The layered alpha `hwnd` is composited at now (styled or the app's own),
 /// 255 when it has none: a DWM thumbnail leaves it out (measured), so the
 /// motion draws it in. Reads window attributes only, no message to the app.
@@ -8394,7 +8424,7 @@ unsafe fn motion_dims(hwnd: HWND, focused: bool, cfg: &Config) -> (u8, u8) {
     let now = shown_alpha(hwnd);
     (
         now,
-        styled_alpha(focused, cfg.unfocused_opacity).unwrap_or(now),
+        window_alpha(hwnd, focused, cfg).unwrap_or(now),
     )
 }
 
@@ -8405,7 +8435,7 @@ unsafe fn style_window(hwnd: HWND, focused: bool, cfg: &Config) {
     if EXITING.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(alpha) = styled_alpha(focused, cfg.unfocused_opacity) {
+    if let Some(alpha) = window_alpha(hwnd, focused, cfg) {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         let was_layered = ex & WS_EX_LAYERED.0 != 0;
         if !was_layered {
@@ -8477,6 +8507,17 @@ fn bump_follow_settle() {
 /// May a Cmd::FocusMouse act now, given the settle deadline?
 fn focus_mouse_allowed(now: u64, settle_deadline: u64) -> bool {
     now >= settle_deadline
+}
+
+// In the two-screen preset the global index interleaves both displays.
+// A numeric bar label should match the digit the user actually presses.
+fn workspace_mark_number(cfg: &Config, global: usize) -> usize {
+    if !cfg.per_monitor && cfg.workspace_anchor != config::WorkspaceAnchor::Primary {
+        if let Some(key @ 49..=57) = cfg.workspace_keys.get(global).copied() {
+            return (key - 48) as usize;
+        }
+    }
+    global + 1
 }
 
 /// Compute the globally-focused window handle (0 if none).
@@ -13458,6 +13499,44 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
     }
 }
 
+// The hook filter has already been updated. Release all windows of a
+// newly excluded app, including the ones on inactive workspaces.
+unsafe fn refresh_exclusions(mgr: &mut Manager, excluded: &[String]) {
+    cancel_glide();
+    let mut release = Vec::new();
+    for mon in &mgr.monitors {
+        for ws in &mon.workspaces {
+            for &h in &ws.windows {
+                if window_exe(hwnd_from(h)).is_some_and(|exe| config::app_list_contains(excluded, &exe)) {
+                    release.push(h);
+                }
+            }
+        }
+    }
+    for h in release {
+        let hwnd = hwnd_from(h);
+        let reveal = was_hidden_by_us(h) || scratch_hidden(h);
+        unstyle_window(hwnd);
+        untrack_window(mgr, h);
+        if reveal {
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
+        }
+    }
+    if mgr.cfg.excluded_apps.is_empty() {
+        return;
+    }
+    // Re-adopt only windows from the old list now allowed by every filter.
+    let mut visible: Vec<isize> = Vec::new();
+    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut visible as *mut Vec<isize> as isize));
+    for h in visible {
+        if mgr.locate(h).is_none() && window_exe(hwnd_from(h)).is_some_and(|exe| {
+            config::app_list_contains(&mgr.cfg.excluded_apps, &exe) && !config::app_list_contains(excluded, &exe)
+        }) {
+            push_cmd(Cmd::Add(h, EVENT_OBJECT_SHOW));
+        }
+    }
+}
+
 unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
     // A key command on a scrolling monitor acts on the strip instead
     // (plan/scrolling.md "Keys"); every other command and layout falls
@@ -13844,16 +13923,15 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 }
             }
         }
-        Cmd::Reload(mut cfg, full) => {
+        Cmd::Reload(cfg, full) => {
             // Redo only what the new values change: a colour-only save used to
             // unstyle, re-tile and restyle every window (a visible flash and a
             // full layout pass). Diffed here against mgr.cfg, not
             // in the watcher: apply_theme has already replaced UI_CFG, and
             // mgr.cfg also holds runtime changes the file resets (Alt+H/L
             // master_ratio, layout switches), which must still re-tile.
-            if cfg.workspace_anchor != mgr.cfg.workspace_anchor {
-                log_info!("workspace_anchor changed; restart Okna to apply it");
-                cfg.workspace_anchor = mgr.cfg.workspace_anchor;
+            if cfg.excluded_apps != mgr.cfg.excluded_apps {
+                refresh_exclusions(mgr, &cfg.excluded_apps);
             }
             let mut g = if full {
                 config::ReloadGroups::full()
@@ -13911,12 +13989,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // Apply new workspace counts / mode, then recompute work areas
                 // for the (possibly changed) bar height. Bars themselves are
                 // recreated on the main thread (WM_RELOAD -> ensure_bars).
-                distribute_workspaces(
-                    &mut mgr.monitors,
-                    mgr.workspace_anchor,
-                    mgr.cfg.workspaces,
-                    mgr.cfg.per_monitor,
-                );
+                mgr.refresh_workspace_routing();
                 // A lower count folds removed workspaces into workspace 0,
                 // and can make it the active one: their visibility flips.
                 normalize_visibility(mgr);
@@ -16407,7 +16480,7 @@ unsafe fn update_bar(mgr: &Manager) {
                 }
                 config::workspace_label(
                     &mgr.cfg.bar_workspace_label,
-                    global + 1,
+                    workspace_mark_number(&mgr.cfg, global),
                     at(&mgr.cfg.workspace_names, global),
                     at(&mgr.cfg.workspace_icons, global),
                 )
@@ -28399,6 +28472,38 @@ mod tests {
             cfg: Config::defaults(),
             pending_launch_mon: 0,
             natural: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn right_primary_uses_selected_side_for_all_switch_and_move_keys_on_reload() {
+        let mut mgr = test_manager(2, 4);
+        mgr.primary = 1;
+        mgr.workspace_anchor = 1;
+        for side in [0, 1, 0] {
+            let anchor = ["left", "right"][side];
+            mgr.cfg = config::parse_text(&format!("workspace_mode = shared\nworkspace_anchor = {anchor}\nworkspaces = 8\nworkspace_keys = 1 6 2 7 3 8 4 9"));
+            mgr.refresh_workspace_routing();
+            let map = config::compile_keys(&mgr.cfg);
+            for focus in 0..2 {
+                mgr.focused_mon = focus;
+                for digit in [1usize,2,3,4,6,7,8,9] {
+                    let target = if digit < 5 { (side, digit - 1) } else { (1 - side, digit - 6) };
+                    for extra in [0, config::MOD_SHIFT] {
+                        let key = map.binds.iter().find(|k| k.vk == 48 + digit as u32 && k.mods == (mgr.cfg.main_key.bits() | extra)).unwrap();
+                        let (action, arg) = config::decode_bind(key.entry()).unwrap();
+                        match bind_cmd(action, arg).unwrap() {
+                            Cmd::Switch(i) if extra == 0 => {
+                                assert_eq!(mgr.fold_switches(&Cmd::Switch(i), &mut VecDeque::new()).0, Some(target));
+                            }
+                            Cmd::MoveToWs(i) if extra != 0 => assert_eq!(mgr.global_to_ml(i), target),
+                            _ => panic!("wrong command for {digit}"),
+                        }
+                        assert_eq!(mgr.ml_to_global(target.0, target.1), usize::from(arg));
+                        assert_eq!(workspace_mark_number(&mgr.cfg, usize::from(arg)), digit);
+                    }
+                }
+            }
         }
     }
 

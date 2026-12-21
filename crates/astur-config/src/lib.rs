@@ -289,6 +289,8 @@ pub struct Config {
     /// The key every hotkey is held with (`main_key`, alias `mod`).
     pub main_key: MainKey,
     pub window_rules: Vec<WindowRule>,
+    pub excluded_apps: Vec<String>,
+    pub opaque_apps: Vec<String>,
     pub bar_enabled: bool,         // draw the status bar on every monitor
     pub bar_height: i32,           // bar thickness in px (work area is reserved for it)
     pub bar_bottom: bool,          // dock the bar at the bottom instead of the top
@@ -1441,6 +1443,8 @@ impl Config {
                 argument: String::new(),
             }],
             window_rules: Vec::new(),
+            excluded_apps: Vec::new(),
+            opaque_apps: Vec::new(),
             bar_enabled: true,
             bar_height: 28,
             bar_bottom: false,
@@ -1743,7 +1747,7 @@ workspace_mode = shared
 
 # In shared mode, where workspace 1 starts. `primary` follows the Windows
 # primary display; `left` and `right` follow physical left-to-right placement.
-# Changing this while Okna is running takes effect after restart.
+# Okna applies changes to the anchor and workspace keys together.
 # For Papka on the left and four switchable spaces on the right:
 # workspace_anchor = right
 # workspaces = 8
@@ -2001,6 +2005,10 @@ float_classes =
 # Example, keep PowerToys popups out of the tiling (match by exe: titles are
 # localized): ignore|PowerToys.AdvancedPaste.exe ;; ignore|PowerToys.Peek.UI.exe
 window_rules =
+# Executable names, separated by commas. Excluded apps stay outside workspaces.
+excluded_apps =
+# Managed windows that retain their normal opacity on focus changes.
+opaque_apps =
 
 # ---------------------------------------------------------------------------
 # Launcher and system menu
@@ -2536,7 +2544,12 @@ pub fn parse_bool(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on")
 }
 
-/// Parse a comma/semicolon-separated list of window-class names, trimmed.
+/// Exact executable basename, independent of the install directory.
+pub fn app_list_contains(apps: &[String], path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    !name.is_empty() && apps.iter().any(|app| app.eq_ignore_ascii_case(name) || app.to_lowercase() == name.to_lowercase())
+}
+
 fn parse_list(v: &str) -> Vec<String> {
     v.split([',', ';'])
         .map(|s| s.trim().to_string())
@@ -3566,6 +3579,8 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             }
             "extra_hotkeys" => c.extra_hotkeys = parse_hotkeys(v),
             "window_rules" => c.window_rules = parse_window_rules(v),
+            "excluded_apps" => c.excluded_apps = parse_list(v),
+            "opaque_apps" => c.opaque_apps = parse_list(v),
             "ignore_classes" => c.ignore_classes = parse_list(v),
             "float_classes" => c.float_classes = parse_list(v),
             "key_focus_next" => {
@@ -4079,6 +4094,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         unknown_keys,
         extra_hotkeys,
         window_rules,
+        excluded_apps,
+        opaque_apps,
         bar_enabled,
         bar_height,
         bar_bottom,
@@ -4185,6 +4202,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // (the work area the tiles fill), so they re-tile as well as rebuild.
     diff!(wm: per_monitor, workspaces, outer_gap, inner_gap, master_ratio, layout);
     diff!(wm: workspace_anchor);
+    diff!(style: excluded_apps, opaque_apps);
     diff!(wm: monitor_layouts, workspace_layouts, scroll_default_width);
     diff!(wm: scroll_width_presets);
     diff!(wm: outer_gap_extra, monitor_outer_gaps);
@@ -5262,6 +5280,16 @@ outer_gap = 4
         assert_eq!(c.layout, "scrolling");
         parse_into(&mut c, "layout = spiral"); // invalid -> keeps previous
         assert_eq!(c.layout, "scrolling");
+    }
+
+    #[test]
+    fn app_exceptions_match_whole_filenames_and_refresh_styles() {
+        let c = parse_text("excluded_apps = Telegram.exe, Демо.exe\nopaque_apps = viewer.exe");
+        assert!(app_list_contains(&c.excluded_apps, r"C:\Apps\TELEGRAM.EXE"));
+        assert!(app_list_contains(&c.excluded_apps, "демо.exe"));
+        assert!(!app_list_contains(&c.excluded_apps, "OtherTelegram.exe"));
+        assert!(app_list_contains(&c.opaque_apps, "Viewer.exe"));
+        assert!(reload_groups(&Config::defaults(), &c).style);
     }
 
     #[test]
