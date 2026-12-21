@@ -12,7 +12,7 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo 'target\acceptance' }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$fileName = 'Okna-0.1.0-alpha.2-test-win64.zip'
+$fileName = 'Okna-0.1.0-alpha.3-test-win64.zip'
 $final = Join-Path $output $fileName
 if (Test-Path -LiteralPath $final) { throw "Output already exists: $final" }
 $root = Join-Path ([IO.Path]::GetTempPath()) ("Okna acceptance " + [guid]::NewGuid().ToString('N'))
@@ -35,7 +35,11 @@ try {
     Invoke-Cargo @('test', '--workspace', '--locked')
     $target = 'x86_64-pc-windows-msvc'
     $buildDir = Join-Path $repo 'target'
-    Invoke-Cargo @('build', '--release', '--locked', '-p', 'okna', '--target', $target, '--target-dir', $buildDir)
+    Invoke-Cargo @('build', '--release', '--locked', '-p', 'okna', '-p', 'okna-settings', '--target', $target, '--target-dir', $buildDir)
+    $editor = Join-Path $buildDir "$target\release\okna-settings.exe"
+    if (!(Test-Path -LiteralPath $editor -PathType Leaf) -or (Get-Item -LiteralPath $editor).Length -le 0) {
+        throw "Missing settings editor: $editor"
+    }
     $exe = Join-Path $buildDir "$target\release\okna.exe"
     if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or (Get-Item -LiteralPath $exe).Length -le 0) {
         throw "Missing executable: $exe"
@@ -44,7 +48,7 @@ try {
     New-Item -ItemType Directory -Path $stage, $smoke | Out-Null
     $files = @('okna.portable', 'README.md', 'FIRST_RUN_RU.md', 'TESTING.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'UPSTREAM.md')
     foreach ($file in $files) { Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stage }
-    Copy-Item -LiteralPath $exe -Destination $stage
+    Copy-Item -LiteralPath $exe, $editor -Destination $stage
     $marker = Join-Path $stage 'okna.portable'
     if ((Get-Item -LiteralPath $marker).Length -ne 0) { throw 'Invalid portable marker' }
 
@@ -106,7 +110,7 @@ try {
 
     & (Join-Path $PSScriptRoot 'smoke-settings.ps1') -Executable $exe -PresetControlId 2010 -SaveControlId 1
 
-    $expected = @('okna.exe') + $files
+    $expected = @('okna.exe', 'okna-settings.exe') + $files
     $inputs = $expected | ForEach-Object { Join-Path $stage $_ }
     Compress-Archive -LiteralPath $inputs -DestinationPath $zip
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -125,7 +129,7 @@ try {
     Copy-Item -LiteralPath $zip -Destination $destTemp
     [IO.File]::Move($destTemp, $final)
     $destTemp = $null
-    Get-FileHash -LiteralPath $exe, $final -Algorithm SHA256
+    Get-FileHash -LiteralPath $exe, $editor, $final -Algorithm SHA256
 } finally {
     Pop-Location
     if ($destTemp -and (Test-Path -LiteralPath $destTemp)) { Remove-Item -LiteralPath $destTemp -Force }

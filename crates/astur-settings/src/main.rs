@@ -1229,7 +1229,13 @@ impl App {
         if self.find.on() {
             return;
         }
-        if ui.add_enabled(self.trial.is_none(), egui::Button::new("Мастер первой настройки  →")).clicked() {
+        if ui
+            .add_enabled(
+                self.trial.is_none(),
+                egui::Button::new("Мастер первой настройки  →"),
+            )
+            .clicked()
+        {
             self.start_guide(false);
         }
         ui.label("Изменения в редакторе применяются автоматически. Для отмены нажмите Ctrl+Z.");
@@ -1759,8 +1765,22 @@ impl App {
         c.per_monitor = mode == "per_monitor";
         if !c.per_monitor {
             let mut anchor = anchor_name(c.workspace_anchor).to_owned();
-            pick(ui, f, ("Начинать нумерацию с", "После изменения перезапустите Okna.", "workspace_anchor"),
-                &mut anchor, "primary", &[("primary", "Основного экрана"), ("left", "Левого экрана"), ("right", "Правого экрана")]);
+            pick(
+                ui,
+                f,
+                (
+                    "Начинать нумерацию с",
+                    "После изменения перезапустите Okna.",
+                    "workspace_anchor",
+                ),
+                &mut anchor,
+                "primary",
+                &[
+                    ("primary", "Основного экрана"),
+                    ("left", "Левого экрана"),
+                    ("right", "Правого экрана"),
+                ],
+            );
             c.workspace_anchor = match anchor.as_str() {
                 "left" => astur_config::WorkspaceAnchor::Left,
                 "right" => astur_config::WorkspaceAnchor::Right,
@@ -2139,7 +2159,12 @@ impl App {
             ),
             &mut which,
             StatusBar::Rsb.name(), // a new install's
-            &[("legacy", "Legacy"), ("rsb", "RSB"), ("yasb", "YASB"), ("none", "No bar")],
+            &[
+                ("legacy", "Legacy"),
+                ("rsb", "RSB"),
+                ("yasb", "YASB"),
+                ("none", "No bar"),
+            ],
         );
         if which != now {
             c.status_bar = StatusBar::from_name(&which);
@@ -6517,7 +6542,10 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
             }
             .to_string(),
         ),
-        ("workspace_anchor", anchor_name(c.workspace_anchor).to_owned()),
+        (
+            "workspace_anchor",
+            anchor_name(c.workspace_anchor).to_owned(),
+        ),
         ("workspaces", c.workspaces.to_string()),
         ("workspace_keys", ws_keys.join(" ")),
         ("workspace_names", c.workspace_names.join(", ")),
@@ -6630,7 +6658,6 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("foreground_lock_disable", b(c.foreground_lock_disable)),
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),
-        ("config_folder", c.config_folder.clone()),
         ("log_level", c.log_level.clone()),
         ("main_key", c.main_key.name().to_string()),
         ("extra_hotkeys", format_hotkeys(&c.extra_hotkeys)),
@@ -10720,7 +10747,10 @@ mod tests {
         app.start_guide(false);
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| app.draw_guide(ctx));
-        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "# custom\nouter_gap = 33\n");
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).unwrap(),
+            "# custom\nouter_gap = 33\n"
+        );
         let mut cfg = app.disk.clone();
         cfg.workspace_anchor = astur_config::WorkspaceAnchor::Right;
         let (updates, _) = diff(&cfg, &app.disk);

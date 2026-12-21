@@ -4,7 +4,7 @@ Okna is an early Windows window manager fork based on [Astur](https://github.com
 
 ## Current state
 
-The repository begins from Astur commit `04e043342eca65ca0903e3c69e671c843399a8f8` (version 3.0.1). The first local changes rename the main binary and add an opt-in portable data folder. The multi-monitor controls and engineering-app compatibility still need Windows testing.
+The repository begins from Astur commit `04e043342eca65ca0903e3c69e671c843399a8f8` (version 3.0.1). Okna includes the upstream advanced settings editor adapted for shared Okna profiles, a guided first run and independent workspace controls. The multi-monitor controls and engineering-app compatibility still need Windows testing.
 
 This is a development snapshot, not a supported release.
 
@@ -21,10 +21,10 @@ Without the marker, the app stores data under `%APPDATA%\\Okna` (or `%USERPROFIL
 Build the window manager on Windows with the Rust MSVC toolchain and Visual Studio C++ Build Tools:
 
 ```powershell
-cargo build --release -p okna
+cargo build --release -p okna -p okna-settings
 ```
 
-The executable is written to `target\release\okna.exe`. The checked-in marker file enables portable mode when placed beside the executable. The built-in legacy bar works without a separate settings app or status-bar executable. Treat test ZIPs as pre-release builds.
+Keep `target\release\okna.exe` and `target\release\okna-settings.exe` together. The editor includes a Russian guided setup for new profiles and can also be opened from the tray or via `okna.exe --settings`. The checked-in marker file enables portable mode when placed beside the executable. The built-in legacy bar works without a separate settings app or status-bar executable. Treat test ZIPs as pre-release builds.
 
 For Windows checks and a local test ZIP, run [`scripts/check-portable.ps1`](scripts/check-portable.ps1) from the repository root. It does not upload anything.
 

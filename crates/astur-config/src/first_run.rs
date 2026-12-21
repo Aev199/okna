@@ -115,6 +115,14 @@ impl SettingsSnapshot {
     /// Save only changed controls, leaving advanced settings and the navbar
     /// file alone. Return false when nothing changed (no file write).
     pub fn save(&self, desired: &FirstRunSettings) -> Result<bool, String> {
+        if desired == &self.settings {
+            return Ok(false);
+        }
+        self.finish_guide(desired)
+    }
+
+    /// Explicit completion also materializes an unchanged default profile.
+    pub fn finish_guide(&self, desired: &FirstRunSettings) -> Result<bool, String> {
         if desired == &self.settings && self.wm.is_some() {
             return Ok(false);
         }
@@ -310,6 +318,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_explicit_completion_creates_an_unchanged_profile() {
+        let profile = TestProfile::new();
+        let panel = profile.open().unwrap();
+        assert!(panel.finish_guide(panel.settings()).unwrap());
+        assert!(profile.wm().is_file());
+        let reopened = profile.open().unwrap();
+        assert_eq!(reopened.settings(), panel.settings());
+        assert!(!reopened.finish_guide(panel.settings()).unwrap());
     }
 
     #[test]

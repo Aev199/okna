@@ -47,7 +47,11 @@ impl Guide {
             confirm: false,
         };
         if !paths[0].exists() {
-            guide.choose(if guide.screens == 2 { Plan::Right } else { Plan::Local });
+            guide.choose(if guide.screens == 2 {
+                Plan::Right
+            } else {
+                Plan::Local
+            });
         }
         Ok(guide)
     }
@@ -96,33 +100,48 @@ impl Guide {
             std::fs::copy(path, backup)
                 .map_err(|e| format!("Не удалось создать резервную копию. {e}"))?;
         }
-        self.snapshot.save(&self.draft)?;
+        self.snapshot.finish_guide(&self.draft)?;
         Ok(())
     }
 
     fn demo(&mut self, ui: &mut Ui) {
         let key = self.modifier();
         if !self.dual() {
-            ui.label(format!("Клавиши в порядке нумерации • {}", self.draft.workspace_keys_text()));
+            ui.label(format!(
+                "Клавиши в порядке нумерации • {}",
+                self.draft.workspace_keys_text()
+            ));
             if self.draft.per_monitor {
                 ui.label("Выберите окно на нужном экране. Команда меняет пространство только там.");
             } else {
                 ui.label("В общем режиме номера распределяются по экранам по очереди.");
             }
-            ui.label(format!("После запуска удерживайте {key} и нажмите одну из назначенных клавиш."));
+            ui.label(format!(
+                "После запуска удерживайте {key} и нажмите одну из назначенных клавиш."
+            ));
         } else {
             ui.label("Нажмите кнопки ниже. Меняется только выбранный экран. Это пример, реальные окна останутся на месте.");
             ui.add_space(14.0);
             ui.columns(2, |cols| {
                 for (side, col) in cols.iter_mut().enumerate() {
-                    let start = if side == usize::from(self.plan == Plan::Right) { 1 } else { 6 };
+                    let start = if side == usize::from(self.plan == Plan::Right) {
+                        1
+                    } else {
+                        6
+                    };
                     col.group(|ui| {
                         ui.set_min_width(ui.available_width());
                         ui.strong(["Левый экран", "Правый экран"][side]);
                         ui.heading(format!("{} + {}", key, start + self.active[side]));
                         ui.horizontal_wrapped(|ui| {
                             for slot in 0..4 {
-                                if ui.selectable_label(self.active[side] == slot, (start + slot).to_string()).clicked() {
+                                if ui
+                                    .selectable_label(
+                                        self.active[side] == slot,
+                                        (start + slot).to_string(),
+                                    )
+                                    .clicked()
+                                {
                                     self.active[side] = slot;
                                 }
                             }
@@ -132,9 +151,13 @@ impl Guide {
             });
         }
         ui.add_space(16.0);
-        ui.label(format!("Перенос окна • {key} + Shift + клавиша пространства. Работает и без тайлинга."));
+        ui.label(format!(
+            "Перенос окна • {key} + Shift + клавиша пространства. Работает и без тайлинга."
+        ));
         if self.draft.launcher_enabled {
-            ui.label(format!("Поиск приложений • {key} + пробел. Попробуйте ввести «кальк» после запуска."));
+            ui.label(format!(
+                "Поиск приложений • {key} + пробел. Попробуйте ввести «кальк» после запуска."
+            ));
         }
         if self.draft.bar == StatusBar::Legacy {
             ui.label("На панели можно щёлкнуть по пространству или прокрутить колесо мыши.");
@@ -149,7 +172,10 @@ impl Guide {
                 ui.label("Сохраните документы и закройте Astur. Для первой проверки откройте обычные тестовые окна, например Блокнот и Проводник.");
                 ui.strong(format!("Windows видит экранов • {}", self.screens));
                 ui.label("Если используете два монитора, выберите в Windows режим «Расширить» и проверьте, что их расположение совпадает с реальным.");
-                ui.label(format!("Файл настроек • {}", self.snapshot.path().display()));
+                ui.label(format!(
+                    "Файл настроек • {}",
+                    self.snapshot.path().display()
+                ));
                 if self.startup {
                     ui.label("Пока мастер открыт, Okna не управляет окнами. При отмене программа завершится.");
                 } else {
@@ -161,7 +187,10 @@ impl Guide {
                 for (plan, title) in [
                     (Plan::Right, "Два экрана • 1–4 справа, 6–9 слева"),
                     (Plan::Left, "Два экрана • 1–4 слева, 6–9 справа"),
-                    (Plan::Local, "Один или несколько экранов • 1–4 на экране с фокусом"),
+                    (
+                        Plan::Local,
+                        "Один или несколько экранов • 1–4 на экране с фокусом",
+                    ),
                     (Plan::Current, "Сохранить текущую схему и назначения клавиш"),
                 ] {
                     if ui.radio(self.plan == plan, title).clicked() && self.plan != plan {
@@ -178,21 +207,46 @@ impl Guide {
                 if self.plan == Plan::Current {
                     ui.label("Текущая схема сохранит модификатор. Для переназначения с пробным периодом откройте раздел «Сочетания».");
                 } else {
-                    ui.radio_value(&mut self.draft.modifier, MainKey::LAlt, "Левый Alt • зарезервирован для Okna");
-                    ui.radio_value(&mut self.draft.modifier, MainKey::Alt, "Любой Alt • остальные сочетания проходят в приложение");
-                    ui.radio_value(&mut self.draft.modifier, MainKey::CtrlWin, "Ctrl + Win • оставляет Alt для меню программ");
+                    ui.radio_value(
+                        &mut self.draft.modifier,
+                        MainKey::LAlt,
+                        "Левый Alt • зарезервирован для Okna",
+                    );
+                    ui.radio_value(
+                        &mut self.draft.modifier,
+                        MainKey::Alt,
+                        "Любой Alt • остальные сочетания проходят в приложение",
+                    );
+                    ui.radio_value(
+                        &mut self.draft.modifier,
+                        MainKey::CtrlWin,
+                        "Ctrl + Win • оставляет Alt для меню программ",
+                    );
                 }
-                ui.strong(format!("{}  ·  {}", self.modifier(), self.draft.workspace_keys_text()));
+                ui.strong(format!(
+                    "{}  ·  {}",
+                    self.modifier(),
+                    self.draft.workspace_keys_text()
+                ));
                 if self.dual() {
                     ui.label("В списке чередуются экраны. На следующем этапе с примером вы увидите кнопки каждого экрана.");
                 }
             }
             3 => {
-                ui.checkbox(&mut self.draft.start_tiled, "Автоматически раскладывать окна при запуске");
+                ui.checkbox(
+                    &mut self.draft.start_tiled,
+                    "Автоматически раскладывать окна при запуске",
+                );
                 ui.label("Оставьте выключенным для свободного размещения чертежей и палитр. Включите для автоматического деления экрана.");
-                ui.checkbox(&mut self.draft.cursor_follows_focus, "Перемещать курсор за фокусом");
+                ui.checkbox(
+                    &mut self.draft.cursor_follows_focus,
+                    "Перемещать курсор за фокусом",
+                );
                 ui.label("При выключенной опции курсор останется на месте, хотя ввод может перейти в другое окно.");
-                ui.checkbox(&mut self.draft.launcher_enabled, "Включить поиск приложений");
+                ui.checkbox(
+                    &mut self.draft.launcher_enabled,
+                    "Включить поиск приложений",
+                );
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Панель пространств");
                     ui.radio_value(&mut self.draft.bar, StatusBar::Legacy, "Встроенная");
@@ -212,14 +266,20 @@ impl Guide {
                     Plan::Current => "Текущая схема",
                 };
                 ui.strong(format!("{scheme}  ·  {}", self.modifier()));
-                ui.label(format!("Тайлинг • {}     Курсор за фокусом • {}     Поиск • {}",
-                    state(self.draft.start_tiled), state(self.draft.cursor_follows_focus), state(self.draft.launcher_enabled)));
+                ui.label(format!(
+                    "Тайлинг • {}     Курсор за фокусом • {}     Поиск • {}",
+                    state(self.draft.start_tiled),
+                    state(self.draft.cursor_follows_focus),
+                    state(self.draft.launcher_enabled)
+                ));
                 ui.label(format!("Панель • {}", self.draft.bar.name()));
                 ui.label("Сначала переключите пространство и вернитесь обратно. Затем перенесите тестовое окно. Для выхода выберите «Выход» в меню значка Okna.");
                 if self.snapshot.path().exists() && self.snapshot.settings() != &self.draft {
                     ui.label("Предыдущая конфигурация останется в okna.before-guide.conf до следующего изменения через мастер.");
                 }
-                if self.draft.workspaces < self.snapshot.settings().workspaces && self.snapshot.path().exists() {
+                if self.draft.workspaces < self.snapshot.settings().workspaces
+                    && self.snapshot.path().exists()
+                {
                     ui.checkbox(&mut self.confirm, "Уменьшить число пространств. Окна удалённых пространств могут объединиться с первым.");
                 }
                 ui.label("Мастер можно открыть снова на главной странице настроек.");
@@ -237,28 +297,46 @@ impl Guide {
                 ui.label(format!("Шаг {} из {}", self.step + 1, STEPS.len()));
             });
             ui.add_space(8.0);
-            ui.add(egui::ProgressBar::new((self.step + 1) as f32 / STEPS.len() as f32));
+            ui.add(egui::ProgressBar::new(
+                (self.step + 1) as f32 / STEPS.len() as f32,
+            ));
             ui.add_space(14.0);
             ui.heading(STEPS[self.step]);
             ui.add_space(12.0);
-            egui::ScrollArea::vertical().id_salt(self.step).auto_shrink([false; 2])
-                .max_height((ui.available_height() - 98.0).max(100.0)).show(ui, |ui| self.page(ui));
+            egui::ScrollArea::vertical()
+                .id_salt(self.step)
+                .auto_shrink([false; 2])
+                .max_height((ui.available_height() - 98.0).max(100.0))
+                .show(ui, |ui| self.page(ui));
             ui.separator();
             if !self.error.is_empty() {
                 ui.colored_label(ui.visuals().error_fg_color, &self.error);
             }
             let last = self.step + 1 == STEPS.len();
-            let blocked = last && self.snapshot.path().exists()
-                && self.draft.workspaces < self.snapshot.settings().workspaces && !self.confirm;
+            let blocked = last
+                && self.snapshot.path().exists()
+                && self.draft.workspaces < self.snapshot.settings().workspaces
+                && !self.confirm;
             ui.horizontal(|ui| {
                 if ui.button("Отмена").clicked() {
                     result = Some(false);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = if !last { "Далее  →" } else if self.startup { "Сохранить и запустить Okna" } else { "Сохранить и открыть настройки" };
-                    if ui.add_enabled(!blocked, egui::Button::new(RichText::new(button).strong())).clicked() {
+                    let button = if !last {
+                        "Далее  →"
+                    } else if self.startup {
+                        "Сохранить и запустить Okna"
+                    } else {
+                        "Сохранить и открыть настройки"
+                    };
+                    if ui
+                        .add_enabled(!blocked, egui::Button::new(RichText::new(button).strong()))
+                        .clicked()
+                    {
                         if self.step == 1 && self.dual() && self.screens != 2 {
-                            self.error = "Windows должна видеть два экрана. Проверьте режим «Расширить».".into();
+                            self.error =
+                                "Windows должна видеть два экрана. Проверьте режим «Расширить»."
+                                    .into();
                         } else if last {
                             match self.save() {
                                 Ok(()) => result = Some(true),
@@ -328,13 +406,21 @@ mod tests {
                 });
             }
         }
-        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "# mine\nouter_gap = 17\n");
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).unwrap(),
+            "# mine\nouter_gap = 17\n"
+        );
         guide.save().unwrap();
         let loaded = Guide::open(&paths, false).unwrap();
         assert_eq!(loaded.draft, guide.draft);
-        assert!(std::fs::read_to_string(&paths[0]).unwrap().contains("outer_gap = 17"));
+        assert!(std::fs::read_to_string(&paths[0])
+            .unwrap()
+            .contains("outer_gap = 17"));
         assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "# bar\n");
-        assert_eq!(std::fs::read_to_string(dir.join("okna.before-guide.conf")).unwrap(), "# mine\nouter_gap = 17\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("okna.before-guide.conf")).unwrap(),
+            "# mine\nouter_gap = 17\n"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

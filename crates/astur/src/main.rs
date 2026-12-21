@@ -5773,7 +5773,8 @@ fn floats_by_default(exe_path: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
-            n.eq_ignore_ascii_case("astur-settings.exe") || n.eq_ignore_ascii_case("okna-settings.exe")
+            n.eq_ignore_ascii_case("astur-settings.exe")
+                || n.eq_ignore_ascii_case("okna-settings.exe")
         })
 }
 
@@ -25596,7 +25597,9 @@ unsafe fn tray_remove(hwnd: HWND) {
 }
 
 fn settings_exe() -> Option<std::path::PathBuf> {
-    let path = std::env::current_exe().ok()?.with_file_name("okna-settings.exe");
+    let path = std::env::current_exe()
+        .ok()?
+        .with_file_name("okna-settings.exe");
     path.is_file().then_some(path)
 }
 
@@ -26277,7 +26280,9 @@ fn main() {
                             Ok(status) if status.success() && config.is_file() => {}
                             Ok(status) if status.success() => return,
                             _ => {
-                                message_box("Не удалось запустить мастер. Управление окнами отключено.");
+                                message_box(
+                                    "Не удалось запустить мастер. Управление окнами отключено.",
+                                );
                                 return;
                             }
                         }
