@@ -34,3 +34,4 @@ jobs:
           compression-level: 0
 # rebuild after rustfmt
 # rerun after clippy
+# rerun after chord label fix

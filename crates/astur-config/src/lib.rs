@@ -4767,7 +4767,10 @@ pub fn chord_label(mods: u8, vk: u32) -> String {
             s.push_str(name);
         }
     }
-    s + &vk_to_key(vk)
+    if vk != 0 {
+        s.push_str(&vk_to_key(vk));
+    }
+    s
 }
 
 /// Why a chord can never work, if it can't.
