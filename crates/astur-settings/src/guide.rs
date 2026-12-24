@@ -85,6 +85,7 @@ impl Guide {
             MainKey::LAlt => "Левый Alt",
             MainKey::Win => "Win",
             MainKey::CtrlWin => "Ctrl + Win",
+            MainKey::WinAlt => "Win + Alt",
             MainKey::Alt => "Любой Alt",
             MainKey::CapsLock => "Caps Lock",
         }
@@ -207,6 +208,11 @@ impl Guide {
                 if self.plan == Plan::Current {
                     ui.label("Текущая схема сохранит модификатор. Для переназначения с пробным периодом откройте раздел «Сочетания».");
                 } else {
+                    ui.radio_value(
+                        &mut self.draft.modifier,
+                        MainKey::WinAlt,
+                        "Win + Alt • удобно одной рукой, сохраняет обычный Alt",
+                    );
                     ui.radio_value(
                         &mut self.draft.modifier,
                         MainKey::LAlt,

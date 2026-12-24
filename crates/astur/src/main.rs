@@ -1548,6 +1548,7 @@ fn bind_cmd(action: config::Action, arg: u16) -> Option<Cmd> {
         A::MoveDown => Cmd::MoveGeo(Dir::Down),
         A::NextLayout => Cmd::CycleLayout(1),
         A::PreviousLayout => Cmd::CycleLayout(-1),
+        A::SwapMonitors => Cmd::SwapMonitors,
         A::SwitchWorkspace => Cmd::Switch(arg as usize),
         A::MoveToWorkspace => Cmd::MoveToWs(arg as usize),
         A::Extra => Cmd::Extra(arg as usize),
@@ -2721,6 +2722,10 @@ enum Cmd {
     /// Alt+Y / Alt+Shift+Y: this workspace's next (> 0) / previous layout.
     /// Not SetLayout("next"): that String would allocate on the hook path.
     CycleLayout(i8),
+    /// Swap all workspaces between two monitors.
+    SwapMonitors,
+    /// Toggle tiling on every workspace globally (extra hotkey / IPC).
+    ToggleTilingAll,
     ToggleScratchpad,
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
@@ -2804,6 +2809,8 @@ impl Cmd {
             Cmd::Extra(_) => "Extra",
             Cmd::SetLayout(_) => "SetLayout",
             Cmd::CycleLayout(_) => "CycleLayout",
+            Cmd::SwapMonitors => "SwapMonitors",
+            Cmd::ToggleTilingAll => "ToggleTilingAll",
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
@@ -2834,6 +2841,10 @@ static SUPPRESS: AtomicBool = AtomicBool::new(false);
 // orphaned ("windows on other workspaces died"). Membership here says "this hide
 // was ours — ignore it". Not touched by the LL input hooks, so a lock is fine.
 static HIDDEN_BY_US: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
+// Owned CAD/CAE palettes & tool windows hidden alongside their owner window.
+static HIDDEN_OWNED: Mutex<Option<HashMap<isize, Vec<isize>>>> = Mutex::new(None);
+// Hidden maximized free windows waiting to move to a swapped monitor on reveal.
+static DEFERRED_FREE_MOVE: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
 
 /// Every programmatic hide marks here first, so this is also where a hidden
 /// window turns cold: SW_HIDE drops its DWM surface (WARM).
@@ -3015,6 +3026,7 @@ static BAR_FLOATING: AtomicBool = AtomicBool::new(false);
 static BAR_MARGIN: AtomicIsize = AtomicIsize::new(8);
 static BAR_RADIUS: AtomicIsize = AtomicIsize::new(12);
 static BAR_AUTOHIDE: AtomicBool = AtomicBool::new(false);
+static BAR_HIDE_ON_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 static BAR_WHEEL_WS: AtomicBool = AtomicBool::new(true);
 // Top-level app HWND -> HMONITOR for every visible maximized/fullscreen app.
 // Main-thread WinEvents maintain this map. Bars only read it while rebuilding,
@@ -4167,6 +4179,8 @@ struct Workspace {
     // A runtime layout switch (Cmd::SetLayout, #28); None = what the config
     // gives (Manager::layout). A reload clears it, a display change keeps it.
     layout: Option<&'static str>,
+    // Per-workspace tiling state (ToggleTiling flips only the active workspace).
+    tiled: bool,
 }
 
 impl Workspace {
@@ -4178,6 +4192,7 @@ impl Workspace {
             splits: Vec::new(),
             strip: Strip::default(),
             layout: None,
+            tiled: true,
         }
     }
 
@@ -5027,6 +5042,27 @@ impl Manager {
         self.monitors.iter().position(|m| m.hmon == raw)
     }
 
+    fn is_tiled(&self, mi: usize, wi: usize) -> bool {
+        self.monitors
+            .get(mi)
+            .and_then(|m| m.workspaces.get(wi))
+            .is_some_and(|w| w.tiled)
+    }
+
+    fn active_tiled(&self, mi: usize) -> bool {
+        self.monitors
+            .get(mi)
+            .is_some_and(|m| self.is_tiled(mi, m.active))
+    }
+
+    fn refresh_tiling_summary(&mut self) {
+        self.tiling = self
+            .monitors
+            .iter()
+            .enumerate()
+            .any(|(mi, _)| self.active_tiled(mi));
+    }
+
     /// Workspace (mi, wi)'s layout, one of config::LAYOUTS (#28): its runtime
     /// switch, else its `workspace_layouts` entry, else its monitor's layout
     /// by position (monitor 1 = leftmost), so after a display change a screen
@@ -5345,6 +5381,7 @@ impl Manager {
             self.workspace_anchor,
             self.cfg.workspaces,
             self.cfg.per_monitor,
+            self.cfg.start_tiled,
         );
     }
 
@@ -5701,7 +5738,9 @@ unsafe fn fullscreen_monitor(hwnd: HWND) -> Option<isize> {
     if GetWindowRect(hwnd, &mut rect).is_err() {
         return None;
     }
-    (IsZoomed(hwnd).as_bool() || rect_covers_monitor(rect, mi.rcMonitor)).then_some(hmon.0 as isize)
+    (rect_covers_monitor(rect, mi.rcMonitor)
+        || (BAR_HIDE_ON_MAXIMIZED.load(Ordering::Relaxed) && IsZoomed(hwnd).as_bool()))
+    .then_some(hmon.0 as isize)
 }
 
 fn fullscreen_window_tracked(hwnd: isize) -> bool {
@@ -5951,7 +5990,13 @@ unsafe fn primary_index(monitors: &[Monitor]) -> usize {
 /// `total` workspaces; in shared mode `total` is the GLOBAL number, distributed
 /// round-robin from the selected anchor outward (so it's a total, not per-screen).
 /// Existing workspaces (and their windows) are preserved.
-fn distribute_workspaces(monitors: &mut [Monitor], anchor: usize, total: usize, per_monitor: bool) {
+fn distribute_workspaces(
+    monitors: &mut [Monitor],
+    anchor: usize,
+    total: usize,
+    per_monitor: bool,
+    default_tiled: bool,
+) {
     let n = monitors.len().max(1);
     for (idx, m) in monitors.iter_mut().enumerate() {
         let count = if per_monitor {
@@ -5966,7 +6011,9 @@ fn distribute_workspaces(monitors: &mut [Monitor], anchor: usize, total: usize, 
         }
         .max(1);
         while m.workspaces.len() < count {
-            m.workspaces.push(Workspace::new());
+            let mut ws = Workspace::new();
+            ws.tiled = default_tiled;
+            m.workspaces.push(ws);
         }
         // Shrinking: don't lose windows on removed workspaces — fold them into
         // the first workspace so they stay managed.
@@ -6778,6 +6825,8 @@ unsafe fn ipc_dispatch(line: &str) -> String {
         "focus_next" => push_cmd(Cmd::FocusDir(1)),
         "focus_prev" => push_cmd(Cmd::FocusDir(-1)),
         "toggle_tiling" => push_cmd(Cmd::ToggleTiling),
+        "toggle_tiling_all" => push_cmd(Cmd::ToggleTilingAll),
+        "swap_monitors" => push_cmd(Cmd::SwapMonitors),
         "toggle_float" => push_cmd(Cmd::ToggleFloat),
         "close" => push_cmd(Cmd::CloseFocused),
         "promote_master" => push_cmd(Cmd::PromoteMaster),
@@ -6821,7 +6870,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
             );
         }
         "help" => {
-            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status layouts focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
+            return "ok switch move focus_next focus_prev toggle_tiling toggle_tiling_all swap_monitors toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status layouts focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
         }
         // The scrolling actions, the same list as extra_hotkeys.
         other => match scroll_action(other) {
@@ -7047,6 +7096,21 @@ unsafe fn restore_windows(list: &[isize]) {
             unmark_hidden_by_us(h);
             if !ShowWindowAsync(hwnd, SW_SHOWNA).as_bool() {
                 unposted.push(hwnd);
+            }
+        }
+    }
+    // Restore any owned CAD/CAE palettes & dialogs we hid alongside their owners.
+    let owned_map = if std::thread::panicking() {
+        HIDDEN_OWNED.try_lock().ok().and_then(|mut g| g.take())
+    } else {
+        HIDDEN_OWNED.lock().ok().and_then(|mut g| g.take())
+    };
+    if let Some(map) = owned_map {
+        for owned in map.into_values().flatten() {
+            let hwnd = hwnd_from(owned);
+            unmark_hidden_by_us(owned);
+            if IsWindow(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
             }
         }
     }
@@ -7770,7 +7834,7 @@ unsafe fn retile_monitor_opts(mgr: &Manager, mi: usize, force_instant: bool) {
         RETILE_AFTER_DRAG.store(true, Ordering::Relaxed);
         return;
     }
-    if !mgr.tiling {
+    if !mgr.active_tiled(mi) {
         cancel_glide();
         return;
     }
@@ -8220,7 +8284,7 @@ unsafe fn window_rect_of(h: isize) -> RECT {
 /// Used on workspace switch: the windows were just revealed from a hidden state,
 /// so gliding them from a stale position would look like a jump.
 unsafe fn place_active_instant(mgr: &Manager, mi: usize) {
-    if !mgr.tiling {
+    if !mgr.active_tiled(mi) {
         return;
     }
     let wi = mgr.monitors.get(mi).map(|m| m.active).unwrap_or(0);
@@ -8265,8 +8329,211 @@ fn free_window_rect(r: RECT, source: RECT, target: RECT) -> RECT {
     clamp_into(rect_offset(r, dx, dy), target)
 }
 
+/// Find visible top-level windows (e.g. detached CAD/CAE tool palettes or
+/// dialogs) whose owner chain leads to one of `owners`. Excludes managed
+/// windows, our own process, and shell/block classes.
+unsafe fn collect_owned_windows(owners: &[isize]) -> Vec<(isize, isize)> {
+    if owners.is_empty() {
+        return Vec::new();
+    }
+    struct Ctx<'a> {
+        owners: &'a [isize],
+        managed: Vec<isize>,
+        own_pid: u32,
+        out: Vec<(isize, isize)>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        let raw = hwnd.0 as isize;
+        if raw == 0 || !IsWindowVisible(hwnd).as_bool() || ctx.managed.contains(&raw) {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let class = window_class(hwnd);
+        if BLOCK_CLASSES.contains(&class.as_str()) {
+            return BOOL(1);
+        }
+        let mut cur = hwnd;
+        for _ in 0..8 {
+            let Ok(owner) = GetWindow(cur, GW_OWNER) else {
+                break;
+            };
+            let o = owner.0 as isize;
+            if o == 0 {
+                break;
+            }
+            if ctx.owners.contains(&o) {
+                ctx.out.push((o, raw));
+                break;
+            }
+            cur = owner;
+        }
+        BOOL(1)
+    }
+    let managed = MANAGED.lock().unwrap().clone();
+    let mut ctx = Ctx {
+        owners,
+        managed,
+        own_pid: GetCurrentProcessId(),
+        out: Vec::new(),
+    };
+    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    ctx.out
+}
+
+unsafe fn hide_owned_for(owners: &[isize]) {
+    let pairs = collect_owned_windows(owners);
+    if pairs.is_empty() {
+        return;
+    }
+    let mut guard = HIDDEN_OWNED.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    for (owner, owned) in pairs {
+        mark_hidden_by_us(owned);
+        let list = map.entry(owner).or_default();
+        if !list.contains(&owned) {
+            list.push(owned);
+        }
+        let _ = ShowWindow(hwnd_from(owned), SW_HIDE);
+    }
+}
+
+unsafe fn show_owned_for(owners: &[isize]) {
+    if owners.is_empty() {
+        return;
+    }
+    let mut to_show = Vec::new();
+    {
+        let mut guard = HIDDEN_OWNED.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            for owner in owners {
+                if let Some(list) = map.remove(owner) {
+                    to_show.extend(list);
+                }
+            }
+        }
+    }
+    for owned in to_show {
+        unmark_hidden_by_us(owned);
+        let hwnd = hwnd_from(owned);
+        if IsWindow(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+    }
+}
+
+unsafe fn offset_owned_window(owned: isize, source: RECT, target: RECT) {
+    let hwnd = hwnd_from(owned);
+    if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+        return;
+    }
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_err() {
+        return;
+    }
+    let dest = free_window_rect(r, source, target);
+    if dest.right <= dest.left || dest.bottom <= dest.top {
+        return;
+    }
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+    let asynchronous = ASYNC_WINDOW_POS.load(Ordering::Relaxed);
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        dest.left,
+        dest.top,
+        dest.right - dest.left,
+        dest.bottom - dest.top,
+        foreign_swp_flags(flags, asynchronous),
+    );
+}
+
+unsafe fn move_owned_windows(owner: isize, source: RECT, target: RECT) {
+    let visible = collect_owned_windows(&[owner]);
+    for (_, owned) in visible {
+        offset_owned_window(owned, source, target);
+    }
+    let hidden = HIDDEN_OWNED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&owner).cloned())
+        .unwrap_or_default();
+    for owned in hidden {
+        offset_owned_window(owned, source, target);
+    }
+}
+
+fn defer_free_move(h: isize, hmon: isize) {
+    DEFERRED_FREE_MOVE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(h, hmon);
+}
+
+fn take_deferred_free_move(h: isize) -> Option<isize> {
+    DEFERRED_FREE_MOVE
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&h))
+}
+
+/// Move a hidden free window onto `target`. Non-zoomed windows move in place
+/// without `SWP_SHOWWINDOW` (staying hidden). Maximized hidden windows are
+/// deferred until reveal so we never flash them or drop their maximized flag.
+unsafe fn move_hidden_free_window(h: isize, target: &Monitor) {
+    let hwnd = hwnd_from(h);
+    if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return;
+    }
+    let current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if current.0 as isize == target.hmon {
+        let _ = take_deferred_free_move(h);
+        return;
+    }
+    if IsZoomed(hwnd).as_bool() {
+        defer_free_move(h, target.hmon);
+        return;
+    }
+    let mut info = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(current, &mut info).as_bool() {
+        return;
+    }
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_err() {
+        return;
+    }
+    let dest = free_window_rect(r, info.rcWork, target.work_area);
+    if dest.right <= dest.left || dest.bottom <= dest.top {
+        return;
+    }
+    last_sent_forget(h);
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+    let asynchronous = ASYNC_WINDOW_POS.load(Ordering::Relaxed);
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        dest.left,
+        dest.top,
+        dest.right - dest.left,
+        dest.bottom - dest.top,
+        foreign_swp_flags(flags, asynchronous),
+    );
+    move_owned_windows(h, info.rcWork, target.work_area);
+}
+
 // A workspace switch without tiling does not place windows. Move just
-// this HWND, preserving its offset and normal size where the area permits.
+// this HWND (and any owned CAD palettes/dialogs), preserving its offset and
+// normal size where the area permits.
 unsafe fn move_free_window(h: isize, target: &Monitor) -> bool {
     let hwnd = hwnd_from(h);
     let current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -8309,11 +8576,12 @@ unsafe fn move_free_window(h: isize, target: &Monitor) -> bool {
             return false;
         }
         let _ = ShowWindowAsync(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE);
+        move_owned_windows(h, info.rcWork, target.work_area);
         return true;
     }
     let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
     let asynchronous = ASYNC_WINDOW_POS.load(Ordering::Relaxed);
-    SetWindowPos(
+    let ok = SetWindowPos(
         hwnd,
         None,
         dest.left,
@@ -8322,7 +8590,11 @@ unsafe fn move_free_window(h: isize, target: &Monitor) -> bool {
         dest.bottom - dest.top,
         foreign_swp_flags(flags, asynchronous),
     )
-    .is_ok()
+    .is_ok();
+    if ok {
+        move_owned_windows(h, info.rcWork, target.work_area);
+    }
+    ok
 }
 
 /// Must Cmd::MoveToWs retile the source workspace itself? Only when the
@@ -8341,7 +8613,7 @@ fn move_needs_source_retile(to_mi: usize, from_mi: usize) -> bool {
 /// windows are skipped, since SW_RESTORE would show them; the reveal tiles
 /// those Astur never placed and leaves a user-maximised one maximised. Minimised ones are not in the layout at all.
 unsafe fn place_hidden_workspace(mgr: &Manager, mi: usize, wi: usize) {
-    if !mgr.tiling || mgr.monitors.get(mi).is_none_or(|m| m.active == wi) {
+    if !mgr.is_tiled(mi, wi) || mgr.monitors.get(mi).is_none_or(|m| m.active == wi) {
         return;
     }
     let map = PlaceMap::new(mgr, mi, wi);
@@ -8709,12 +8981,9 @@ unsafe fn center_cursor_on(mgr: &Manager, h: isize) {
 /// hidden workspace, floating, minimised, dead, or a layout that came up
 /// short. The same `workspace_layout` and PlaceMap the retile itself runs.
 unsafe fn tile_slot(mgr: &Manager, h: isize) -> Option<(RECT, Vis)> {
-    if !mgr.tiling {
-        return None;
-    }
     let (mi, wi) = mgr
         .locate(h)
-        .filter(|&(mi, wi)| wi == mgr.monitors[mi].active)?;
+        .filter(|&(mi, wi)| wi == mgr.monitors[mi].active && mgr.is_tiled(mi, wi))?;
     let raw = workspace_layout(mgr, mi, wi)
         .into_iter()
         .find(|&(w, _)| w == h)?
@@ -8817,7 +9086,7 @@ fn pick_directional(items: &[(isize, RECT)], from: usize, dir: Dir) -> Option<us
 /// untiled windows fall back to their live rect.
 unsafe fn active_window_rects(mgr: &Manager, mi: usize) -> Vec<(isize, RECT)> {
     let a = mgr.monitors[mi].active;
-    let mut items: Vec<(isize, RECT)> = if mgr.tiling {
+    let mut items: Vec<(isize, RECT)> = if mgr.is_tiled(mi, a) {
         workspace_layout(mgr, mi, a)
     } else {
         Vec::new()
@@ -11586,11 +11855,11 @@ fn cold_wanted(sent: RECT, slot: RECT, wa: RECT, fulls: &[RECT]) -> bool {
 /// whatever is no longer a candidate leaves the cache. One condvar poke
 /// however many are queued.
 unsafe fn cold_request(mgr: &Manager) {
-    if !mgr.tiling || !glide_enabled(&mgr.cfg) {
+    if !glide_enabled(&mgr.cfg) {
         return;
     }
     let scrolling: Vec<usize> = (0..mgr.monitors.len())
-        .filter(|&mi| config::is_strip(mgr.active_layout(mi)))
+        .filter(|&mi| mgr.active_tiled(mi) && config::is_strip(mgr.active_layout(mi)))
         .collect();
     if scrolling.is_empty() {
         // A switch onto a workspace of another layout (#28) can leave no
@@ -12376,6 +12645,7 @@ unsafe fn switch_plain(mgr: &mut Manager, mi: usize, old: usize, n: usize) {
     // EVENT_OBJECT_HIDE can never race the marker (see the static's comment).
     {
         let ws = &mgr.monitors[mi].workspaces[old].windows;
+        hide_owned_for(ws);
         let fg = GetForegroundWindow().0 as isize;
         for h in hide_order(ws, fg) {
             mark_hidden_by_us(h);
@@ -12399,7 +12669,15 @@ unsafe fn switch_plain(mgr: &mut Manager, mi: usize, old: usize, n: usize) {
             // WM_SHOWWINDOW(FALSE), and only ShowWindow sends the matching
             // TRUE that frameworks tracking visibility through it wait for.
             let _ = ShowWindow(hwnd_from(h), SW_SHOWNA);
+            if let Some(target_hmon) = take_deferred_free_move(h) {
+                let is_free = !mgr.is_tiled(mi, n)
+                    || mgr.monitors[mi].workspaces[n].floating.contains(&h);
+                if is_free && target_hmon == mgr.monitors[mi].hmon {
+                    move_free_window(h, &mgr.monitors[mi]);
+                }
+            }
         }
+        show_owned_for(ws);
     }
     SUPPRESS.store(false, Ordering::Relaxed);
     // Instant placement — these windows were just unhidden; gliding them from a
@@ -12755,7 +13033,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     // columns of their own at the end. A runtime layout switch goes along with
     // its strip (#28); every other workspace's layout follows its new
     // position (#33).
-    let mut strips: Vec<(isize, usize, usize, Strip, Option<&'static str>)> = Vec::new();
+    let mut strips: Vec<(isize, usize, usize, Strip, Option<&'static str>, bool)> = Vec::new();
     for (mi, mon) in mgr.monitors.iter_mut().enumerate() {
         for (wi, ws) in mon.workspaces.iter_mut().enumerate() {
             let global = wi * old_n + (mi + old_n - old_anchor % old_n) % old_n;
@@ -12765,6 +13043,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
                 global,
                 std::mem::take(&mut ws.strip),
                 ws.layout,
+                ws.tiled,
             ));
         }
     }
@@ -12777,6 +13056,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
         workspace_anchor,
         mgr.cfg.workspaces,
         mgr.cfg.per_monitor,
+        mgr.cfg.start_tiled,
     );
     let new_n = fresh.len();
     for (mi, mon) in fresh.iter_mut().enumerate() {
@@ -12812,7 +13092,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
         .mon_by_hmon(old_focused_hmon)
         .unwrap_or(primary)
         .min(mgr.monitors.len().saturating_sub(1));
-    for (hmon, wi, global, strip, layout) in strips {
+    for (hmon, wi, global, strip, layout, tiled) in strips {
         let at = if per_monitor {
             mgr.mon_by_hmon(hmon).map(|mi| (mi, wi))
         } else {
@@ -12821,6 +13101,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
         if let Some(ws) = at.and_then(|(mi, l)| mgr.monitors.get_mut(mi)?.workspaces.get_mut(l)) {
             ws.strip = strip;
             ws.layout = layout;
+            ws.tiled = tiled;
         }
     }
     for (old_hmon, wi, global, h, floating) in tracked {
@@ -12869,12 +13150,13 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     for m in &mgr.monitors {
         for ws in &m.workspaces {
             for &h in &ws.windows {
-                if !mgr.tiling || ws.floating.contains(&h) {
+                if !ws.tiled || ws.floating.contains(&h) {
                     unpark_tracked(h);
                 }
             }
         }
     }
+    mgr.refresh_tiling_summary();
 }
 
 /// Show every window of an active workspace and hide every other one, after
@@ -12888,6 +13170,9 @@ unsafe fn normalize_visibility(mgr: &Manager) {
         let active = mon.active;
         for (wi, ws) in mon.workspaces.iter().enumerate() {
             let show = wi == active;
+            if !show {
+                hide_owned_for(&ws.windows);
+            }
             for &h in &ws.windows {
                 // A scratchpad toggled away stays away, as on a switch: shown
                 // here it popped back while SCRATCHPAD_HIDDEN stayed true, so
@@ -12902,6 +13187,9 @@ unsafe fn normalize_visibility(mgr: &Manager) {
                     mark_hidden_by_us(h);
                 }
                 let _ = ShowWindow(hwnd_from(h), if show { SW_SHOWNA } else { SW_HIDE });
+            }
+            if show {
+                show_owned_for(&ws.windows);
             }
         }
     }
@@ -13201,6 +13489,8 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
         "shrink_master" => Some(Cmd::ResizeMaster(-0.05)),
         "grow_master" => Some(Cmd::ResizeMaster(0.05)),
         "toggle_tiling" => Some(Cmd::ToggleTiling),
+        "toggle_tiling_all" => Some(Cmd::ToggleTilingAll),
+        "swap_monitors" => Some(Cmd::SwapMonitors),
         "toggle_float" => Some(Cmd::ToggleFloat),
         "close" | "close_window" => Some(Cmd::CloseFocused),
         "terminal" => Some(Cmd::LaunchTerminal),
@@ -13473,6 +13763,8 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
         SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
     }
     unmark_hidden_by_us(h); // untracked -> marker would only go stale
+    let _ = take_deferred_free_move(h);
+    show_owned_for(&[h]);
     let was_focus = mgr.focused().2 == h;
     if let Some((mi, wi, _)) = mgr.detach_window(h) {
         // Nothing places it from here on, and exit and crash rescue know only
@@ -13546,6 +13838,91 @@ unsafe fn refresh_exclusions(mgr: &mut Manager, excluded: &[String]) {
             push_cmd(Cmd::Add(h, EVENT_OBJECT_SHOW));
         }
     }
+}
+
+/// Swap all workspaces between two monitors (0 <-> 1 for dual-monitor setups,
+/// or focused <-> next for 3+ monitors). Active workspaces move immediately;
+/// hidden non-zoomed free windows move off-screen without showing; hidden
+/// maximized free windows are deferred until reveal.
+unsafe fn swap_monitors(mgr: &mut Manager) {
+    let n = mgr.monitors.len();
+    if n < 2 {
+        return;
+    }
+    let (a, b) = if n == 2 {
+        (0, 1)
+    } else {
+        let f = mgr.focused_mon.min(n - 1);
+        (f, (f + 1) % n)
+    };
+    cancel_glide();
+    snap_clear();
+    cold_clear();
+    bump_follow_settle();
+    SUPPRESS.store(true, Ordering::Relaxed);
+    let ws_a = std::mem::take(&mut mgr.monitors[a].workspaces);
+    let ws_b = std::mem::replace(&mut mgr.monitors[b].workspaces, ws_a);
+    mgr.monitors[a].workspaces = ws_b;
+    let act_a = mgr.monitors[a].active;
+    mgr.monitors[a].active = mgr.monitors[b].active;
+    mgr.monitors[b].active = act_a;
+    if mgr.focused_mon == a {
+        mgr.focused_mon = b;
+    } else if mgr.focused_mon == b {
+        mgr.focused_mon = a;
+    }
+    for mi in [a, b] {
+        let active = mgr.monitors[mi].active;
+        let ws_count = mgr.monitors[mi].workspaces.len();
+        if active < ws_count {
+            if mgr.is_tiled(mi, active) {
+                ensure_visible(mgr, mi, active);
+                place_active_instant(mgr, mi);
+                let floats = mgr.monitors[mi].workspaces[active].floating.clone();
+                for h in floats {
+                    move_free_window(h, &mgr.monitors[mi]);
+                }
+            } else {
+                let wins = mgr.monitors[mi].workspaces[active].windows.clone();
+                for h in wins {
+                    move_free_window(h, &mgr.monitors[mi]);
+                }
+            }
+        }
+        for wi in 0..ws_count {
+            if wi == active {
+                continue;
+            }
+            if mgr.is_tiled(mi, wi) {
+                place_hidden_workspace(mgr, mi, wi);
+                let floats = mgr.monitors[mi].workspaces[wi].floating.clone();
+                for h in floats {
+                    move_hidden_free_window(h, &mgr.monitors[mi]);
+                }
+            } else {
+                let wins = mgr.monitors[mi].workspaces[wi].windows.clone();
+                for h in wins {
+                    move_hidden_free_window(h, &mgr.monitors[mi]);
+                }
+            }
+        }
+    }
+    SUPPRESS.store(false, Ordering::Relaxed);
+    mgr.refresh_tiling_summary();
+    let fmi = mgr.focused_mon;
+    let fa = mgr.monitors[fmi].active;
+    let f = focus_target(&mgr.monitors[fmi].workspaces[fa]);
+    mgr.monitors[fmi].workspaces[fa].focused = f;
+    if f != 0 {
+        focus_window(f);
+        if mgr.cfg.cursor_follows_focus {
+            center_cursor_on(mgr, f);
+        }
+    }
+    style_all(mgr);
+    seed_fullscreen_windows();
+    bars_repaint();
+    queue_manager_state(mgr);
 }
 
 unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
@@ -13922,6 +14299,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             let step = if d > 0 { "next" } else { "previous" };
             set_workspace_layout(mgr, mgr.focused_mon, step);
         }
+        Cmd::SwapMonitors => swap_monitors(mgr),
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
         Cmd::BarCycle(hmon, dir) => {
             // Wheel over the bar: previous/next workspace on that monitor (wraps).
@@ -13970,7 +14348,13 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
             // Which animations were on: their caches are current (below).
             let (slid, glided) = (slide_enabled(&mgr.cfg), glide_enabled(&mgr.cfg));
+            let hide_max_changed = mgr.cfg.bar_hide_on_maximized != cfg.bar_hide_on_maximized;
             mgr.cfg = *cfg;
+            if hide_max_changed {
+                BAR_HIDE_ON_MAXIMIZED.store(mgr.cfg.bar_hide_on_maximized, Ordering::Relaxed);
+                seed_fullscreen_windows();
+                request_bar_mode_refresh();
+            }
             // The file wins over runtime layout switches on EVERY reload, as
             // it did while the layout was global (the diff above saw the
             // switch in mgr.cfg). Now the switch lives on the workspace
@@ -14037,10 +14421,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
         }
         Cmd::FocusDir(d) => {
-            if !mgr.tiling {
+            let mi = mgr.focused_mon;
+            if !mgr.active_tiled(mi) {
                 return;
             }
-            let mi = mgr.focused_mon;
             let a = mgr.monitors[mi].active;
             if let Some(target) = focus_step(&mgr.monitors[mi].workspaces[a], d) {
                 mgr.monitors[mi].workspaces[a].focused = target;
@@ -14049,10 +14433,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
         }
         Cmd::SwapDir(d) => {
-            if !mgr.tiling {
+            let mi = mgr.focused_mon;
+            if !mgr.active_tiled(mi) {
                 return;
             }
-            let mi = mgr.focused_mon;
             let a = mgr.monitors[mi].active;
             let len = mgr.monitors[mi].workspaces[a].windows.len();
             if let Some(idx) = focused_index(&mgr.monitors[mi].workspaces[a]) {
@@ -14064,10 +14448,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
         }
         Cmd::PromoteMaster => {
-            if !mgr.tiling {
+            let mi = mgr.focused_mon;
+            if !mgr.active_tiled(mi) {
                 return;
             }
-            let mi = mgr.focused_mon;
             let a = mgr.monitors[mi].active;
             if mgr.layout(mi, a) == "mosaic" {
                 // Mosaic has no master: the window goes to the slot nearest
@@ -14099,10 +14483,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
         }
         Cmd::ResizeMaster(delta) => {
-            if !mgr.tiling {
+            let mi = mgr.focused_mon;
+            if !mgr.active_tiled(mi) {
                 return;
             }
-            let mi = mgr.focused_mon;
             if mgr.active_layout(mi) == "master" {
                 // Master layout: one master width shared by every master monitor.
                 mgr.cfg.master_ratio = (mgr.cfg.master_ratio + delta).clamp(0.15, 0.85);
@@ -14170,7 +14554,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             if unfocusable(h) || !IsWindowVisible(hwnd_from(h)).as_bool() {
                 return;
             }
-            let free = !mgr.tiling
+            let free = !mgr.is_tiled(to_mi, to_local)
                 || mgr.monitors[from_mi].workspaces[from_a]
                     .floating
                     .contains(&h)
@@ -14223,12 +14607,67 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
         }
         Cmd::ToggleTiling => {
-            // Flip tiling only. Workspaces stay intact so Alt+1..9 keeps working
-            // whether tiling is on or off; turning it back on re-applies layout.
-            mgr.tiling = !mgr.tiling;
-            if mgr.tiling {
-                // Focus moved freely in float mode (strip_reveal does nothing
-                // while !tiling): show each strip's focused column again.
+            // Flip tiling ONLY on the focused monitor's active workspace, so
+            // CAD/CAE workspaces stay free/maximized while PDF+Word can tile.
+            if mgr.monitors.is_empty() {
+                return;
+            }
+            let mi = mgr.focused_mon;
+            let a = mgr.monitors[mi].active;
+            let now_tiled = !mgr.monitors[mi].workspaces[a].tiled;
+            mgr.monitors[mi].workspaces[a].tiled = now_tiled;
+            if now_tiled {
+                // Default to 2-column side-by-side split when turning tiling on
+                // from a floating-first profile (e.g. PDF + Word).
+                let need_columns = mgr.monitors[mi].workspaces[a].layout.is_none()
+                    && (mgr.layout(mi, a) == "floating"
+                        || (!mgr.cfg.start_tiled && mgr.cfg.layout == "dwindle"));
+                if need_columns {
+                    mgr.monitors[mi].workspaces[a].layout = Some("columns");
+                }
+                // Forget LAST_SENT for non-floating windows so previously
+                // maximized (IsZoomed) windows restore and tile immediately.
+                let to_forget: Vec<isize> = {
+                    let ws = &mgr.monitors[mi].workspaces[a];
+                    ws.windows
+                        .iter()
+                        .copied()
+                        .filter(|h| !ws.floating.contains(h))
+                        .collect()
+                };
+                for h in to_forget {
+                    last_sent_forget(h);
+                }
+                mgr.refresh_tiling_summary();
+                ensure_visible(mgr, mi, a);
+                retile_monitor(mgr, mi);
+                let w = &mut mgr.monitors[mi].workspaces[a];
+                let f = focus_target(w);
+                w.focused = f;
+                if f != 0 {
+                    focus_window(f);
+                }
+            } else {
+                let wins = mgr.monitors[mi].workspaces[a].windows.clone();
+                for h in wins {
+                    unpark_tracked(h);
+                }
+                mgr.refresh_tiling_summary();
+            }
+        }
+        Cmd::ToggleTilingAll => {
+            let any_tiled = mgr
+                .monitors
+                .iter()
+                .any(|m| m.workspaces.iter().any(|w| w.tiled));
+            let next = !any_tiled;
+            for m in &mut mgr.monitors {
+                for w in &mut m.workspaces {
+                    w.tiled = next;
+                }
+            }
+            mgr.refresh_tiling_summary();
+            if next {
                 ensure_visible_all(mgr);
                 retile_all(mgr);
                 let mi = mgr.focused_mon;
@@ -14240,17 +14679,12 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     focus_window(f);
                 }
             } else {
-                // Nothing places windows in float mode, so a parked one would
-                // stay off screen for good (hidden ones too, once shown).
                 unpark_all(mgr);
             }
         }
         Cmd::ToggleFloat => {
-            if !mgr.tiling {
-                return;
-            }
             let (mi, a, h) = mgr.focused();
-            if h == 0 {
+            if !mgr.is_tiled(mi, a) || h == 0 {
                 return;
             }
             let ws = &mut mgr.monitors[mi].workspaces[a];
@@ -14368,12 +14802,12 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 rect: r,
                 resize: false,
             });
-            if !mgr.tiling {
-                return;
-            }
             let Some((from_mi, from_wi)) = mgr.locate(h) else {
                 return;
             };
+            if !mgr.is_tiled(from_mi, from_wi) {
+                return;
+            }
             // Floating windows keep the rect the user dropped them at — but if
             // that was on ANOTHER monitor they must change owner, or switching
             // workspaces on the old monitor SW_HIDEs a window the user is
@@ -14523,12 +14957,12 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     commit_rect(h, r.left, r.top, r.right - r.left, r.bottom - r.top);
                 }
             }
-            if !mgr.tiling {
-                return;
-            }
             let Some((mi, wi)) = mgr.locate(h) else {
                 return;
             };
+            if !mgr.is_tiled(mi, wi) {
+                return;
+            }
             // Hidden mid-switch: re-homing it would put a hidden window into
             // a visible workspace (DragMoved's rule).
             if wi != mgr.monitors[mi].active {
@@ -14732,7 +15166,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
         }
         Cmd::FocusGeo(dir) => {
-            if !mgr.tiling || mgr.monitors.is_empty() {
+            if mgr.monitors.is_empty() || !mgr.active_tiled(mgr.focused_mon) {
                 return;
             }
             let mi = mgr.focused_mon;
@@ -14759,7 +15193,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             bump_follow_settle();
         }
         Cmd::MoveGeo(dir) => {
-            if !mgr.tiling || mgr.monitors.is_empty() {
+            if mgr.monitors.is_empty() || !mgr.active_tiled(mgr.focused_mon) {
                 return;
             }
             let (mi, a, h) = mgr.focused();
@@ -14843,7 +15277,9 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // (a tab closed meanwhile): anything that no longer resolves is
             // dropped.
             let Some((mi, wi)) = mgr.locate(w).filter(|&(mi, wi)| {
-                mgr.tiling && config::is_strip(mgr.layout(mi, wi)) && wi == mgr.monitors[mi].active
+                mgr.is_tiled(mi, wi)
+                    && config::is_strip(mgr.layout(mi, wi))
+                    && wi == mgr.monitors[mi].active
             }) else {
                 return;
             };
@@ -14933,13 +15369,12 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
             | MaximizeColumn
             | ColumnEdge { .. }
             | ResizeTile(_)
-    ) || !mgr.tiling
-        || mgr.monitors.is_empty()
+    ) || mgr.monitors.is_empty()
     {
         return false;
     }
     let (mi, a, h) = mgr.focused();
-    if !config::is_strip(mgr.layout(mi, a)) {
+    if !mgr.is_tiled(mi, a) || !config::is_strip(mgr.layout(mi, a)) {
         return false;
     }
     let vertical = config::strip_vertical(mgr.layout(mi, a));
@@ -16592,8 +17027,10 @@ unsafe fn update_bar(mgr: &Manager) {
             title,
             apps,
             ws_icons,
-            // The shown workspace's layout (#28).
+            // The shown workspace's layout (#28), or "float" when tiling is off
+            // for this workspace only.
             layout: match m.workspaces.get(m.active) {
+                Some(_) if !mgr.is_tiled(mi, m.active) => "float".to_string(),
                 // `scrolling 2/5`: the focused column of the shown strip.
                 Some(ws) if config::is_strip(mgr.active_layout(mi)) => {
                     let cols = ws.strip.columns(&tiled_windows(ws));
@@ -16610,7 +17047,7 @@ unsafe fn update_bar(mgr: &Manager) {
     let new = bar_data_from(
         &mgr.cfg,
         THEME_LIGHT.load(Ordering::Relaxed),
-        mgr.tiling,
+        mgr.active_tiled(mgr.focused_mon),
         mons,
     );
 
@@ -17019,13 +17456,8 @@ unsafe fn bar_widget_text(
             (!text.is_empty()).then_some((text, Tone::Normal, None))
         }
         BarWidget::Layout => {
-            // Each bar shows its own monitor's layout; none before the
-            // manager's first snapshot names the monitor.
-            let s = if data.tiling {
-                format!("[{}]", mb?.layout)
-            } else {
-                "[float]".to_string()
-            };
+            // Each bar shows its own monitor's active workspace layout/float state.
+            let s = format!("[{}]", mb?.layout);
             Some((s, Tone::Dim, None))
         }
         BarWidget::Title => {
@@ -18985,12 +19417,12 @@ fn tab_bar_slots(
 /// sync. Window reads (title, exe) only for tabbed columns.
 unsafe fn tab_bars_build(mgr: &Manager) -> Vec<TabBarData> {
     let mut bars = Vec::new();
-    if !mgr.tiling {
-        return bars;
-    }
     let r = bar_roles(&mgr.cfg, THEME_LIGHT.load(Ordering::Relaxed));
     let colors = (r.bg, r.fg, r.accent, r.muted);
     for (mi, m) in mgr.monitors.iter().enumerate() {
+        if !mgr.active_tiled(mi) {
+            continue;
+        }
         // The no-tabs case (nearly always) costs a scan of the column metadata.
         let Some(ws) = m.workspaces.get(m.active).filter(|ws| {
             config::is_strip(mgr.active_layout(mi)) && ws.strip.cols.values().any(|c| c.tabbed)
@@ -19741,6 +20173,7 @@ fn apply_bar_statics(cfg: &Config) {
     BAR_MARGIN.store(cfg.bar_margin as isize, Ordering::Relaxed);
     BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
     BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
+    BAR_HIDE_ON_MAXIMIZED.store(cfg.bar_hide_on_maximized, Ordering::Relaxed);
     BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
     NET_ON.store(cfg.bar_show_net, Ordering::Relaxed);
     VOL_ON.store(cfg.bar_show_volume, Ordering::Relaxed);
@@ -20124,7 +20557,13 @@ fn manager_loop(cfg: Config) {
             workspace_anchor,
             cfg.workspaces,
             cfg.per_monitor,
+            cfg.start_tiled,
         );
+        for m in &mut monitors {
+            for ws in &mut m.workspaces {
+                ws.tiled = cfg.start_tiled;
+            }
+        }
         if cfg.persist_state {
             for (monitor, active) in monitors.iter_mut().zip(load_active_state()) {
                 monitor.active = active.min(monitor.workspaces.len().saturating_sub(1));
@@ -20352,7 +20791,7 @@ fn strip_after_command(mgr: &mut Manager) {
         .monitors
         .iter()
         .enumerate()
-        .filter(|&(mi, _)| mgr.tiling && config::is_strip(mgr.active_layout(mi)))
+        .filter(|&(mi, _)| mgr.active_tiled(mi) && config::is_strip(mgr.active_layout(mi)))
         .map(|(_, m)| m.full)
         .collect();
     scrollmon_publish(&rects);
@@ -20360,7 +20799,7 @@ fn strip_after_command(mgr: &mut Manager) {
     // SAFETY: manager thread; visibility reads of tracked windows only.
     unsafe {
         for (mi, m) in mgr.monitors.iter().enumerate() {
-            if !mgr.tiling || !config::is_strip(mgr.active_layout(mi)) {
+            if !mgr.active_tiled(mi) || !config::is_strip(mgr.active_layout(mi)) {
                 continue;
             }
             let ((area, outer, peek), v) = mgr.strip_tile(mi, m.active);
@@ -27908,7 +28347,7 @@ mod tests {
     #[test]
     fn a_native_drag_end_forgets_the_rect_astur_last_sent() {
         let mut m = test_manager(1, 1);
-        m.tiling = false;
+        m.set_all_tiled(false);
         let h = 0x7E57_0734;
         LAST_SENT
             .lock()
@@ -27960,7 +28399,7 @@ mod tests {
             assert!(IsZoomed(w).as_bool(), "precondition: maximised");
             let h = w.0 as isize;
             let mut m = test_manager(1, 1);
-            m.tiling = false;
+            m.set_all_tiled(false);
             LAST_SENT
                 .lock()
                 .unwrap()
@@ -28486,6 +28925,53 @@ mod tests {
         }
     }
 
+    impl Manager {
+        fn set_all_tiled(&mut self, tiled: bool) {
+            self.tiling = tiled;
+            for m in &mut self.monitors {
+                for w in &mut m.workspaces {
+                    w.tiled = tiled;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_tiling_affects_only_active_workspace() {
+        let mut mgr = test_manager(2, 2);
+        mgr.cfg.start_tiled = false;
+        mgr.set_all_tiled(false);
+        mgr.focused_mon = 1;
+        mgr.monitors[1].active = 1;
+        unsafe { process(&mut mgr, Cmd::ToggleTiling) };
+        assert!(!mgr.is_tiled(0, 0));
+        assert!(!mgr.is_tiled(0, 1));
+        assert!(!mgr.is_tiled(1, 0));
+        assert!(mgr.is_tiled(1, 1));
+        assert_eq!(mgr.monitors[1].workspaces[1].layout, Some("columns"));
+        assert!(mgr.active_tiled(1));
+        assert!(!mgr.active_tiled(0));
+    }
+
+    #[test]
+    fn swap_monitors_exchanges_all_workspaces_and_active_slots() {
+        let mut mgr = test_manager(2, 2);
+        mgr.set_all_tiled(false);
+        add(&mut mgr, 0, 0, 101, false);
+        add(&mut mgr, 0, 1, 102, false);
+        add(&mut mgr, 1, 0, 201, false);
+        mgr.monitors[0].active = 1;
+        mgr.monitors[1].active = 0;
+        mgr.focused_mon = 0;
+        unsafe { swap_monitors(&mut mgr) };
+        assert_eq!(mgr.focused_mon, 1);
+        assert_eq!(mgr.monitors[0].active, 0);
+        assert_eq!(mgr.monitors[1].active, 1);
+        assert_eq!(mgr.locate(101), Some((1, 0)));
+        assert_eq!(mgr.locate(102), Some((1, 1)));
+        assert_eq!(mgr.locate(201), Some((0, 0)));
+    }
+
     #[test]
     fn opacity_exception_follows_focus_and_exclusion_releases_hidden_window() {
         unsafe {
@@ -28583,7 +29069,7 @@ mod tests {
             config::WorkspaceAnchor::Right,
         );
         let anchor = mgr.workspace_anchor;
-        distribute_workspaces(&mut mgr.monitors, anchor, 3, false);
+        distribute_workspaces(&mut mgr.monitors, anchor, 3, false, true);
         assert_eq!(mgr.workspace_anchor, 1);
         assert_eq!(mgr.monitors[0].workspaces.len(), 1);
         assert_eq!(mgr.monitors[1].workspaces.len(), 2);
@@ -28682,7 +29168,7 @@ mod tests {
         mgr.cfg.workspaces = 8;
         mgr.cfg.per_monitor = false;
         mgr.workspace_anchor = 1;
-        mgr.tiling = false;
+        mgr.set_all_tiled(false);
         add(&mut mgr, 0, 0, 11, false);
         add(&mut mgr, 0, 0, 12, true);
         assert_eq!(mgr.move_destination(0, 11), None);
@@ -28702,14 +29188,14 @@ mod tests {
     #[test]
     fn free_moves_work_for_ordinary_windows_and_local_numbering() {
         let mut mgr = test_manager(2, 3);
-        mgr.tiling = false;
+        mgr.set_all_tiled(false);
         mgr.cfg.workspaces = 3;
         mgr.cfg.per_monitor = true;
         mgr.focused_mon = 1;
         assert_eq!(mgr.move_destination(2, 0), None);
         add(&mut mgr, 1, 0, 15, false);
         assert_eq!(mgr.move_destination(2, 15), Some((1, 2)));
-        mgr.tiling = true;
+        mgr.set_all_tiled(true);
         assert_eq!(mgr.move_destination(2, 15), Some((1, 2)));
     }
 
@@ -28737,7 +29223,7 @@ mod tests {
         mgr.cfg.workspaces = 8;
         mgr.cfg.per_monitor = false;
         mgr.workspace_anchor = 1;
-        mgr.tiling = false;
+        mgr.set_all_tiled(false);
         let hm = mgr.monitors[1].hmon;
         for stop in [Cmd::MoveToWs(1), Cmd::BarClick(hm, 0)] {
             let mut rest = queue(vec![Cmd::BarCycle(hm, 1), stop, Cmd::Switch(1)]);
@@ -28845,7 +29331,7 @@ mod tests {
         add(&mut mgr, 0, 2, 0xA, false);
         add(&mut mgr, 0, 2, 0xB, true);
         mgr.monitors[0].workspaces[2].focused = 0xB;
-        distribute_workspaces(&mut mgr.monitors, 0, 1, true);
+        distribute_workspaces(&mut mgr.monitors, 0, 1, true, true);
         assert_eq!(mgr.monitors[0].workspaces.len(), 1);
         assert_eq!(mgr.locate(0xA), Some((0, 0)));
         assert!(
@@ -29890,7 +30376,7 @@ mod tests {
         // A hide (close-to-tray) keeps the size; a destroy forgets it, so
         // a recycled HWND starts afresh. Tiling off: the retile places
         // nothing (no motion in a test).
-        mgr.tiling = false;
+        mgr.set_all_tiled(false);
         unsafe { untrack_window(&mut mgr, a) };
         assert!(mgr.natural.contains_key(&a));
         unsafe { process(&mut mgr, Cmd::Remove(a)) };
@@ -31422,7 +31908,10 @@ mod tests {
             return pick(Cmd::Switch(i), Cmd::MoveToWs(i));
         }
         // New in 2.5.0, compiled after the workspace keys.
-        (vk == c.key_cycle_layout).then(|| pick(Cmd::CycleLayout(1), Cmd::CycleLayout(-1)))?
+        if vk == c.key_cycle_layout {
+            return pick(Cmd::CycleLayout(1), Cmd::CycleLayout(-1));
+        }
+        (vk == c.key_swap_monitors).then(|| one(Cmd::SwapMonitors))?
     }
 
     #[test]
@@ -31493,6 +31982,7 @@ mod tests {
         // Alt+Y / Alt+Shift+Y: a Copy command, no String on the hook path.
         assert_eq!(alt(0x59), sig(Cmd::CycleLayout(1)));
         assert_eq!(alt_shift(0x59), sig(Cmd::CycleLayout(-1)));
+        assert_eq!(alt(0x53), sig(Cmd::SwapMonitors));
     }
 
     #[test]

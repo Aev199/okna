@@ -343,6 +343,8 @@ pub struct Config {
     pub key_consume_left: u32,   // Alt+<key> scrolling: consume/expel left (default [)
     pub key_consume_right: u32,  // Alt+<key> scrolling: consume/expel right (default ])
     pub key_cycle_layout: u32, // Alt+<key> next layout of this workspace, +Shift previous (default Y)
+    pub key_swap_monitors: u32, // main+<key> swap all workspaces between two monitors (default S)
+    pub bar_hide_on_maximized: bool, // hide the status bar for maximized (IsZoomed) windows, not just borderless fullscreen
     pub theme: String,         // popup palette: dark | light | auto (follows Windows)
     pub acrylic: bool,         // experimental acrylic blur behind the popups
     pub bar_floating: bool,    // detached rounded bar (margins from the screen edges)
@@ -1497,6 +1499,8 @@ impl Config {
             key_consume_left: 0xDB,   // [ (VK_OEM_4)
             key_consume_right: 0xDD,  // ] (VK_OEM_6)
             key_cycle_layout: 0x59,   // Y
+            key_swap_monitors: 0x53,  // S
+            bar_hide_on_maximized: false,
             main_key: MainKey::LAlt,
             theme: "dark".to_string(),
             acrylic: false,
@@ -2163,6 +2167,8 @@ extra_hotkeys = ALT+GRAVE|scratchpad|
 #             PC, so key_grow_master's default L becomes O (if O is free).
 #   alt       Either Alt, GlazeWM-style. Apps keep Alt shortcuts Astur doesn't use.
 #   ctrl+win  Ctrl and the Windows key held together.
+#   win+alt   Windows and Alt held together (one-hand friendly; keeps bare Alt
+#             and Win shortcuts working in apps like Excel, Word and AutoCAD).
 #   capslock  Caps Lock. It no longer turns capitals on: turn it off first.
 #             Pressed where Astur can't see it (an admin window, the lock
 #             screen, a UAC prompt) it still toggles; press it there again.
@@ -2235,6 +2241,12 @@ key_consume_right = ]
 # Alt+Y / Alt+Shift+Y: this workspace's next / previous layout. Bound after
 # the workspace keys, so a workspace key or extra hotkey on Y keeps it.
 key_cycle_layout = Y
+# Swap all workspaces between the two monitors (0 = disabled, or 'none' / 'off').
+key_swap_monitors = S
+# Hide the status bar when a window is maximized (IsZoomed), not only on true
+# borderless fullscreen. Keep false for CAD/Office so the bar stays visible.  bool
+bar_hide_on_maximized = false
+# Any key_* binding above can be disabled by setting it to 'none' or 'off'.
 # ============================================================================
 ";
 
@@ -2841,6 +2853,16 @@ const KEY_NAMES: &[(&str, u32)] = &[
 /// French and similar layouts the same VK sits on a different physical key
 /// (VK_OEM_4 is the German `ß` key), so the bind fires there, not on the key
 /// that prints the glyph.
+/// Parse a `key_*` config value: `"none"` / `"off"` disables it (`Some(0)`),
+/// otherwise delegates to `key_to_vk`.
+fn parse_key_setting(v: &str) -> Option<u32> {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off") {
+        return Some(0);
+    }
+    key_to_vk(t)
+}
+
 pub fn key_to_vk(name: &str) -> Option<u32> {
     let n = name.trim().to_ascii_uppercase();
     let b = n.as_bytes();
@@ -3587,70 +3609,76 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "ignore_classes" => c.ignore_classes = parse_list(v),
             "float_classes" => c.float_classes = parse_list(v),
             "key_focus_next" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_focus_next = k;
                 }
             }
             "key_focus_prev" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_focus_prev = k;
                 }
             }
             "key_shrink_master" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_shrink_master = k;
                 }
             }
             "key_grow_master" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_grow_master = k;
                 }
             }
             "key_promote_master" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_promote_master = k;
                 }
             }
             "key_toggle_tiling" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_toggle_tiling = k;
                 }
             }
             "key_toggle_float" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_toggle_float = k;
                 }
             }
             "key_close_window" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_close_window = k;
                 }
             }
             "key_cycle_width" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_cycle_width = k;
                 }
             }
             "key_center_column" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_center_column = k;
                 }
             }
             "key_cycle_layout" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_cycle_layout = k;
                 }
             }
+            "key_swap_monitors" => {
+                if let Some(k) = parse_key_setting(v) {
+                    c.key_swap_monitors = k;
+                }
+            }
             "key_consume_left" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_consume_left = k;
                 }
             }
             "key_consume_right" => {
-                if let Some(k) = key_to_vk(v) {
+                if let Some(k) = parse_key_setting(v) {
                     c.key_consume_right = k;
                 }
             }
+            "bar_hide_on_maximized" => c.bar_hide_on_maximized = parse_bool(v),
             "main_key" | "mod" => {
                 if let Some(k) = MainKey::from_name(v) {
                     c.main_key = k;
@@ -4151,6 +4179,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         key_consume_left,
         key_consume_right,
         key_cycle_layout,
+        key_swap_monitors,
+        bar_hide_on_maximized,
         main_key,
         theme,
         acrylic,
@@ -4212,6 +4242,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(wm: scroll_height_presets, scroll_center, scroll_peek, tab_bar_height);
     diff!(live: scroll_move, layout_cycle);
     diff!(wm: bar_enabled, bar_height, bar_bottom, bar_floating, bar_margin, bar_autohide);
+    diff!(wm: bar_hide_on_maximized);
     diff!(wm: status_bar);
     // `shape` decides floating, which changes the reserved height; `monitors`
     // which screens reserve one at all.
@@ -4225,6 +4256,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(bar: bar_enabled, bar_height, bar_bottom, bar_font_size, bar_font_name, bar_padding);
     diff!(bar: status_bar);
     diff!(bar: bar_floating, bar_margin, bar_radius, bar_autohide, bar_wheel_ws);
+    diff!(bar: bar_hide_on_maximized);
     diff!(bar: bar_show_title, bar_show_clock, bar_clock_24h, bar_show_layout, bar_show_date);
     diff!(bar: bar_show_cpu, bar_show_mem, bar_show_battery, bar_show_net, bar_show_volume);
     diff!(bar: bar_show_apps, bar_show_media, media_enabled, bar_left, bar_center, bar_right);
@@ -4270,7 +4302,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window);
     diff!(live: key_cycle_width, key_center_column, key_consume_left, key_consume_right);
-    diff!(live: key_cycle_layout, main_key);
+    diff!(live: key_cycle_layout, key_swap_monitors, main_key);
     // Fail-safe: a difference none of the above caught (a field compared in
     // the wrong place, a PartialEq quirk) must still apply, so do it all.
     if g.is_empty() && old != new {
@@ -4291,6 +4323,9 @@ pub fn color_to_hex(c: u32) -> String {
 /// "Space", "Left", "[", ...), or "" for a key with no name. The inverse of
 /// `key_to_vk`, so the settings GUI can save any key the parser accepts.
 pub fn vk_to_key(vk: u32) -> String {
+    if vk == 0 {
+        return "none".to_string();
+    }
     match vk {
         0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).unwrap_or('?').to_string(),
         0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
@@ -4360,17 +4395,20 @@ pub enum MainKey {
     Alt,
     /// Ctrl and Win held together, passed through.
     CtrlWin,
+    /// Win and Alt held together, passed through.
+    WinAlt,
     /// Reserved: Caps Lock becomes a modifier and stops toggling.
     CapsLock,
 }
 
 impl MainKey {
     /// Every choice, in the order a picker lists them.
-    pub const ALL: [MainKey; 5] = [
+    pub const ALL: [MainKey; 6] = [
         MainKey::LAlt,
         MainKey::Win,
         MainKey::Alt,
         MainKey::CtrlWin,
+        MainKey::WinAlt,
         MainKey::CapsLock,
     ];
 
@@ -4381,6 +4419,7 @@ impl MainKey {
             MainKey::Win => "win",
             MainKey::Alt => "alt",
             MainKey::CtrlWin => "ctrl+win",
+            MainKey::WinAlt => "win+alt",
             MainKey::CapsLock => "capslock",
         }
     }
@@ -4396,6 +4435,7 @@ impl MainKey {
             "win" | "windows" => MainKey::Win,
             "alt" => MainKey::Alt,
             "ctrl+win" | "win+ctrl" => MainKey::CtrlWin,
+            "win+alt" | "alt+win" => MainKey::WinAlt,
             "capslock" | "caps" => MainKey::CapsLock,
             _ => return None,
         })
@@ -4408,6 +4448,7 @@ impl MainKey {
             MainKey::Win => "Windows key",
             MainKey::Alt => "Alt (either side)",
             MainKey::CtrlWin => "Ctrl + Windows key",
+            MainKey::WinAlt => "Win + Alt",
             MainKey::CapsLock => "Caps Lock",
         }
     }
@@ -4432,6 +4473,10 @@ impl MainKey {
                 "Hold Ctrl and the Windows key together. Few apps use this pair, but every \
                  shortcut takes an extra finger."
             }
+            MainKey::WinAlt => {
+                "Hold Win and Alt together. Easy with one hand and keeps bare Alt and Win \
+                 shortcuts working in apps."
+            }
             MainKey::CapsLock => {
                 "Caps Lock becomes the Astur key and no longer turns capital letters on. \
                  Turn Caps Lock off before you choose this. Pressed in an admin window, \
@@ -4447,6 +4492,7 @@ impl MainKey {
             MainKey::LAlt | MainKey::Alt => MOD_ALT,
             MainKey::Win => MOD_WIN,
             MainKey::CtrlWin => MOD_CTRL | MOD_WIN,
+            MainKey::WinAlt => MOD_WIN | MOD_ALT,
             MainKey::CapsLock => MOD_HYPER,
         }
     }
@@ -4502,6 +4548,7 @@ pub enum Action {
     MoveDown,
     NextLayout,
     PreviousLayout,
+    SwapMonitors,
     SwitchWorkspace,
     MoveToWorkspace,
     Extra,
@@ -4510,7 +4557,7 @@ pub enum Action {
 impl Action {
     /// Every action in declaration order (`ALL[a as usize] == a`), which is
     /// how a table entry stores it.
-    pub const ALL: [Action; 39] = {
+    pub const ALL: [Action; 40] = {
         use Action::*;
         [
             Launcher,
@@ -4549,6 +4596,7 @@ impl Action {
             MoveDown,
             NextLayout,
             PreviousLayout,
+            SwapMonitors,
             SwitchWorkspace,
             MoveToWorkspace,
             Extra,
@@ -4595,6 +4643,7 @@ impl Action {
             MoveDown => "Move the window down",
             NextLayout => "Next layout",
             PreviousLayout => "Previous layout",
+            SwapMonitors => "Swap monitors",
             SwitchWorkspace => "Go to a workspace",
             MoveToWorkspace => "Move the window to a workspace",
             Extra => "Custom shortcut",
@@ -4905,6 +4954,9 @@ impl Keymap {
     /// no Shift action, Left Alt ignores Shift too (Alt+Shift+W always closed
     /// the window), the other main keys leave that chord free.
     fn put_builtin(&mut self, c: &Config, vk: u32, plain: Action, shifted: Option<Action>) {
+        if vk == 0 {
+            return;
+        }
         let m = c.main_key.bits();
         self.put_loose(c, m, vk, (plain, 0), false);
         match shifted {
@@ -4958,6 +5010,7 @@ pub fn grow_master_key(c: &Config) -> u32 {
         c.key_consume_left,
         c.key_consume_right,
         c.key_cycle_layout,
+        c.key_swap_monitors,
     ];
     let extra_on_o = c.extra_hotkeys.iter().any(|h| {
         (h.action != "scratchpad" || c.scratchpad_enabled)
@@ -5039,6 +5092,7 @@ pub fn compile_keys(c: &Config) -> Keymap {
     // After the workspace keys (new in 2.5.0): a workspace key the user
     // already had on Y keeps it, and the clash is reported here.
     k.put_builtin(c, c.key_cycle_layout, NextLayout, Some(PreviousLayout));
+    k.put_builtin(c, c.key_swap_monitors, SwapMonitors, None);
     k
 }
 
@@ -5846,8 +5900,32 @@ outer_gap = 4
         assert_eq!(Config::defaults().main_key, MainKey::LAlt);
         assert_eq!(parse_text("main_key = win").main_key, MainKey::Win);
         assert_eq!(parse_text("mod = capslock").main_key, MainKey::CapsLock);
+        assert_eq!(parse_text("main_key = win+alt").main_key, MainKey::WinAlt);
+        assert_eq!(parse_text("main_key = Alt + Win").main_key, MainKey::WinAlt);
         assert_eq!(parse_text("main_key = shift").main_key, MainKey::LAlt);
         assert!(parse_text("mod = alt").unknown_keys.is_empty());
+    }
+
+    #[test]
+    fn win_alt_and_disabled_keys_and_swap_monitors() {
+        let c = parse_text(
+            "main_key = win+alt\nkey_close_window = none\nkey_swap_monitors = S\nbar_hide_on_maximized = true\n",
+        );
+        assert_eq!(c.main_key, MainKey::WinAlt);
+        assert_eq!(c.main_key.bits(), MOD_WIN | MOD_ALT);
+        assert_eq!(c.main_key.reserved_vk(), 0);
+        assert_eq!(c.key_close_window, 0);
+        assert_eq!(vk_to_key(0), "none");
+        assert_eq!(c.key_swap_monitors, 0x53);
+        assert!(c.bar_hide_on_maximized);
+        assert!(!Config::defaults().bar_hide_on_maximized);
+        let m = keymap(&c);
+        assert_eq!(
+            m.get(&(MOD_WIN | MOD_ALT, 0x53)),
+            Some(&(Action::SwapMonitors, 0))
+        );
+        assert!(!m.values().any(|(a, _)| *a == Action::CloseWindow));
+        assert_eq!(parse_text("key_swap_monitors = off").key_swap_monitors, 0);
     }
 
     #[test]

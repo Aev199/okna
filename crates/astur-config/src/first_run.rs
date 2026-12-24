@@ -46,7 +46,7 @@ impl FirstRunSettings {
             anchor: WorkspaceAnchor::Right,
             workspaces: 8,
             keys: b"16273849".iter().map(|&digit| u32::from(digit)).collect(),
-            modifier: MainKey::LAlt,
+            modifier: MainKey::WinAlt,
             bar: StatusBar::Legacy,
             start_tiled: false,
             cursor_follows_focus: false,

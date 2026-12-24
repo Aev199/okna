@@ -190,8 +190,8 @@ impl Mirrors {
 /// half a list, and nothing the user typed disappears unseen.
 #[derive(Clone, PartialEq, Default, Debug)]
 struct Rows {
-    /// The 13 single-key binds in `BINDS` order; "" = cleared (not written).
-    keys: [String; 13],
+    /// The 14 single-key binds in `BINDS` order; "" = cleared (not written).
+    keys: [String; 14],
     /// One per workspace, also past `workspaces`: those keep what the file
     /// sets for workspaces not shown, for when the count goes back up.
     ws: Vec<WsRow>,
@@ -2534,6 +2534,11 @@ impl App {
                 &mut c.bar_autohide,
                 d.bar_autohide,
             ),
+            (
+                ("Hide bar on maximized windows", "Off keeps the bar visible when AutoCAD, Office or PDF is maximized; true borderless fullscreen still hides it.", "bar_hide_on_maximized"),
+                &mut c.bar_hide_on_maximized,
+                d.bar_hide_on_maximized,
+            ),
         ] {
             toggle(ui, f, meta, v, dv);
         }
@@ -3333,8 +3338,8 @@ impl App {
 /// (label, one plain-language sentence, conf key(s)) for a setting row.
 type Meta<'a> = (&'a str, &'a str, &'a str);
 
-/// The 13 single-key bindings, in `Mirrors::keys` order.
-const BINDS: [Meta<'static>; 13] = [
+/// The 14 single-key bindings, in `Mirrors::keys` order.
+const BINDS: [Meta<'static>; 14] = [
     ("Focus next window", "With Shift too it swaps the window forward instead.", "key_focus_next"),
     ("Focus previous window", "With Shift too it swaps the window backward.", "key_focus_prev"),
     ("Make the main window smaller", "Main + side: a narrower main window. Spiral: a smaller first split. Scrolling: a narrower column (with Shift: a shorter window). Mosaic: the window 10% smaller.", "key_shrink_master"),
@@ -3344,15 +3349,16 @@ const BINDS: [Meta<'static>; 13] = [
     ("Float or tile the window", "Lifts the active window out of the tiling so you can place it yourself, or puts it back.", "key_toggle_float"),
     ("Close the window", "", "key_close_window"),
     ("Cycle layout", "Steps this workspace through the layouts. With Shift: back. A workspace key on the same key keeps it.", "key_cycle_layout"),
+    ("Swap monitors", "Exchanges all workspaces between the two monitors.", "key_swap_monitors"),
     ("Cycle column width", "Scrolling: steps the column through its widths. With Shift: the window's height.", "key_cycle_width"),
     ("Centre the column", "Scrolling: puts the active column in the middle of the screen.", "key_center_column"),
     ("Pull into the left column", "Scrolling: stacks the window into the column on its left. If it already shares a column, it gets its own instead.", "key_consume_left"),
     ("Pull into the right column", "Scrolling: stacks the window into the column on its right. If it already shares a column, it gets its own instead.", "key_consume_right"),
 ];
 
-/// What each of the 13 binds runs, alone and with Shift (compile_keys'
+/// What each of the 14 binds runs, alone and with Shift (compile_keys'
 /// built-ins), to find its notes among compile_keys' issues.
-const BIND_ACTIONS: [[Action; 2]; 13] = {
+const BIND_ACTIONS: [[Action; 2]; 14] = {
     use Action::*;
     [
         [FocusNext, SwapNext],
@@ -3364,6 +3370,7 @@ const BIND_ACTIONS: [[Action; 2]; 13] = {
         [ToggleFloat, ToggleFloat],
         [CloseWindow, CloseWindow],
         [NextLayout, PreviousLayout],
+        [SwapMonitors, SwapMonitors],
         [CycleWidth, CycleHeight],
         [CenterColumn, CenterColumn],
         [ConsumeLeft, ConsumeLeft],
@@ -5158,7 +5165,7 @@ fn takeovers(c: &Config, k: MainKey) -> (usize, Vec<(Level, String)>) {
 fn caveat(k: MainKey) -> &'static str {
     match k {
         MainKey::LAlt => "",
-        MainKey::Win | MainKey::CtrlWin => "Tapping the Windows key on its own still opens Start; after an Okna shortcut it stays closed.",
+        MainKey::Win | MainKey::CtrlWin | MainKey::WinAlt => "Tapping the Windows key on its own still opens Start; after an Okna shortcut it stays closed.",
         MainKey::Alt => "Menu bars don't light up after an Okna shortcut.",
         MainKey::CapsLock => "Shift still types capital letters.",
     }
@@ -6043,8 +6050,8 @@ fn cheat_sheet(c: &Config) -> String {
     lines.join("\n") + "\n"
 }
 
-/// The 13 single-key binds' VK codes, in `BINDS` order.
-fn binds(c: &Config) -> [u32; 13] {
+/// The 14 single-key binds' VK codes, in `BINDS` order.
+fn binds(c: &Config) -> [u32; 14] {
     [
         c.key_focus_next,
         c.key_focus_prev,
@@ -6055,6 +6062,7 @@ fn binds(c: &Config) -> [u32; 13] {
         c.key_toggle_float,
         c.key_close_window,
         c.key_cycle_layout,
+        c.key_swap_monitors,
         c.key_cycle_width,
         c.key_center_column,
         c.key_consume_left,
@@ -6062,7 +6070,7 @@ fn binds(c: &Config) -> [u32; 13] {
     ]
 }
 
-fn binds_mut(c: &mut Config) -> [&mut u32; 13] {
+fn binds_mut(c: &mut Config) -> [&mut u32; 14] {
     [
         &mut c.key_focus_next,
         &mut c.key_focus_prev,
@@ -6073,6 +6081,7 @@ fn binds_mut(c: &mut Config) -> [&mut u32; 13] {
         &mut c.key_toggle_float,
         &mut c.key_close_window,
         &mut c.key_cycle_layout,
+        &mut c.key_swap_monitors,
         &mut c.key_cycle_width,
         &mut c.key_center_column,
         &mut c.key_consume_left,
@@ -6379,9 +6388,12 @@ fn ws_problems(rows: &[WsRow], count: usize) -> Vec<Option<String>> {
 
 // The tables into the Config, each only while every row in it is valid.
 
-fn fold_keys(keys: &[String; 13], c: &mut Config) {
+fn fold_keys(keys: &[String; 14], c: &mut Config) {
     for (slot, k) in binds_mut(c).into_iter().zip(keys) {
-        if let Some(vk) = key_to_vk(k) {
+        let t = k.trim();
+        if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off") {
+            *slot = 0;
+        } else if let Some(vk) = key_to_vk(t) {
             *slot = vk;
         }
     }
@@ -6799,6 +6811,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("key_toggle_float", vk_to_key(c.key_toggle_float)),
         ("key_close_window", vk_to_key(c.key_close_window)),
         ("key_cycle_layout", vk_to_key(c.key_cycle_layout)),
+        ("key_swap_monitors", vk_to_key(c.key_swap_monitors)),
+        ("bar_hide_on_maximized", b(c.bar_hide_on_maximized)),
         ("key_cycle_width", vk_to_key(c.key_cycle_width)),
         ("key_center_column", vk_to_key(c.key_center_column)),
         ("key_consume_left", vk_to_key(c.key_consume_left)),
@@ -11986,6 +12000,7 @@ key_close_window = F4
             (MainKey::Win, "Win+"),
             (MainKey::Alt, "Alt+"),
             (MainKey::CtrlWin, "Win+Ctrl+"),
+            (MainKey::WinAlt, "Win+Alt+"),
             (MainKey::CapsLock, "Caps Lock+"),
         ] {
             c.main_key = k;
