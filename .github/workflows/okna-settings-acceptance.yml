@@ -1,4 +1,4 @@
-name: Okna Windows alpha 4 acceptance checks
+name: Okna Windows alpha 5 acceptance checks
 'on':
   push:
     branches: ['codex/okna-settings-acceptance-20261220']
@@ -27,8 +27,8 @@ jobs:
       - name: Upload Windows test ZIP
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: Okna-0.1.0-alpha.4-test-win64
-          path: target/acceptance/Okna-0.1.0-alpha.4-test-win64.zip
+          name: Okna-0.1.0-alpha.5-test-win64
+          path: target/acceptance/Okna-0.1.0-alpha.5-test-win64.zip
           retention-days: 14
           if-no-files-found: error
           compression-level: 0
