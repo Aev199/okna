@@ -12670,8 +12670,8 @@ unsafe fn switch_plain(mgr: &mut Manager, mi: usize, old: usize, n: usize) {
             // TRUE that frameworks tracking visibility through it wait for.
             let _ = ShowWindow(hwnd_from(h), SW_SHOWNA);
             if let Some(target_hmon) = take_deferred_free_move(h) {
-                let is_free = !mgr.is_tiled(mi, n)
-                    || mgr.monitors[mi].workspaces[n].floating.contains(&h);
+                let is_free =
+                    !mgr.is_tiled(mi, n) || mgr.monitors[mi].workspaces[n].floating.contains(&h);
                 if is_free && target_hmon == mgr.monitors[mi].hmon {
                     move_free_window(h, &mgr.monitors[mi]);
                 }

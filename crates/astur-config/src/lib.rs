@@ -345,16 +345,16 @@ pub struct Config {
     pub key_cycle_layout: u32, // Alt+<key> next layout of this workspace, +Shift previous (default Y)
     pub key_swap_monitors: u32, // main+<key> swap all workspaces between two monitors (default S)
     pub bar_hide_on_maximized: bool, // hide the status bar for maximized (IsZoomed) windows, not just borderless fullscreen
-    pub theme: String,         // popup palette: dark | light | auto (follows Windows)
-    pub acrylic: bool,         // experimental acrylic blur behind the popups
-    pub bar_floating: bool,    // detached rounded bar (margins from the screen edges)
-    pub bar_margin: i32,       // gap between a floating bar and the screen edges (px)
-    pub bar_radius: i32,       // floating-bar corner radius (px)
-    pub bar_autohide: bool,    // slide the bar away; reveal on screen-edge hover
-    pub bar_wheel_ws: bool,    // mouse wheel over the bar cycles workspaces
-    pub bar_show_net: bool,    // show network up/down speed
-    pub bar_show_volume: bool, // show volume % (wheel adjusts, click mutes)
-    pub bar_show_apps: bool,   // show app buttons for the active workspace's windows
+    pub theme: String,               // popup palette: dark | light | auto (follows Windows)
+    pub acrylic: bool,               // experimental acrylic blur behind the popups
+    pub bar_floating: bool,          // detached rounded bar (margins from the screen edges)
+    pub bar_margin: i32,             // gap between a floating bar and the screen edges (px)
+    pub bar_radius: i32,             // floating-bar corner radius (px)
+    pub bar_autohide: bool,          // slide the bar away; reveal on screen-edge hover
+    pub bar_wheel_ws: bool,          // mouse wheel over the bar cycles workspaces
+    pub bar_show_net: bool,          // show network up/down speed
+    pub bar_show_volume: bool,       // show volume % (wheel adjusts, click mutes)
+    pub bar_show_apps: bool,         // show app buttons for the active workspace's windows
     pub bar_show_media: bool,
     pub bar_left: Vec<String>, // widget names, left zone (drawn left-to-right)
     pub bar_center: Vec<String>, // widget names, centered in the remaining gap
