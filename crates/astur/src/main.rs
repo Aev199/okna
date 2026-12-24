@@ -13033,6 +13033,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     // columns of their own at the end. A runtime layout switch goes along with
     // its strip (#28); every other workspace's layout follows its new
     // position (#33).
+    #[allow(clippy::type_complexity)]
     let mut strips: Vec<(isize, usize, usize, Strip, Option<&'static str>, bool)> = Vec::new();
     for (mi, mon) in mgr.monitors.iter_mut().enumerate() {
         for (wi, ws) in mon.workspaces.iter_mut().enumerate() {
