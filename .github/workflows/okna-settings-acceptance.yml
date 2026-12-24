@@ -33,3 +33,4 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 # rebuild after rustfmt
+# rerun after clippy
